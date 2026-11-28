@@ -252,3 +252,52 @@ view. A box would also most likely be back-face culled from the inside; the
 material instance exposes no cull flag, since that belongs to the base effect.
 
 Underwater rendering is an engine change, not a resource change.
+
+## 0.69d water on 0.26g (`donor_water`)
+
+0.69d maps name their water by the same material names 0.26g ships
+(`water/water_l08_boloto`, `water_l1_poison`, `water_l04_shallow`), so the
+0.69d builder drew a namesake with 0.26's own material as it is. For
+Cologne (v0.69) that hid the river: 0.26's `water_l08_boloto` is native
+Cologne's swamp (fog colour `[0.040, 0.075, 0.034]`, density 0.4, one-sided,
+a night probe that ships nowhere), on the same plane (`level/08/moss/back_niz1`,
+surface `do2sg`, y 14.743) that native Cologne mostly keeps under its ground.
+0.69d lowered the riverbed under it, and the plane drew a thin dark film over
+the stones: no colour, no reflection. A test with the fog set red showed the
+plane drawn over the whole river.
+
+The two shaders (disassembled; 0.69d `forward_water_stage_default.ps`, 0.26g
+`forward_water.ps`):
+
+- **0.69d** blends over the scene by the depth `d` under the surface with
+  alpha `(1 - e^-ad) + (1 - e^-bd)` and adds `scattering_color * E * (1 - e^-ad)`,
+  `E` the sun's illuminance (`sun colour * SOLAR`): the water is lit by the
+  sun. It adds the sun's GGX highlight (`a = max((1 - smoothness)^2, 0.001)`)
+  on its normal-mapped waves and a probe's reflection by a split-sum Fresnel.
+- **0.26g** draws `lerp(fog colour, scene, T)`,
+  `T = min(1, e^(2 - 15 density min(20 sqrt(d / 1000), 1)))` (`d` in metres,
+  the curve flat past 2.5 m), and adds `texture_reflection` (or the
+  screen-space reflection) times `0.02 + 0.98 (1 - N.V)^5`. The fog colour is
+  drawn as it is, unlit, and there is no sun term at all.
+
+With `donor_water` (a manifest switch; the ports made before it keep the
+native water they were checked with) a 0.69d water on a donor-lit map takes
+its 0.26 namesake (or the `water` template) with:
+
+- `water_fog_color` = linear `scattering_color` x the scene's sun illuminance
+  (`pi * sun`, the light scale) x `WATER_SCATTER_SHARE` (0.14);
+- `wave_fog_density` = `extinction_coefficient` x `WATER_DENSITY_PER_EXTINCTION` (0.47);
+- `texture_reflection` = the map-wide probe (0.69d's largest, re-encoded):
+  the namesake's own probe ships nowhere.
+
+0.26's water has no sun term and its built-in waves tilt the normal by
+at most about 27 degrees (`(n.xy * 2/3 - 1) / 2`), so 0.69d's sun glints
+under a high sun (Cologne's, 80 degrees) cannot be drawn: a reflection cube
+with the sun's GGX highlight in it (tried) changed no frame of the river,
+and looking straight down at the sun's side both draw the same small sparkle,
+not the cube's.
+
+The two constants are fitted on Cologne's river against 0.69d's own frames
+(ground_03: the deep water's colour, the shallows' bed); 0.26's curve cannot
+be clear at 1.3 m and opaque at 5 m as 0.69d's is, so the shallows are a
+little more tinted than 0.69d's and the deep water a little less opaque.
