@@ -1,0 +1,320 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+//
+// forward_water_069d.ps: 0.69d's water (forward_water_stage_default.ps) drawn
+// by 0.26g's forward water pass (effect_fstage_simpe_water_materials,
+// technique 0), for a material that names it (skhid-srp exe patch
+// `material_shaders`, key `srp_pixel_shader`).
+//
+// 0.26g's own pass draws over the lit scene with blending off: the program
+// samples the scene (t_frame_color) and its depth (t_position) and writes the
+// pixel. Kept from 0.26g's forward_water.ps (vertex input type 1, its 381-slot
+// shadow permutation): the inputs, the refraction offset, the screen-space
+// reflection's mix with the probe, the rain ripples, the foam, the sun's
+// cascaded shadow and the atmosphere. 0.69d's in its place:
+//
+// - the waves: two scrolling layers of the material's normal map
+//   (t_normal_map), each layer's scroll time modulated by a sine along x,
+//   the second scaled by -detail_factor, blended by reoriented normal mapping;
+// - the water: alpha (1 - e^-a d) + (1 - e^-b d) over the scene behind, d the
+//   depth under the surface (metres), and in-scattered sunlight
+//   scattering_color * E * (1 - e^-a d) * k, E the sun's illuminance (0.26g's
+//   sun_color is E / pi: the lighting multiplies an albedo by it with no 1/pi),
+//   k the material's (water_069d_medium.w: which of 0.69d's constants scale the
+//   colour is not known from its program alone; the port fits it);
+// - the sun: a GGX highlight, a = max((1 - smoothness)^2, 0.001), Smith
+//   visibility with k = a / 2, Schlick's Fresnel from 0.04, times E and N.L,
+//   in the cascaded shadow;
+// - the reflection: the probe (or the screen-space reflection) times the
+//   split-sum environment BRDF of F0 0.04 (Karis's analytic fit in place of
+//   0.69d's lookup texture), added over the water;
+// - everything faded in over the first 1 / fade metres of depth.
+//
+// The parameters are float4s of the material (`srp_constants`), sent by the
+// patch at the compile: WATER_069D_* below. A permutation with
+// GLOBAL_SHADOWMAP_QUALITY 0 has no cascaded shadow, as 0.26g's.
+
+#ifndef SHADOWS
+#define SHADOWS 1
+#endif
+#ifndef LOCAL_REFLECTIONS
+#define LOCAL_REFLECTIONS 0
+#endif
+
+// $Globals: the globals, in 0.26g's order (its offsets), then ours.
+float displacement_sequence_array_width;
+float displacement_sequence_array_height;
+float displacement_sequence_play_speed;
+int lighting_model;
+row_major float4x4 m_shadow0;
+row_major float4x4 m_shadow1;
+row_major float4x4 m_shadow2;
+row_major float4x4 m_shadow3;
+row_major float4x4 view_to_shadow;
+float rain_offset;
+float4 packed_water_parameters_0;
+float foam_intensity;
+float use_rain;
+float soft_intersection_factor;
+// 0.69d's: (tile u, tile v, scroll u, scroll v) of the two normal layers.
+float4 water_069d_layer0;
+float4 water_069d_layer1;
+// (sine tile, sine speed, sine amplitude, x) of each layer: x is
+// detail_factor for layer 0's (it scales layer 1), smoothness for 1's.
+float4 water_069d_sine0;
+float4 water_069d_sine1;
+// (linear scattering colour, scattering coefficient)
+float4 water_069d_scattering;
+// (extinction coefficient, 1 / fade depth, probe multiplier, in-scattering's share)
+float4 water_069d_medium;
+
+cbuffer static_globals : register(b1)
+{
+    row_major float4x4 m_P;
+    row_major float4x4 m_VP;
+    row_major float3x4 m_V;
+    row_major float3x4 m_V2W;
+    float4 screen_res;
+    float4 atmosphere_parameters0;
+    float4 atmosphere_parameters1;
+    float4 atmosphere_parameters2;
+    float4 atmosphere_parameters3;
+    float4 near_far_invn_invf;
+    float3 eye_position;
+    float3 eye_direction;
+    float3 to_sun_direction;
+    float3 to_sun_direction_view_space;
+    float3 sun_color;
+    float cascaded_shadow_map_pixel_size;
+    float scene_time;
+}
+
+SamplerState s_rtlinear;
+SamplerState s_linear;
+SamplerState s_position;
+SamplerState s_accumulator;
+SamplerState s_material1;
+SamplerComparisonState s_shmap;
+
+Texture2D t_position;
+Texture2D t_rayleigh_scattering;
+Texture2D t_cascaded_shadow_map0;
+Texture2D t_cascaded_shadow_map1;
+Texture2D t_cascaded_shadow_map2;
+Texture2D t_cascaded_shadow_map3;
+Texture3D t_puddle_rings;
+Texture2D t_rain_shadow_map;
+TextureCube t_probe_specular;
+Texture2D t_frame_color;
+Texture2D t_normal_map;
+Texture2D t_foam;
+Texture2D t_diffuse_lighting;
+Texture2D t_local_reflections_result;
+
+struct Input
+{
+    float4 position : SV_Position;
+    float4 tangent_to_view0 : TEXCOORD0;
+    float4 tangent_to_view1 : TEXCOORD1;
+    float4 tangent_to_view2 : TEXCOORD2;
+    float4 world : TEXCOORD3;
+    float4 view : TEXCOORD4;
+    float4 unused5 : TEXCOORD5;
+    float4 unused6 : TEXCOORD6;
+};
+
+static const float PI = 3.14159265;
+
+// A 0.69d normal-map texel (DXT5nm: x in alpha, y in green) as a normal, its
+// y flipped as 0.69d's program flips it.
+float3 unpack_069d(float4 t)
+{
+    float2 xy = t.wy * 2.0 - 1.0;
+    float z = sqrt(max(1.0 - dot(xy, xy), 0.0));
+    return normalize(float3(xy.x, -xy.y, z));
+}
+
+// One wave layer's texture coordinate: 0.69d's scroll, its time modulated by
+// a sine along the world's x.
+float2 layer_uv(float3 world, float4 layer, float4 sine, float time)
+{
+    float s = sin((time * sine.y + world.x) * sine.x) * 0.5 + 0.5;
+    float t = sine.z * s + time;
+    return world.xz * layer.xy + t * layer.zw;
+}
+
+// 0.26g's PCF of one cascade (forward_water.ps: four rotated Poisson taps
+// folded into one comparison at a jittered offset).
+float cascade(Texture2D map, float3 coordinate)
+{
+    float2 cell = coordinate.xy * 4.0;
+    float2 f = frac(abs(cell));
+    cell = cell >= -cell ? f : -f;
+    cell = cell * 0.25 + 3.0;
+    cell *= float2(3.203671, 2.832576);
+    float angle = frac(exp2(cell.x) * exp2(cell.y)) - 0.5;
+    float s, c;
+    sincos(angle, s, c);
+    float s2 = sin(-angle);
+    float2 o = float2(dot(float2(-0.942016, -0.399062), float2(c, s)), dot(float2(-0.942016, -0.399062), float2(s2, c)));
+    o = o * 4.0 + 1.0;
+    return map.SampleCmpLevelZero(s_shmap, o * 0.000586 + coordinate.xy, coordinate.z);
+}
+
+float3 shadow_coordinate(row_major float4x4 m, float4 p, out bool inside)
+{
+    float4 q = mul(m, p);
+    float3 c = q.xyz / q.w;
+    inside = all(c >= 0.0) && all(c <= 1.0);
+    return c;
+}
+
+float sun_shadow(float3 view_position, float3 normal_swizzled)
+{
+#if SHADOWS
+    float4 p = float4(normal_swizzled.xzy * 0.1 + view_position, 1.0);
+    bool i0, i1, i2, i3;
+    float3 c0 = shadow_coordinate(m_shadow0, p, i0);
+    float3 c1 = shadow_coordinate(m_shadow1, p, i1);
+    float3 c2 = shadow_coordinate(m_shadow2, p, i2);
+    float3 c3 = shadow_coordinate(m_shadow3, p, i3);
+    float s = i0 ? cascade(t_cascaded_shadow_map0, c0) : 1.0;
+    s *= i1 ? cascade(t_cascaded_shadow_map1, c1) : 1.0;
+    s *= i2 ? cascade(t_cascaded_shadow_map2, c2) : 1.0;
+    s *= i3 ? cascade(t_cascaded_shadow_map3, c3) : 1.0;
+    return s;
+#else
+    return 1.0;
+#endif
+}
+
+// Karis's fit of the split-sum environment BRDF (scale, bias) for F0 0.04.
+float environment_brdf(float roughness, float n_dot_v)
+{
+    const float4 c0 = float4(-1.0, -0.0275, -0.572, 0.022);
+    const float4 c1 = float4(1.0, 0.0425, 1.04, -0.04);
+    float4 r = roughness * c0 + c1;
+    float a004 = min(r.x * r.x, exp2(-9.28 * n_dot_v)) * r.x + r.y;
+    float2 ab = float2(-1.04, 1.04) * a004 + r.zw;
+    return 0.04 * ab.x + ab.y;
+}
+
+float4 main(Input input) : SV_Target
+{
+    float2 uv = input.position.xy * screen_res.zw;
+    float scene_depth = clamp(t_position.SampleLevel(s_position, uv, 0).x, 0.001, 1000.0);
+    float under = abs(scene_depth - input.view.z);   // metres of water behind
+    float near_band = min(under * 0.001, 1.0);       // 0.26g's refraction scale
+    float time = scene_time;
+
+    // The waves.
+    float3 n0 = unpack_069d(t_normal_map.Sample(s_linear, layer_uv(input.world.xyz, water_069d_layer0, water_069d_sine0, time)));
+    float3 n1 = unpack_069d(t_normal_map.Sample(s_linear, layer_uv(input.world.xyz, water_069d_layer1, water_069d_sine1, time)));
+    n1.xy *= -water_069d_sine0.w;
+    float3 t = n0 + float3(0.0, 0.0, 1.0);
+    float3 tangent_normal = normalize(t * dot(t, n1) / t.z - n1);
+    float3 view_normal = float3(dot(input.tangent_to_view0.xyz, tangent_normal), dot(input.tangent_to_view1.xyz, tangent_normal), dot(input.tangent_to_view2.xyz, tangent_normal));
+    float3 n = normalize(mul(m_V2W, float4(view_normal, 0.0)).xyz);
+    float3 ns = n.xzy;                               // 0.26g's register order (x, z, y)
+
+    if (use_rain > 0.5) {
+        float4 rp = float4(float3(input.tangent_to_view0.z, input.tangent_to_view1.z, input.tangent_to_view2.z) * 0.015625 + input.view.xyz, 1.0);
+        float4 q = mul(view_to_shadow, rp);
+        float3 c = float3(q.z, q.x, q.y) / q.w;     // (depth, u, v)
+        float d = c.x + 0.001;
+        float r = t_rain_shadow_map.SampleCmpLevelZero(s_shmap, c.yz, d);
+        r += t_rain_shadow_map.SampleCmpLevelZero(s_shmap, c.yz + float2(-0.003906, -0.003906), d);
+        r += t_rain_shadow_map.SampleCmpLevelZero(s_shmap, c.yz + float2(0.003906, -0.003906), d);
+        r += t_rain_shadow_map.SampleCmpLevelZero(s_shmap, c.yz + float2(-0.003906, 0.003906), d);
+        r *= 0.25;
+        r = (any(c.yz < 0.0) || any(c.yz > 1.0)) ? 0.0 : r;
+        float4 ring = t_puddle_rings.SampleLevel(s_linear, float3(input.world.xz, frac(time) * 0.5 + 0.5), 0);
+        float2 rn = ring.wy * 2.0 - 1.0;
+        ns.xy += float2(rn.x, -rn.y) * r * float2(0.5, 2.5);
+    }
+
+    float3 to_eye = eye_position - input.world.xyz;
+    float3 v = normalize(to_eye);
+    float n_dot_v_raw = dot(v, ns.xzy);
+    float n_dot_v = saturate(n_dot_v_raw);
+
+    // What is behind: the scene through the waves (0.26g's offset).
+    float refraction = min(sqrt(near_band) * 40.0, 1.0) * 0.2;
+    refraction = 2.0 * refraction * refraction;
+    float2 behind_uv = saturate(uv + ns.xy * refraction / max(input.view.z, 0.00001));
+    float3 behind = t_frame_color.Sample(s_accumulator, behind_uv).rgb;
+
+    // 0.69d's medium.
+    float scattering = water_069d_scattering.w;
+    float extinction = water_069d_medium.x;
+    float3 illuminance = sun_color * PI;
+    float scattered = 1.0 - exp(-scattering * under);
+    float alpha = saturate(scattered + (1.0 - exp(-extinction * under)));
+    float3 in_scattered = water_069d_scattering.rgb * illuminance * scattered * water_069d_medium.w;
+
+    // The reflection: the probe, or the screen-space reflection where it hit.
+    float3 r = reflect(-v, ns.xzy);
+    // At its top level, as 0.69d samples its probe (sample_l 0): the ripples' facets
+    // keep their reflections, where derivatives would pick a blurred mip.
+    float4 probe = t_probe_specular.SampleLevel(s_rtlinear, r, 0);
+    probe *= probe;
+    float3 probe_light = probe.rgb / probe.a * 0.25;
+#if LOCAL_REFLECTIONS
+    float4 local = t_local_reflections_result.SampleLevel(s_material1, uv - ns.xy * 0.4, 0);
+    float3 reflected = lerp(local.rgb, probe_light, pow(abs(1.0 - local.w), 12.0)) * water_069d_medium.z;
+#else
+    // 0.69d's water reflects its probe alone (no screen-space reflection).
+    float3 reflected = probe_light * water_069d_medium.z;
+#endif
+    float smoothness = water_069d_sine1.w;
+    float roughness = 1.0 - smoothness;
+    float3 reflection = reflected * environment_brdf(roughness, n_dot_v);
+
+    // The sun.
+    float3 l = to_sun_direction;
+    float3 h = normalize(v + l);
+    float n_dot_l = saturate(dot(ns.xzy, l));
+    float n_dot_h = saturate(dot(ns.xzy, h));
+    float v_dot_h = saturate(dot(v, h));
+    float a = max(roughness * roughness, 0.001);
+    float a2 = a * a;
+    float dd = n_dot_h * n_dot_h * (a2 - 1.0) + 1.0;
+    float distribution = a2 / (PI * dd * dd);
+    float k = a * 0.5;
+    float visibility = 0.25 / ((n_dot_l * (1.0 - k) + k) * (n_dot_v * (1.0 - k) + k));
+    float f = pow(1.0 - v_dot_h, 5.0) * 0.96 + 0.04;
+    float3 sun = min(distribution * visibility * f * n_dot_l * illuminance, 16384.0);
+    float shadow = any(sun > 0.0) ? sun_shadow(input.view.xyz, ns) : 1.0;
+
+    // 0.26g's foam, lit by the light under it.
+    float3 lit_under = sqrt(t_diffuse_lighting.SampleLevel(s_position, uv, 0).rgb);
+    float3 foam_sample = t_foam.Sample(s_linear, ns.xy * 0.2 + input.world.xz + time * 0.007).rgb;
+    float shore = min(under * 2.0, 1.0);
+    float edge = pow(abs(v.y), 0.4) * shore;
+    float foam = saturate(-edge * (2.0 - soft_intersection_factor) + foam_sample.x) * foam_sample.x;
+    foam *= saturate(-edge * edge + edge) * foam_intensity * 30.0;
+
+    float fade = saturate(under * water_069d_medium.y);
+    float3 water = behind * (1.0 - alpha) + in_scattered + reflection + sun * shadow;
+    water = lerp(water, lit_under * foam_sample, foam);
+    float3 colour = lerp(behind, water, fade);
+
+    // 0.26g's atmosphere over it.
+    float3 from_eye = input.world.xyz - eye_position;
+    float distance = length(from_eye);
+    float3 ray = from_eye / distance;
+    float3 rayleigh = t_rayleigh_scattering.SampleLevel(s_linear, min(distance * 0.000769, 0.8).xx, 0).rgb;
+    float mie_phase = exp2(log2(max(dot(ray, to_sun_direction), 0.0)) * atmosphere_parameters1.w);
+    float rayleigh_amount = pow(abs(1.0 - exp2(-max(distance - atmosphere_parameters1.x, 0.001) / atmosphere_parameters1.y * 1.442695)), 1.5);
+    float rayleigh_weight = rayleigh_amount * atmosphere_parameters0.w;
+    float height = min(exp2(-(eye_position.y - atmosphere_parameters3.w) * atmosphere_parameters3.z * 1.442695), 1.0);
+    float mie = saturate(height * (1.0 - exp2(-max(distance - atmosphere_parameters3.x, 0.001) / atmosphere_parameters3.y * 1.442695)) * atmosphere_parameters2.w);
+    float slope = ray.y * atmosphere_parameters3.z;
+    float column = saturate((1.0 - exp2(-from_eye.y * atmosphere_parameters3.z * 1.442695)) / slope);
+    mie = abs(ray.y) > 0.00001 ? column * mie : mie;
+    float3 mie_colour = lerp(atmosphere_parameters2.xyz, sun_color * atmosphere_parameters1.z, mie_phase) * mie;
+    float3 fog_light = rayleigh * rayleigh_weight + mie_colour;
+    float fog = atmosphere_parameters0.w * rayleigh_amount + mie;
+    float3 fog_colour = fog_light / max(fog, 0.00001);
+    fog = saturate(fog);
+    return float4(lerp(colour, fog_colour, fog), 1.0 - fog);
+}

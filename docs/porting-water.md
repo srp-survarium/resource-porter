@@ -301,3 +301,72 @@ The two constants are fitted on Cologne's river against 0.69d's own frames
 (ground_03: the deep water's colour, the shallows' bed); 0.26's curve cannot
 be clear at 1.3 m and opaque at 5 m as 0.69d's is, so the shallows are a
 little more tinted than 0.69d's and the deep water a little less opaque.
+
+## 0.69d's water program (`forward_water_069d.ps`, with skhid-srp exe patch 221)
+
+The owner wanted 0.69d's water itself, not 0.26g's fitted to look like it ("it doesn't let light
+through as easily and tints it and doesn't have on the surface the same detail"). 0.26g's water
+pass cannot do it with any material: its fog is unlit and capped at 2.5 m, its waves are its own
+256^2 map at fixed tiling, and it has no sun term in the permutations without shadows. So the
+port ships a program of its own and the exe draws it for the materials that name it.
+
+**The program** (`shaders/forward_water_069d.ps`, HLSL): 0.26g's `forward_water.ps` of the
+permutation the river drew with (vertex input type 1, shadow map quality 3, shading 2,
+reconstructed from fxc's listing: its inputs, the refraction offset, the rain ripples, the foam,
+the sun's cascaded shadow and the atmosphere) with 0.69d's `forward_water_stage_default.ps` in
+place of the water itself:
+
+- the waves: two layers of the material's own normal map (0.69d's `t_normal`, DXT5nm), each
+  scrolled by its own tiling and scroll with its scroll time modulated by a sine along x, the
+  second's xy scaled by `-detail_factor`, blended by reoriented normal mapping;
+- the medium: alpha `(1 - e^-ad) + (1 - e^-bd)` over the scene behind (`d` the metres under the
+  surface, a the scattering and b the extinction coefficient) and in-scattered sunlight
+  `scattering_color * E * (1 - e^-ad) * k` (E the sun's illuminance, pi times 0.26g's
+  `sun_color`; k `WATER_069D_IN_SCATTERING`, fitted: 0.69d's bytecode does not say which of its
+  material fields scales that constant);
+- the sun: GGX with `a = max((1 - smoothness)^2, 0.001)`, Smith visibility with k = a / 2,
+  Schlick from 0.04, times E and N.L, in the cascaded shadow;
+- the reflection: the probe alone at its top level (0.69d's `sample_l 0`; no screen-space
+  reflection, which 0.69d's water does not have) times the split-sum environment BRDF of F0 0.04
+  (Karis's analytic fit in place of 0.69d's lookup texture);
+- everything faded in over the first `fade_depth` metres.
+
+Its parameters are float4 constants of its own in `$Globals` after 0.26g's (`water_069d_layer0`,
+`_layer1`, `_sine0`, `_sine1`, `_scattering`, `_medium`); 0.26g binds a material's constants by
+name, so the material sends them.
+
+**How a material gets it** (skhid-srp exe patch 221, `material_shaders`; its notes section 3.116).
+The converter (`water_069d_program`, with `donor_water`) writes three keys into the material's
+`material.forward.effect`:
+
+- `srp_pixel_shader = { from = "forward_water", to = "forward_water_069d" }`;
+- `srp_textures = [ { slot = "t_normal_map", texture_path = "<ns>/tiled/water/water_nmap" } ]`
+  (a `texture_*` field, so the build's texture rewrite names it; the texture is imported);
+- `srp_constants = [ { name = "water_069d_layer0", value = [...] }, ... ]`.
+
+The patch swaps the pass's family at compile_begin's begin_pass, sends the constants at its end
+and binds the texture where the water binds its own. A material without the keys, every native
+one, compiles as before.
+
+An exe without patch 221 ignores the keys: the material then draws with 0.26g's water and the
+fog colour and density fitted above, as before the program.
+
+**The build** (`scripts/build_water_069d_shader.py`): fxc 9.29.952.3111 with D3DCompiler_43 (the
+June 2010 DirectX SDK, the compiler 0.26g's blobs were made with: the vostok flake's
+`dxsdk-shader-compiler`) under Wine, `/Zpr /O3 /T ps_4_0 /E main`, into a content pack
+`water-069d` of one blob, `shaders/sm_4_0/forward_water_069d.ps/` + 67 `_`: a family
+`shaders/masks` does not list is asked for with every define `_`, so one blob serves every
+pass (as skhid-srp patch 130's twins). Its dependency table is copied from 0.26g's blob of the
+same permutation.
+
+    python3 scripts/build_water_069d_shader.py --target-db <0.26g resources.db> \
+        --fxc <dxsdk-shader-compiler>/bin --porter <vostok-port> --out <packs>/water-069d-<v> --version <v>
+
+**The same route for another material class** (grass, foliage, terrain): write the program
+against 0.26g's inputs of the class's permutation (its fxc listing names every constant and
+texture by name and slot), build it the same way under its own family name, and have the
+converter write `srp_pixel_shader` for the class's family and `srp_constants` for its
+parameters. A texture the class binds itself needs that class's texture site in the patch
+(`texture_for`); the shader and constant hooks already see every material effect.
+
+**Cost**: 398 instruction slots against 381 of 0.26g's water program at that permutation.
