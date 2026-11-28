@@ -60,19 +60,35 @@ impl Curve {
         x.powf(self.a) / (x.powf(self.d) * self.b + self.c)
     }
 
-    /// The light the curve shows as white (1), at most `limit`.
+    /// The light the curve shows as white (1), at most `limit`; for a curve whose white clip
+    /// keeps it below 1 (`a == d`: it rises to `1 / b`, School's and Vostok's 0.668), the light
+    /// where it reaches `TOP_SHARE` of its top. Taken as `limit` there, as until school-069d@8,
+    /// the exposure key put every light 0.69d shows darker than about 0.3 of its display in the
+    /// grading texture's first interval (0.26g's curve below 1/15 encoded), where the 16 texels
+    /// draw a straight line from black under 0.69d's toe: School's dark rooms showed at half
+    /// 0.69d's grey (stairs 33 -> 20 for the same light, by the two programs).
     fn white(&self, limit: f32) -> f32 {
-        if self.shown(limit) < 1.0 {
+        let top = if self.shown(limit) >= 1.0 {
+            1.0
+        } else if self.a == self.d {
+            TOP_SHARE / self.b
+        } else {
             return limit;
-        }
+        };
         let (mut lo, mut hi) = (0.0, limit);
         for _ in 0..48 {
             let mid = 0.5 * (lo + hi);
-            if self.shown(mid) < 1.0 { lo = mid } else { hi = mid }
+            if self.shown(mid) < top { lo = mid } else { hi = mid }
         }
         hi
     }
 }
+
+/// The share of its top at which a curve that never reaches 1 counts as white: with that light
+/// at 0.98 of 0.26g's curve, the grading texture's 16 texels, looked up as the program does,
+/// stay within 1.5 levels of 0.69d's display from black to the top for School's curve (0.93:
+/// 2.7, 0.98: 4.1 in the toe; the search limit 16 it took before: 15).
+const TOP_SHARE: f32 = 0.96;
 
 /// One range's grading constants per channel (`tone_mapping.ps`).
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -402,6 +418,43 @@ mod tests {
         // A positive bias darkens: the same mean sits one stop lower.
         let biased = Tone { bias: 1.0, ..rudnya() }.exposure(33001.0);
         assert!((biased.ceiling / e.ceiling - 0.5).abs() < 1e-5);
+    }
+
+    /// What the program shows for a grey light `x` through the grading texture: the curve's
+    /// output sRGB encoded, looked up at `c * 15/16 + 1/32` between the 16 texels of the grey
+    /// diagonal (linear filtering), each texel as `lut` makes it, in 8-bit levels.
+    fn through_texture(tone: &Tone, e: &Exposure, x: f32) -> f32 {
+        let encode = |v: f32| (v.max(0.0).powf(1.0 / 2.4) * 1.055 - 0.055).clamp(0.0, 1.0);
+        let decode = |v: f32| ((v + 0.055) / 1.055).max(0.0).powf(2.4);
+        let texel = |i: usize| if i == 0 { 0.0 } else { encode(tone.curve.shown(e.light(decode(i as f32 / 15.0)))) };
+        let u = ((encode(e.shown(x)) * 15.0 / 16.0 + 1.0 / 32.0) * 16.0 - 0.5).clamp(0.0, 15.0);
+        let i = u.floor() as usize;
+        let f = u - i as f32;
+        (texel(i) * (1.0 - f) + texel((i + 1).min(15)) * f) * 255.0
+    }
+
+    #[test]
+    fn a_white_clipped_curve_keeps_its_toe_in_the_grading_texture() {
+        // 0.69d level_02's (School's) curve: white clip -0.5 keeps it below 1 (its top 1 / b).
+        let school = Tone { min_ev: 11.5, max_ev: 14.0, bias: 0.0, grading: None, curve: Curve::new(1.4, 1.0, 0.18, 0.28, 20.0, -0.5) };
+        let c = school.curve;
+        assert!(c.shown(1e4) < 0.67 && (c.shown(school.curve.white(16.0)) - TOP_SHARE / c.b).abs() < 1e-4);
+        let e = school.exposure(33002.0);
+        assert!((e.key - 1.107).abs() < 2e-3, "{e:?}");
+        let encode = |v: f32| (v.max(0.0).powf(1.0 / 2.4) * 1.055 - 0.055).clamp(0.0, 1.0);
+        let worst = |e: &Exposure| {
+            (0..=200)
+                .map(|k| 10f32.powf(-3.0 + 4.3 * k as f32 / 200.0))
+                .filter(|x| encode(c.shown(*x)) * 255.0 >= 8.0)
+                .map(|x| (through_texture(&school, e, x) - encode(c.shown(x)) * 255.0).abs())
+                .fold(0.0, f32::max)
+        };
+        assert!(worst(&e) < 2.0, "{}", worst(&e));
+        // The key the search limit gave (white taken as 16) drew the toe up to 15 levels dark.
+        let old = Exposure { key: 0.1232, ..e };
+        assert!(worst(&old) > 10.0, "{}", worst(&old));
+        // Rudnya's curve reaches 1: its key stays.
+        assert!((rudnya().exposure(33001.0).key - 0.3367).abs() < 5e-4);
     }
 
     #[test]
