@@ -633,3 +633,28 @@ reused; 28.0 MiB of geometry for TDM, 31.1 MiB at most (charging stations).
 - spawns: the 133 of `logic/modes/team_deathmatch/` (team 0: 72, team 1: 61). Protective
   device moves two native battery spawners (`victory_item_spawner(23)`, `(2)`) down onto 0.69d's
   floor, which lacks what they stood on (0.34 and 0.33 m).
+
+### Grass (rules every 0.69d map takes)
+
+Cologne's grass came out sparse, short and yellow where 0.69d's is a dense, tall, dark green
+carpet (the owner's `br_battery_2`, the favela slope, the shed by the bridge). Its layers, models,
+textures and `.veg` positions are 0.69d's own, byte for byte (`moss_` is `flora/v2/grass_1_14`
+at 0.6 ± 0.1 in both projects, 16 474 instances); two engine differences drew them otherwise:
+
+* **Size.** Both builds give an instance `scale ± random_scale` (0.26g `0x160D78`, 0.69d
+  `0x2004C0042`) and both grass vertex programs draw `rows · (scale byte × 10 × position)`
+  (0.26g `vertex_base.vs` with `GrassColor`, 0.69d `g_stage_default.vs` with `WORLD_POSITION`).
+  0.69d's `add_instance` (`0x2004C03EF`..`0x2004C04CB`) keeps the scale apart (+60h) and makes
+  the rows unit length (`0x2005A9F10`): it draws `s`. 0.26g's patch
+  (`grass_patch::create_render_buffer`, `0x1CCD80`..`0x1CCF4E`) packs the scaled rows as they are,
+  clamped to [-1, 1], and their longest as the scale byte: it draws `s²` (0.36 for 0.6), and
+  above 1 `s` tall with the rows clamped. A layer's scales are therefore `√s` up to 1, ranges
+  above 1 as they are, the layer's `random_scale` over the same map (`later.rs`
+  `grass_scales_026`; Cologne: 4 layers, `moss_` 0.772 ± 0.065). Captured at 0.6, 0.775, 0.85,
+  1.0 and 1.3: 0.775 is nearest 0.69d at all three views.
+* **Translucency.** 0.26g's composition (the native branch, which these maps' markers take)
+  adds `translucency × (0.02 of the sun, unshadowed, + a sky term under the leaf)` to every
+  grass pixel; 0.69d's grass is lit through by its sun in the sun's direction (the environment's
+  `translucency_dir_power` 25). Under the bridge the port's grass glowed yellow, 58,70,37 where
+  0.69d is 28,43,30 (grass in `br_battery_2`, mean sRGB). 0.69d grass is drawn without it
+  (`use_ttranslucency` off; the permutation ships), which also leaves its translucency maps out.
