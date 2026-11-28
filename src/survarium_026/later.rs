@@ -3292,6 +3292,18 @@ pub fn convert_scene(
                 // the colour kept is `saturate(luma * blueshift + 0.21)`);
                 // 0.69d has no such term.
                 environment.set_path("properties.blueshift", ConfigValue::Float(1e6))?;
+                // 0.26g lerps the frame toward its bloom by `bloom_intensity`
+                // (`complex_post_process_blend.ps`; the bloom is six blur levels
+                // picked per pixel by the lens dirt texture where the environment
+                // names one), and 0.69d adds that share of a bloom of the light
+                // above its `bloom_luminance_threshold` (`tone_mapping.ps`). The
+                // donor's share, not the template's: native Cologne's 1.3 drew
+                // every view as its own blur (a milky veil, the dirt's blotches
+                // over the dark); 0.69d level_08's 0.02 draws a faint halo.
+                let template_bloom = environment.named("properties").and_then(|p| real(p, "bloom_intensity")).unwrap_or(0.0);
+                let donor_bloom = real(donor_environment, "bloom_intensity").unwrap_or(0.0);
+                environment.set_path("properties.bloom_intensity", ConfigValue::Float(donor_bloom))?;
+                notes.push(format!("bloom: the donor's bloom_intensity {donor_bloom} (the template's was {template_bloom})"));
                 notes.push(format!(
                     "tone: 0.69d's exposure range EV {} to {} as exposure profile marker {} (mie_fog_base_height), floor {:.6}, ceiling {:.6}, key {:.4} (resource-porter's lighting pack draws it: its exposure_profiles row); its {}curve {:?} as the scene's own colour grading texture; no blue shift",
                     tone.min_ev,

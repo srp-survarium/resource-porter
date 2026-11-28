@@ -520,8 +520,23 @@ the formulas come from both builds' shader disassembly):
   `1 - e^(-X)` until rudnya-069d@8, with key 0.2334, it put 0.69d's look on 0.74 of the
   light, every 0.69d scene shown as if lit at three quarters); and the scene's colour grading texture
   (`textures/<namespace>/color_grading/day`, 16^3) holds, for each colour 0.26's curve can
-  show, what 0.69d's grading and curve show for the light that gives it. 0.26's blue shift
-  of dark colours is off. Gone with it: `exposure_bias`, `sun_saturation`, the raising of
+  show, what 0.69d's grading and curve show for the light that gives it. A curve whose white clip
+  keeps it below 1 (`a == d`) has its white where it reaches 0.96 of its top (`TOP_SHARE`), and
+  above that white's key the key whose texture, looked up as the program looks it up, draws
+  0.69d's grey nearest (`Tone::texture_error`; never below the white's, which keeps the
+  highlights their places): 0.26g encodes its curve before the lookup without sRGB's linear
+  segment (`pow(c, 1/2.4) * 1.055 - 0.055`, 0 below 0.0008), and the 16 texels draw a straight
+  line from black to the first, so a steep toe fell in that first interval. Cologne's curve
+  (contrast 1.3, white point 2) drew the light 0.69d shows at 11 levels at 5 with the white's
+  key 0.2132 (6.9 levels at worst); its key is 0.3346 (2.7 at worst, the highlights as much as
+  the toe). School's stays the white's (1.107): no key above it draws nearer. 0.26's blue shift
+  of dark colours is off. The bloom is the donor's `bloom_intensity`, not the template's:
+  0.26g lerps the frame toward its bloom (`bloom_combine`, six blur levels picked by the lens
+  dirt texture where the environment names one) by it, 0.69d adds that share of a bloom of the
+  light above its threshold; native Cologne's 1.3 drew every Cologne v0.69 view as its own
+  blur (a milky veil, the lens dirt's blotches over the dark, the shade lifted by the sky's
+  light), its 0.02 draws a faint halo, as 0.69d does (Rudnya, School and Vostok keep their
+  templates' 0.3, 0.5 and 1 until their packs are rebuilt). Gone with the donor's tone: `exposure_bias`, `sun_saturation`, the raising of
   dark interior probes (`adaptation_gain`), the per-area gains (`area_gains`) and the floor
   under darkening lights. The pond's mist is the donor's `volume_fog`, the same program and
   constants in both builds (its colour is a constant, `color^2.2`, lit by nothing): copied
@@ -627,8 +642,9 @@ reused; 28.0 MiB of geometry for TDM, 31.1 MiB at most (charging stations).
   map-wide sphere; 60 local ones marked for the probe tiers, 3 left unmarked), its ambient lights
   as 0.26g's (165 adding, 58 brightening, 1 darkening; one it fades out farther than every spawn
   left out), its sun (0.9 at 80 degrees, tint 1.0 0.824 0.675);
-- exposure: EV 5 to 11, marker 33008 (floor 0.001628, ceiling 0.104167, key 0.1232), sky 0.8589,
-  vignette 0.12: `three-maps-021-lighting@20`'s row;
+- exposure: EV 5 to 11, marker 33008 (floor 0.001628, ceiling 0.104167, key 0.3346; 0.1232 until
+  cologne-069d@4), bloom 0.02 (the donor's; native Cologne's 1.3 until @4), sky 0.8589,
+  vignette 0.12: `three-maps-021-lighting@22`'s row (@20 with key 0.1232);
 - the donor's 6 sound emitters (4 collections, 2 singles), each in the form it plays, all of them 0.26g's own files;
 - spawns: the 133 of `logic/modes/team_deathmatch/` (team 0: 72, team 1: 61). Protective
   device moves two native battery spawners (`victory_item_spawner(23)`, `(2)`) down onto 0.69d's
