@@ -1696,20 +1696,29 @@ pub fn convert_material(
     // alpha, by a tiled mask); a manifest may name a template per switch
     // (`<category>_technique<n>[_tiled_mask]`), the category's own drawing the
     // others.
-    let blend_key = |category: Category| {
-        let effect = g_stage(donor).and_then(|s| s.named("effect"))?;
-        matches!(category, Category::VertexBlend { .. }).then(|| {
-            let technique = number(effect, "vertex_blend_technique").unwrap_or(0.0) as i32;
-            let mask = if flag(effect, "use_tiled_vertex_blended_mask") { "_tiled_mask" } else { "" };
-            format!("{}_technique{technique}{mask}", category.key())
-        })
+    //
+    // A blend whose second layer has its own normal map (`use_vertex_blended_normal`) needs a
+    // template that draws one (`..._normal`): drawn by a template without it, the base's normal
+    // map lay under the second layer too. School's dirt and rubble over its wooden floors
+    // showed the boards' grooves, lit by the sun and the probes' reflections as polished wood
+    // (45 of its 87 blends; the owner, 2026-11-28: "the glossy ground floor").
+    let blend_normal = g_stage(donor).and_then(|s| s.named("effect")).is_some_and(|e| flag(e, "use_vertex_blended_normal") && text(e, "texture_vertex_blended_normal").is_some());
+    let blend_keys = |category: Category| -> Vec<String> {
+        let Some(effect) = g_stage(donor).and_then(|s| s.named("effect")) else { return Vec::new() };
+        if !matches!(category, Category::VertexBlend { .. }) {
+            return Vec::new();
+        }
+        let technique = number(effect, "vertex_blend_technique").unwrap_or(0.0) as i32;
+        let mask = if flag(effect, "use_tiled_vertex_blended_mask") { "_tiled_mask" } else { "" };
+        let key = format!("{}_technique{technique}{mask}", category.key());
+        if blend_normal { vec![format!("{key}_normal"), key] } else { vec![key] }
     };
     let lookup = |category: Category| {
         let metal_key = format!("{}_metal", if usage.vertex_colour { vc_key(category) } else { category.key().to_owned() });
         let metal_template = metalness.as_ref().and_then(|_| templates.get(&metal_key));
         metal_template
             .map(|t| (t, true))
-            .or_else(|| blend_key(category).and_then(|k| templates.get(&k)).map(|t| (t, false)))
+            .or_else(|| blend_keys(category).iter().find_map(|k| templates.get(k)).map(|t| (t, false)))
             .or_else(|| if usage.vertex_colour { templates.get(&vc_key(category)) } else { None }.map(|t| (t, false)))
             .or_else(|| templates.get(category.key()).map(|t| (t, false)))
     };
@@ -1741,6 +1750,15 @@ pub fn convert_material(
             category.key(),
             vc_key(category)
         );
+    }
+    if blend_normal && matches!(category, Category::VertexBlend { .. }) {
+        let draws = template.named("material").and_then(|m| m.named("g_stage")).and_then(|g| g.named("effect")).is_some_and(|e| flag(e, "use_vertex_blended_normal"));
+        if !draws {
+            notes.push(format!(
+                "vertex blend: template {template_path} draws no second-layer normal map (declare {}): the base's lies under the second layer",
+                blend_keys(category).first().map_or("", String::as_str)
+            ));
+        }
     }
     let mut root = template.clone();
     match category {
@@ -1869,7 +1887,10 @@ pub fn convert_material(
                     ("texture_vertex_blended_diffuse", blend_diffuse),
                     ("texture_vertex_blended_normal", blend_normal),
                 ] {
-                    if effect_text(&root, stage, field).is_some() {
+                    // A template that draws the second layer's normal map takes
+                    // the donor's even where its own field is empty.
+                    let drawn = field == "texture_vertex_blended_normal" && effect_flag(&root, stage, "use_vertex_blended_normal");
+                    if effect_text(&root, stage, field).is_some() || drawn {
                         set_effect(&mut root, stage, field, ConfigValue::String(value))?;
                     }
                 }
@@ -6804,6 +6825,42 @@ mod tests {
         assert!(!c.notes.iter().any(|n| n.contains("blend constants are kept")), "{:?}", c.notes);
         // The masked donor keeps the category's template.
         assert_eq!(convert_material(&donor(true), vc, &templates, Gloss::Smoothness, "editor/default_nmap").unwrap().template, "tiled/x_vc");
+    }
+
+    #[test]
+    fn a_blend_with_a_second_layer_normal_map_takes_a_template_that_draws_it() {
+        let donor = material(
+            vec![
+                ("effect_id", ConfigValue::String("g_stage_default".into())),
+                ("t_albedo", ConfigValue::String("tiled/floor/pol".into())),
+                ("texture_vertex_blended_diffuse", ConfigValue::String("tiled/trash/trash_dirt".into())),
+                ("texture_vertex_blended_normal", ConfigValue::String("tiled/trash/trash_dirt_nmap".into())),
+                ("use_vertex_blended_normal", ConfigValue::Boolean(true)),
+                ("vertex_blend_technique", ConfigValue::Integer(1)),
+                ("use_tiled_vertex_blended_mask", ConfigValue::Boolean(true)),
+            ],
+            "dielectric",
+        );
+        let mut t = template(&[("use_vertex_blended_textures", true), ("use_tiled_vertex_blended_mask", true), ("use_vertex_blended_normal", false)]);
+        for (k, v) in [("texture_vertex_blended_diffuse", ConfigValue::String("native/b".into())), ("texture_vertex_blended_normal", ConfigValue::String(String::new())), ("vertex_blend_technique", ConfigValue::Integer(1))] {
+            t.set_path(&format!("material.g_stage.effect.{k}"), named(vec![("value", v)])).unwrap();
+        }
+        t.set_path("material.g_stage.with_static_vertex_color_meshes", ConfigValue::Boolean(true)).unwrap();
+        let mut templates = BTreeMap::from([("vertex_blend".to_owned(), ("tiled/x_vc".to_owned(), t.clone()))]);
+        let vc = Usage { vertex_colour: true, vegetation: false };
+        // Without a template that draws one, the base's normal map lies under the second layer: noted.
+        let c = convert_material(&donor, vc, &templates, Gloss::Smoothness, "editor/default_nmap").unwrap();
+        assert_eq!(c.template, "tiled/x_vc");
+        assert!(c.notes.iter().any(|n| n.contains("vertex_blend_technique1_tiled_mask_normal")), "{:?}", c.notes);
+        // The manifest's template of that switch draws the donor's second-layer normal map.
+        let mut drawing = t;
+        drawing.set_path("material.g_stage.effect.use_vertex_blended_normal", named(vec![("value", ConfigValue::Boolean(true))])).unwrap();
+        templates.insert("vertex_blend_technique1_tiled_mask_normal".to_owned(), ("tiled/n_vc".to_owned(), drawing));
+        let c = convert_material(&donor, vc, &templates, Gloss::Smoothness, "editor/default_nmap").unwrap();
+        assert_eq!(c.template, "tiled/n_vc");
+        assert!(!c.notes.iter().any(|n| n.contains("second-layer normal")), "{:?}", c.notes);
+        let e = c.root.named("material").unwrap().named("g_stage").unwrap().named("effect").unwrap();
+        assert_eq!(text(e, "texture_vertex_blended_normal"), Some("tiled/trash/trash_dirt_nmap"));
     }
 
     #[test]

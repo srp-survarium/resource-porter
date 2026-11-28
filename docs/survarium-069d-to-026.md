@@ -488,8 +488,13 @@ the formulas come from both builds' shader disassembly):
     moss, trash and brick patches other than 0.69d's (the lath under the wallpaper at a
     third of its tiling). The formula depends on the blend's technique and tiled-mask
     switch (linear; by the albedo's alpha; by a tiled mask), so a manifest names a template
-    per switch the category's own does not draw (`<category>_technique<n>[_tiled_mask]`:
-    Rudnya's technique 0, technique 1 without a mask, technique 2 with one, and the two-sided
+    per switch the category's own does not draw (`<category>_technique<n>[_tiled_mask][_normal]`;
+    `_normal` for a blend whose second layer has its own normal map, which 0.69d draws under
+    the second layer by the same weight as the albedo: drawn by a template without it, the
+    base's normal map lay under the second layer too, School's dirt and rubble showing its
+    wooden floors' boards and their sheen, 45 of its 87 blends; the build notes a blend whose
+    template draws none. Rudnya's:
+    technique 0, technique 1 without a mask, technique 2 with one, and the two-sided
     technique 0, each a native 0.26 blend of that switch with the category template's other
     switches, which stock 0.26 has for every combination). With one template a category,
     10 of Rudnya's 68 blends kept the template's numbers: the sheds' rusty roof sheets
@@ -530,7 +535,15 @@ the formulas come from both builds' shader disassembly):
   `1 - e^(-X)` until rudnya-069d@8, with key 0.2334, it put 0.69d's look on 0.74 of the
   light, every 0.69d scene shown as if lit at three quarters); and the scene's colour grading texture
   (`textures/<namespace>/color_grading/day`, 16^3) holds, for each colour 0.26's curve can
-  show, what 0.69d's grading and curve show for the light that gives it. 0.26's blue shift
+  show, what 0.69d's grading and curve show for the light that gives it. The key puts the light
+  0.69d shows as white at 0.98 of 0.26's curve; for a curve whose white clip keeps it below 1
+  (`a == d`, top `1 / b`: School's and Vostok's level, 0.668) the light where it reaches 0.96 of
+  its top (`TOP_SHARE`). Taken as the search limit 16 until school-069d@8, that key (0.1232)
+  put every light 0.69d shows darker than about a third of its display in the texture's first
+  interval (0.26's curve below 1/15 encoded), where the 16 texels draw a straight line from
+  black under 0.69d's toe: School's dark rooms showed at a fifth to a half of 0.69d's grey for
+  the same light (stairs 27.2 -> 5.6, corridor 22.8 -> 5.1; 25.3 and 19.9 with key 1.107).
+  0.26's blue shift
   of dark colours is off. Gone with it: `exposure_bias`, `sun_saturation`, the raising of
   dark interior probes (`adaptation_gain`), the per-area gains (`area_gains`) and the floor
   under darkening lights. The pond's mist is the donor's `volume_fog`, the same program and
