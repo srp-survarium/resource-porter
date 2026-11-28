@@ -1826,6 +1826,17 @@ pub fn convert_material(
                 let map = smoothness_map.clone().unwrap_or_else(|| albedo.clone());
                 set_effect(&mut root, stage, "texture_specular_intensity", ConfigValue::String(map))?;
             }
+            // 0.69d grass is lit through by its sun alone, in the sun's
+            // direction and shadow (the environment's translucency_dir_power
+            // 25); 0.26g's composition adds translucency x (0.02 of the sun,
+            // unshadowed, + a sky term under the leaf) to every grass pixel,
+            // so the grass under Cologne's bridge glowed yellow (58,70,37
+            // where 0.69d is 28,43,30). Off for 0.69d grass (the permutation
+            // ships: Cologne's grass drew so, no shader error in the log).
+            if category == Category::Grass && gloss == Gloss::Smoothness && effect_flag(&root, stage, "use_ttranslucency") {
+                set_effect(&mut root, stage, "use_ttranslucency", ConfigValue::Boolean(false))?;
+                notes.push("grass: no translucency (0.26g's composition lights it through unshadowed; 0.69d's back-light follows the sun)".into());
+            }
             if effect_flag(&root, stage, "use_ttranslucency") {
                 let map = text(effect, "t_translucency")
                     .filter(|_| flag(effect, "use_t_translucency"))
@@ -3152,6 +3163,60 @@ fn model_of_reference(reference: &str) -> String {
     }
 }
 
+/// The model scale 0.26g needs to draw a grass instance as large as 0.69d
+/// draws one of scale `s`.
+///
+/// Both builds give an instance `scale ± random_scale` (0.26g
+/// `0x160D78`..`0x160DC5`, 0.69d `0x2004C0042`..`0x2004C00B1`) and both grass
+/// vertex programs draw `rows · (byte scale × 10 × position)` (0.26g
+/// `vertex_base.vs` with `GrassColor`, 0.69d `g_stage_default.vs` with
+/// `WORLD_POSITION`). 0.69d's `add_instance` (`0x2004C03EF`..`0x2004C04CB`)
+/// keeps the scale apart and makes the rows unit length, so it draws `s`;
+/// 0.26g's patch (`grass_patch::create_render_buffer` `0x1CCD80`..`0x1CCF4E`)
+/// packs the scaled rows as they are, clamped to [-1, 1], and their longest
+/// as the scale byte, so it draws `s²` up to 1 and, above, `s` tall with the
+/// rows clamped (the up row is 1). So `√s` up to 1, `s` above.
+fn grass_scale_026(s: f32) -> f32 {
+    if s <= 1.0 { s.max(0.0).sqrt() } else { s }
+}
+
+/// A 0.69d vegetation layer's scales for 0.26g (`grass_scale_026`): each
+/// model's range `scale ± random_scale` mapped end to end, the layer's one
+/// `random_scale` from its models' mean by probability. Returns how many
+/// layers changed.
+fn grass_scales_026(project: &mut ConfigValue) -> Result<usize> {
+    let mut changed = 0;
+    let Some(ConfigValue::Indexed(objects)) = project.named_mut("client_objects") else { return Ok(0) };
+    for object in objects.iter_mut().filter(|o| string(o, "game_object_type") == Some("vegetation")) {
+        let Some(ConfigValue::Indexed(layers)) = object.named_mut("layers") else { continue };
+        for layer in layers.iter_mut() {
+            let spread = real(layer, "random_scale").unwrap_or(0.0);
+            let Some(ConfigValue::Indexed(models)) = layer.named_mut("model_def") else { continue };
+            let weights: Vec<(f32, f32)> =
+                models.iter().map(|m| (real(m, "probability").unwrap_or(0.0).max(0.0), real(m, "scale").unwrap_or(1.0))).collect();
+            let total: f32 = weights.iter().map(|(w, _)| w).sum();
+            let mean = if total > 0.0 {
+                weights.iter().map(|(w, s)| w * s).sum::<f32>() / total
+            } else {
+                weights.iter().map(|(_, s)| s).sum::<f32>() / weights.len().max(1) as f32
+            };
+            let ends = |s: f32| (grass_scale_026((s - spread).max(0.0)), grass_scale_026(s + spread));
+            // Ranges wholly above 1 are drawn as they are: left untouched.
+            if weights.iter().all(|(_, s)| s - spread >= 1.0) {
+                continue;
+            }
+            for model in models.iter_mut() {
+                let (low, high) = ends(real(model, "scale").unwrap_or(1.0));
+                model.set_path("scale", ConfigValue::Float((low + high) / 2.0))?;
+            }
+            let (low, high) = ends(mean);
+            layer.set_path("random_scale", ConfigValue::Float((high - low) / 2.0))?;
+            changed += 1;
+        }
+    }
+    Ok(changed)
+}
+
 /// Build the 0.26 scene from the donor's scene (a 0.69d map's TDM scene, or a
 /// lobby) and the native template. `photometric`: the donor's lights are in
 /// lux and lumen (0.69d), not 0.26's unitless intensities (0.46c2).
@@ -4436,6 +4501,14 @@ pub fn build(
     }
     let playable: BTreeSet<(String, SoundForm)> = sound_files.keys().cloned().collect();
     let mut scene = convert_scene(&donor_project, &template, &port, m.photometric(), &particles, m.ambient_sounds.is_none().then_some(&playable))?;
+    if m.source_build == SourceBuild::V069d {
+        let layers = grass_scales_026(&mut scene.project)?;
+        if layers > 0 {
+            scene.notes.push(format!(
+                "grass size: {layers} vegetation layers' model scales s as √s up to 1 (0.26g draws a grass instance at s², 0.69d at s; above 1 0.26g's clamped rows draw s tall), random_scale over the same map"
+            ));
+        }
+    }
     if let Port::Lobby(lobby) = &port {
         for prop in &lobby.native_props {
             let settings = format!("models/{}.model/settings", prop.lib);
@@ -7188,6 +7261,45 @@ mod tests {
         assert_eq!(float3(spawner.named("spawned_item").unwrap(), "position").unwrap(), [1.0, 2.75, 3.0]);
         let missing = ModeSpec { drop: vec![PlacedModel { model: "transmitter".into(), position: [9.0; 3], why: String::new() }], ..mode };
         assert!(mode_project(&scene, &native, &template, &missing, &mut notes).is_err(), "a drop that matches nothing is an error");
+    }
+
+    #[test]
+    fn grass_scales_are_what_0_26g_draws_as_0_69d_does() {
+        let model = |s: f32, p: f32| named(vec![("scale", ConfigValue::Float(s)), ("probability", ConfigValue::Float(p))]);
+        let layer = |spread: f32, models: Vec<ConfigValue>| {
+            named(vec![("random_scale", ConfigValue::Float(spread)), ("model_def", ConfigValue::Indexed(models))])
+        };
+        let mut project = named(vec![(
+            "client_objects",
+            ConfigValue::Indexed(vec![named(vec![
+                ("game_object_type", ConfigValue::String("vegetation".into())),
+                (
+                    "layers",
+                    ConfigValue::Indexed(vec![
+                        // Cologne's moss_: grass_1_14 at 0.6 ± 0.1.
+                        layer(0.1, vec![model(0.6, 1.0)]),
+                        // A far layer above 1: 0.26g draws it s tall already.
+                        layer(0.2, vec![model(5.0, 0.5)]),
+                        // Two models, one never drawn: the spread follows the drawn one.
+                        layer(0.2, vec![model(1.75, 0.0), model(0.36, 0.5)]),
+                    ]),
+                ),
+            ])]),
+        )]);
+        assert_eq!(grass_scales_026(&mut project).unwrap(), 2, "the layer above 1 is left as it is");
+        let layers = array(array(project.named("client_objects").unwrap()).unwrap()[0].named("layers").unwrap()).unwrap();
+        let scale = |l: usize, m: usize| real(&array(layers[l].named("model_def").unwrap()).unwrap()[m], "scale").unwrap();
+        let spread = |l: usize| real(&layers[l], "random_scale").unwrap();
+        // 0.26g draws s²: the range 0.5..0.7 becomes √0.5..√0.7.
+        assert!((scale(0, 0) - (0.5f32.sqrt() + 0.7f32.sqrt()) / 2.0).abs() < 1e-6);
+        assert!((spread(0) - (0.7f32.sqrt() - 0.5f32.sqrt()) / 2.0).abs() < 1e-6);
+        let (low, high) = (scale(0, 0) - spread(0), scale(0, 0) + spread(0));
+        assert!((low * low - 0.5).abs() < 1e-5 && (high * high - 0.7).abs() < 1e-5);
+        assert_eq!((scale(1, 0), spread(1)), (5.0, 0.2));
+        assert!((scale(2, 1) - (0.16f32.sqrt() + 0.56f32.sqrt()) / 2.0).abs() < 1e-6);
+        // 1.55..1.95 is drawn as it is; its mapped ends keep the same middle.
+        assert!((spread(2) - (0.56f32.sqrt() - 0.16f32.sqrt()) / 2.0).abs() < 1e-6);
+        assert!((scale(2, 0) - 1.75).abs() < 1e-6);
     }
 }
 
