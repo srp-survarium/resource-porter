@@ -365,6 +365,10 @@ the formulas come from both builds' shader disassembly):
   loader raises `sun_color` to 2.2 (0x34e447 of the 0.26g exe, through 0x1bfcb0), so the scene
   stores the colour to 1/2.2 (Rudnya's (1, 0.882, 0.753)). Written linear, the sun drew at
   (1, 0.544, 0.253) of its intensity in the game: 0.78 of its light and red.
+  Its direction is copied as it is (`sun_elevation` to `sun_angle`, `sun_azimuth` to
+  `sun_position_azimut`): both builds point the light along `(cos az cos el, -sin el, sin az
+  cos el)` (0.69d 0x20017EA30, its cos and sin Unicorn-run; 0.26g 0x34E020), and School's sky
+  is brightest at the same heading (205 degrees of the capture's yaw) in both.
 * Probes: all 69 donor volumes with their own cubemaps, each volume with its full
   rotation (the church's floor lights lie on their side, the bus stop's probe turns
   about every axis) and its diffuse light times its `multiplier` (0.69d's
@@ -627,7 +631,28 @@ Rules it added, which every 0.69d map now takes:
   School 1.301: 0.26 draws its sky that much darker) for the lighting pack's profile.
 * **0.26's own terrain effect.** 0.69d kept `g_stage_terrain` (0.26's four-layer splat) for
   ground it did not re-make (School's `terrain/02_base_test_ovrl`, Chemical Plant's
-  `04_base_final`): 0.26's material of the same name draws it.
+  `04_base_final`). The port draws it with 0.26's material of that name (its shipped
+  permutation) under the namespace, with 0.69d's maps and as 0.69d draws them
+  (`later.rs` `TerrainMap`, `surface.rs`). Both shaders weight the four layers by the mask and
+  lay the detail map over them with the overlay blend (`d < 0.5 ? 2db : 1 - 2(1-d)(1-b)`);
+  0.69d (`g_stage_terrain.ps`) samples its colour maps as sRGB (their options and trailing byte
+  say so), blends and overlays in linear light and encodes the result, 0.26
+  (`terrain_gbuffer_pass.ps`) samples them raw and overlays the encoded values. So:
+  * 0.69d's own files: School's 0.69d asphalt layer is another image (light concrete with
+    leaves, 2048, sRGB mean 147 against 0.26's cracked asphalt, 113) and its gravel
+    (`trash_dirt`) a brighter one (123 against 95); its grass, ground, mask and detail map are
+    0.26's images, which stay 0.26's files (`reuse_native_textures`). Until school-069d@9
+    the port drew 0.26's maps;
+  * the colour maps raw (`surface::raw_view`: trailing byte and `srgb` 0), as 0.26's effect
+    samples them (0.69d's sRGB view would hand it linear values to overlay);
+  * the detail map re-expressed for 0.26's overlay (`surface::linear_overlay_detail`): each
+    0.69d detail texel becomes the raw texel whose overlay in encoded values is closest, in
+    least squares over the layers' own texels, to 0.69d's linear overlay. School's mid-grey
+    detail (sRGB 97, linear 0.12) keeps 0.52 of the encoded layer in 0.69d and kept 0.76 in
+    the port: it is now 65 (64, 97, 128, 192 become 42, 65, 86, 142). The ground was 1.45
+    times too bright in albedo before the tone curve;
+  * not reproduced: the blend of two layers where the mask mixes them is still in encoded
+    values (0.69d's in linear), a difference at layer edges only.
 * **Stages 0.69d cannot make.** A stage whose effect samples a texture 0.69d does not ship is
   left out, as 0.69d leaves it out ("effect creation failed"): the stalactite anomaly's moss
   names 0.26's `_spec` map for its g_stage.
