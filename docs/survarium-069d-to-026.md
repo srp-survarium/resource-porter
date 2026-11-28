@@ -528,7 +528,10 @@ the formulas come from both builds' shader disassembly):
   atmosphere.
 * Exposure, grading and curve are 0.69d's own (`tone.rs`), not fitted to frames. 0.69d
   exposes each view by `1 / (1.2 * 2^EV)`, `EV = clamp(log2(L) + 3 + bias, min, max)` of
-  the view's metered luminance (the environment's 6 to 12.5), grades in AP1 (shadows,
+  the view's metered luminance (the environment's 6 to 12.5), white-balances it
+  (`use_white_balance`: Unreal's balance, built by the exe at 0x200557070 from
+  `white_balance_temperature` and `white_balance_tint`, a 3x3 matrix in linear sRGB that
+  `tone_mapping.ps` applies before the grading), grades in AP1 (shadows,
   midtones, highlights) and draws the curve `x^a / (x^d b + c)`. 0.26's curve follows the
   adapted mean between 0.05 and 2 only. So the scene carries an exposure marker
   (`mie_fog_base_height` 33000 + the level's number, an integer above every camera: every
@@ -548,7 +551,11 @@ the formulas come from both builds' shader disassembly):
   black under 0.69d's toe: School's dark rooms showed at a fifth to a half of 0.69d's grey for
   the same light (stairs 27.2 -> 5.6, corridor 22.8 -> 5.1; 25.3 and 19.9 with key 1.107).
   0.26's blue shift
-  of dark colours is off. Gone with it: `exposure_bias`, `sun_saturation`, the raising of
+  of dark colours is off. The grading texture includes 0.69d's white balance (`WhiteBalance`): every 0.69d
+  day map balances 6500 K with a tint of -0.07 to -0.1, which turns its light a little green
+  (grey to 0.95 1.02 0.97 at Cologne's -0.07, 0.93 1.03 0.95 at School's -0.1); left out until
+  school-069d@10, every port was less green than 0.69d (frame r/g over the kept poses, 0.69d = 1:
+  School 1.041 -> 0.981, Cologne 1.046 -> 1.014). Gone with it: `exposure_bias`, `sun_saturation`, the raising of
   dark interior probes (`adaptation_gain`), the per-area gains (`area_gains`) and the floor
   under darkening lights. The pond's mist is the donor's `volume_fog`, the same program and
   constants in both builds (its colour is a constant, `color^2.2`, lit by nothing): copied
