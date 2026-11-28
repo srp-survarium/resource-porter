@@ -77,7 +77,7 @@ grading texture, which the map's pack carries.
 | --- | --- | --- | --- | --- |
 | Rudnya v0.69 (0.69d `level_01` day, EV 6 to 12.5) | 33001 | 0.001151 | 0.104167 | 0.3367 |
 | The lobby room v0.69 (0.69d `lobby_scene/day`, EV fixed at 9.5) | 33100 | 0.104167 | 0.104167 | 0.2625 |
-| School v0.69 (0.69d `level_02` day, EV 11.5 to 14) | 33002 | 0.018414 | 0.104167 | 0.1232 |
+| School v0.69 (0.69d `level_02` day, EV 11.5 to 14; key @21) | 33002 | 0.018414 | 0.104167 | 1.107 |
 | Vostok Radar Station v0.69 (0.69d `level_03` day, EV 10 to 12) | 33003 | 0.026042 | 0.104167 | 0.1232 |
 | Cologne v0.69 (0.69d `level_08` day, EV 5 to 11; @20) | 33008 | 0.001628 | 0.104167 | 0.1232 |
 
@@ -90,6 +90,16 @@ and Vostok's from that builder too (0.0854 to 0.1232 each, with school-069d@3 an
 whose grading textures it made), and the lobby room's: 0.1820 to 0.2625, the builder's own
 number for `lobby_scene/day` (no live scene carries its marker: the shipped lobby predates the
 0.69d rules; its grading texture comes with its rebuild).
+
+@21 takes School's key from the builder's rule for a curve whose white clip keeps it below 1
+(resource-porter `tone.rs`, `TOP_SHARE`): 0.69d level_02's curve rises to 0.668 only, so the
+builder took its white as its search limit (16) and the key 0.1232 put every light 0.69d shows
+darker than about 0.3 of its display in the grading texture's first interval, a straight line
+from black under 0.69d's toe: School's dark rooms showed at a fifth to a half of 0.69d's grey
+(stairs 27 -> 5.6 mean grey). Now the light where the curve reaches 0.96 of its top lands at
+0.98 of 0.26g's curve: key 1.107, the texture within 1.5 levels of 0.69d's display; with
+school-069d@8's texture made for it the stairs show 25.3. Vostok's (33003) and Cologne's (33008)
+curves clip the same way and keep 0.1232 until their packs are rebuilt with that rule.
 
 A row's `sky` (1 when absent) scales the native sky behind its marker (`scale_sky`, after
 `build_sky`): 0.69d's sky scatters its tinted sun times `sky_intensity`, 0.26g's Rayleigh sky
