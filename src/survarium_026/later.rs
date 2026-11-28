@@ -61,6 +61,13 @@ pub struct Manifest {
     /// 0.69d's window panes made of a still-water material).
     #[serde(default)]
     pub native_materials: BTreeMap<String, String>,
+    /// 0.69d's water drawn with 0.69d's look (`donor_water_look`) on 0.26's
+    /// water material of the same name (or the category's template), where
+    /// the map is lit by the donor's sun: its colour, depth and the map-wide
+    /// probe's reflection. Off, a native water of the same name is drawn as
+    /// it is (the ports made before the rule: Rudnya, Vostok).
+    #[serde(default)]
+    pub donor_water: bool,
     /// G-stage constants set on converted materials whose donor name starts
     /// with `prefix` (every matching rule applies, in order), where the
     /// template has the field: e.g. the ground's Fresnel, which 0.26's own
@@ -2028,6 +2035,83 @@ fn donor_emission(donor: &ConfigValue, converted: &mut ConvertedMaterial, scale:
     Ok(())
 }
 
+/// The map-wide probe volume a donor-lit map gets (`donor_lighting`).
+const MAP_WIDE_PROBE: &str = "env_and_lights/probes/global";
+
+/// 0.69d's water program for 0.26g (shaders/forward_water_069d.ps, the pack
+/// water-069d), in place of 0.26g's forward_water for a material that names
+/// it (skhid-srp patch 221).
+pub const WATER_069D_PROGRAM: &str = "forward_water_069d";
+
+/// The share of 0.69d's in-scattered sunlight (`scattering_color * E * (1 -
+/// e^-a d)`) the program draws: 0.69d's program multiplies by a material
+/// constant whose source field its bytecode does not name; fitted on
+/// Cologne's river against 0.69d's frames (ground_03's deep water).
+pub const WATER_069D_IN_SCATTERING: f32 = 0.35;
+
+/// The keys skhid-srp patch 221 reads in a 0.69d water material's
+/// `material.forward.effect`: the program (`srp_pixel_shader`), 0.69d's
+/// normal map in t_normal_map (`srp_textures`, a `texture_path` the build's
+/// texture rewrite names), and its parameters as the program's float4s
+/// (`srp_constants`; their layout is the program's `water_069d_*`):
+/// layer0/1 (tile u, tile v, scroll u, scroll v), sine0/1 (sine tile,
+/// speed, amplitude; detail_factor, smoothness), scattering (the linear
+/// scattering colour, the scattering coefficient), medium (the extinction
+/// coefficient, 1 / fade depth, the probe's multiplier 1,
+/// `WATER_069D_IN_SCATTERING`).
+fn water_069d_program(root: &mut ConfigValue, e: &ConfigValue, scattering_color: [f32; 3]) -> Result<()> {
+    use crate::binary_config::NamedValue;
+    let n = |key: &str, default: f32| number(e, key).unwrap_or(default);
+    let entry = |fields: Vec<(&str, ConfigValue)>| ConfigValue::Named(fields.into_iter().map(|(name, value)| NamedValue { name: name.into(), value }).collect());
+    let float4 = |name: &str, v: [f32; 4]| entry(vec![("name", ConfigValue::String(name.into())), ("value", ConfigValue::Indexed(v.iter().map(|x| ConfigValue::Float(*x)).collect()))]);
+    let linear = scattering_color.map(|c| c.max(0.0).powf(2.2));
+    let fade = n("fade_depth", 0.05).max(0.001);
+    let constants = vec![
+        float4("water_069d_layer0", [n("uv_tiling_u_factor_0", 1.0), n("uv_tiling_v_factor_0", 1.0), n("uv_scroll_u_direction_0", 0.0), n("uv_scroll_v_direction_0", 0.0)]),
+        float4("water_069d_layer1", [n("uv_tiling_u_factor_1", 1.0), n("uv_tiling_v_factor_1", 1.0), n("uv_scroll_u_direction_1", 0.0), n("uv_scroll_v_direction_1", 0.0)]),
+        float4("water_069d_sine0", [n("sine_tile_factor_0", 0.0), n("sine_speed_0", 0.0), n("sine_amplitude_0", 0.0), n("detail_factor", 1.0)]),
+        float4("water_069d_sine1", [n("sine_tile_factor_1", 0.0), n("sine_speed_1", 0.0), n("sine_amplitude_1", 0.0), n("smoothness", 0.95)]),
+        float4("water_069d_scattering", [linear[0], linear[1], linear[2], n("scattering_coefficient", 0.0)]),
+        float4("water_069d_medium", [n("extinction_coefficient", 0.0), 1.0 / fade, 1.0, WATER_069D_IN_SCATTERING]),
+    ];
+    let base = "material.forward.effect";
+    root.set_path(&format!("{base}.srp_pixel_shader"), entry(vec![("from", ConfigValue::String("forward_water".into())), ("to", ConfigValue::String(WATER_069D_PROGRAM.into()))]))?;
+    root.set_path(&format!("{base}.srp_constants"), ConfigValue::Indexed(constants))?;
+    if let Some(normal) = text(e, "t_normal").filter(|_| flag(e, "use_t_normal")) {
+        root.set_path(
+            &format!("{base}.srp_textures"),
+            ConfigValue::Indexed(vec![entry(vec![("slot", ConfigValue::String("t_normal_map".into())), ("texture_path", ConfigValue::String(normal.replace('\\', "/")))])]),
+        )?;
+    }
+    Ok(())
+}
+
+/// 0.69d water's in-scattered sunlight over 0.26's opaque fog colour, per
+/// unit of `scattering_color` (linear) times the sun's illuminance.
+pub const WATER_SCATTER_SHARE: f32 = 0.14;
+/// 0.26's `wave_fog_density` per unit of 0.69d's `extinction_coefficient`.
+pub const WATER_DENSITY_PER_EXTINCTION: f32 = 0.47;
+
+/// 0.69d water (`forward_water_stage_default.ps`) in 0.26's
+/// `forward_water.ps` terms: `water_fog_color` and `wave_fog_density`.
+///
+/// 0.69d blends over the scene by its depth `d` under the surface with
+/// alpha `1 - e^-ad + 1 - e^-bd` and adds `scattering_color * E * (1 - e^-ad)`,
+/// `E` the sun's illuminance (`sun colour * SOLAR`, `sun_radiance` times pi):
+/// the water is lit by the sun, a clear river turns its colour with depth.
+/// 0.26 draws `lerp(fog colour, scene, T)` with
+/// `T = min(1, e^(2 - 15 density min(20 sqrt(d / 1000), 1)))` (`d` its view
+/// depth under the surface, metres; saturating at 2.5 m) and a fog colour
+/// as it is, unlit. So the fog colour is the linear scattering colour times
+/// the scene's sun illuminance (`sun` is `E / pi` in the light scale) times
+/// `WATER_SCATTER_SHARE`, and the density `WATER_DENSITY_PER_EXTINCTION`
+/// times the extinction: both fitted on Cologne's river against 0.69d's own
+/// frames (the shallows' bed clear, the deep water teal; docs/porting-water.md).
+pub fn donor_water_look(scattering_color: [f32; 3], extinction: f32, sun: [f32; 3]) -> ([f32; 4], f32) {
+    let fog = std::array::from_fn(|c| if c == 3 { 1.0 } else { scattering_color[c].max(0.0).powf(2.2) * sun[c] * std::f32::consts::PI * WATER_SCATTER_SHARE });
+    (fog, extinction.max(0.0) * WATER_DENSITY_PER_EXTINCTION)
+}
+
 /// 0.69d cuts an alpha-tested blend by its second layer's alpha where that
 /// layer is not considered opaque (`consider_blended_albedo_opaque` false);
 /// 0.26g's programs only cut by the base layer. The selector is the blend
@@ -2637,6 +2721,14 @@ pub struct GeneratedProbe {
     pub scale: LightScale,
 }
 
+/// A donor-lit scene's sun.
+#[derive(Clone, Copy, Debug)]
+pub struct SceneSun {
+    /// The radiance of a white surface facing it (`E / pi`), per channel, in
+    /// the light scale.
+    pub radiance: [f32; 3],
+}
+
 /// One 0.26 probe volume of a donor-lit map.
 struct LitVolume {
     full_name: String,
@@ -2877,7 +2969,7 @@ fn donor_lighting(probes: &[&ConfigValue], objects: &[ConfigValue], spawns: &[[f
         .clone();
     // 0.26's order: larger first; the map-wide sphere first of all.
     pending.sort_by(|a, b| b.1.sort_radius().total_cmp(&a.1.sort_radius()));
-    pending.insert(0, ("env_and_lights/probes/global".into(), map_wide, largest, ProbeReflection::Own(1.0), ProbeTier::Global));
+    pending.insert(0, (MAP_WIDE_PROBE.into(), map_wide, largest, ProbeReflection::Own(1.0), ProbeTier::Global));
     let mut volumes: Vec<LitVolume> = Vec::new();
     let mut names = BTreeSet::new();
     for (full_name, volume, probe, reflection, tier) in pending {
@@ -3110,6 +3202,8 @@ pub struct SceneReport {
     pub tone: Option<SceneTone>,
     /// A donor-lit scene's light scale and the exposure it is fixed at (EV).
     pub light_scale: Option<(LightScale, f32)>,
+    /// A donor-lit scene's sun.
+    pub sun: Option<SceneSun>,
     /// Sounds the donor's emitters kept in the scene play (`sound_name`).
     pub sounds: BTreeSet<(String, SoundForm)>,
     /// Donor textures the environment names that the target lacks.
@@ -3281,6 +3375,7 @@ pub fn convert_scene(
     let mut probe_textures = BTreeSet::new();
     let mut generated_probes = Vec::<GeneratedProbe>::new();
     let mut scene_tone = None;
+    let mut scene_sun = None;
     let mut dropped = BTreeMap::<String, usize>::new();
     if excluded > 0 {
         notes.push(format!("left out: {excluded} render instances of the excluded models and their collision"));
@@ -3322,6 +3417,7 @@ pub fn convert_scene(
             .map(|v| v * scale.0);
             let sky = super::lighting::DonorSky::read(donor_environment)?;
             let sun = sky.tinted(white);
+            scene_sun = Some(SceneSun { radiance: sun });
             let sky_scale = sky.scale_over_026(white, sun);
             let (colour, intensity) = super::lighting::sun_environment(sun);
             environment.set_path("properties.sun_color", ConfigValue::Float4([colour[0], colour[1], colour[2], 1.0]))?;
@@ -3450,7 +3546,7 @@ pub fn convert_scene(
             .context("template has no sphere probe")?
             .clone();
         global.set_path("name", ConfigValue::String("global".into()))?;
-        global.set_path("full_name", ConfigValue::String("env_and_lights/probes/global".into()))?;
+        global.set_path("full_name", ConfigValue::String(MAP_WIDE_PROBE.into()))?;
         match port {
             Port::Map(map) => {
                 if let Some(position) = map.global_probe_position {
@@ -4129,6 +4225,7 @@ pub fn convert_scene(
         generated_probes,
         tone: scene_tone,
         light_scale,
+        sun: scene_sun,
         sounds,
         environment_textures,
         decal_materials,
@@ -4939,12 +5036,24 @@ pub fn build(
             terrain_mask = Some((decoded, if invert { tile } else { 1.0 / tile }));
             continue;
         }
-        if matches!(category, Category::Glass | Category::Water) && target.is_file(&path) {
+        // 0.69d's water on its 0.26 namesake (`donor_water`): that material's
+        // own waves and foam, 0.69d's colour, depth and reflection.
+        let donor_water = m.donor_water && category == Category::Water && scene.sun.is_some();
+        if matches!(category, Category::Glass | Category::Water) && target.is_file(&path) && !donor_water {
             notes.push(format!("{material}: the native 0.26 material of the same name is used"));
             continue;
         }
-        let mut converted = convert_material(&root, *usage, &templates, m.gloss(), default_normal)
-            .with_context(|| format!("converting {material}"))?;
+        let mut converted = if donor_water && target.is_file(&path) {
+            ConvertedMaterial {
+                root: cfg(&mut target, &path).with_context(|| format!("native {material}"))?,
+                template: material.clone(),
+                category,
+                notes: vec![format!("drawn with the native {material} (0.26's water of the same name) and 0.69d's look")],
+                metal: None,
+            }
+        } else {
+            convert_material(&root, *usage, &templates, m.gloss(), default_normal).with_context(|| format!("converting {material}"))?
+        };
         if let Some((scale, ev)) = scene.light_scale {
             donor_emission(&root, &mut converted, scale, ev)?;
         }
@@ -4989,8 +5098,40 @@ pub fn build(
             // 0.26's water reflects a fixed sky probe where its screen-space
             // reflection finds nothing: in the caves it drew bright flat sheets.
             let effect = root.named("material").and_then(|m| m.named("forward_water")).and_then(|s| s.named("effect"));
-            if let Some(ConfigValue::Float4(c)) = effect.and_then(|e| value_of(e, "scattering_color")) {
-                set_effect(&mut converted.root, "forward", "water_fog_color", ConfigValue::Float4(*c))?;
+            let scattering = match effect.and_then(|e| value_of(e, "scattering_color")) {
+                Some(ConfigValue::Float4(c)) => Some(*c),
+                _ => None,
+            };
+            if let (true, Some(sun), Some(c)) = (donor_water, scene.sun, scattering) {
+                let extinction = effect.and_then(|e| number(e, "extinction_coefficient")).unwrap_or(0.0);
+                let (fog, density) = donor_water_look([c[0], c[1], c[2]], extinction, sun.radiance);
+                set_effect(&mut converted.root, "forward", "water_fog_color", ConfigValue::Float4(fog))?;
+                set_effect(&mut converted.root, "forward", "wave_fog_density", ConfigValue::Float(density))?;
+                converted.notes.push(format!(
+                    "0.69d's water (scattering colour {:?}, extinction {extinction}) under the scene's sun: fog colour {:?}, density {density:.3}",
+                    [c[0], c[1], c[2]],
+                    fog.map(|v| (v * 1000.0).round() / 1000.0)
+                ));
+                // 0.26's water reflects one cube where its screen-space
+                // reflection finds nothing; the namesake's is its own map's
+                // (or one that ships nowhere): the map-wide probe.
+                if let Some(wide) = scene.generated_probes.iter().find(|g| g.full_name == MAP_WIDE_PROBE) {
+                    let cube = format!("{}/{}", m.namespace(), wide.texture);
+                    set_effect(&mut converted.root, "forward", "texture_reflection", ConfigValue::String(cube.clone()))?;
+                    converted.notes.push(format!("reflects the map-wide probe {cube}"));
+                }
+                // 0.69d's own program where the exe draws it (skhid-srp patch
+                // 221, the pack water-069d): its waves, medium, sun and
+                // reflection from 0.69d's parameters (WATER_069D_PROGRAM).
+                if let Some(e) = effect {
+                    water_069d_program(&mut converted.root, e, [c[0], c[1], c[2]])?;
+                    if let Some(normal) = text(e, "t_normal").filter(|_| flag(e, "use_t_normal")) {
+                        textures.insert(normal.replace('\\', "/"));
+                    }
+                    converted.notes.push(format!("drawn with 0.69d's program {WATER_069D_PROGRAM} (skhid-srp patch 221): its normal map, waves, medium and sun"));
+                }
+            } else if let Some(c) = scattering {
+                set_effect(&mut converted.root, "forward", "water_fog_color", ConfigValue::Float4(c))?;
                 converted.notes.push("water fog colour: the 0.69d scattering colour".into());
             }
             let smoothness = effect.and_then(|e| number(e, "smoothness")).unwrap_or(1.0);
@@ -7300,6 +7441,24 @@ mod tests {
         // 1.55..1.95 is drawn as it is; its mapped ends keep the same middle.
         assert!((spread(2) - (0.56f32.sqrt() - 0.16f32.sqrt()) / 2.0).abs() < 1e-6);
         assert!((scale(2, 0) - 1.75).abs() < 1e-6);
+    }
+}
+
+#[cfg(test)]
+mod donor_water_tests {
+    use super::*;
+
+    #[test]
+    fn the_fog_is_the_linear_scattering_colour_under_the_sun() {
+        let sun = [10.0, 5.0, 2.0];
+        let (fog, density) = donor_water_look([0.5, 1.0, 0.0], 2.0, sun);
+        let e = std::f32::consts::PI * WATER_SCATTER_SHARE;
+        assert!((fog[0] - 0.5f32.powf(2.2) * 10.0 * e).abs() < 1e-5);
+        assert!((fog[1] - 5.0 * e).abs() < 1e-5);
+        assert_eq!(fog[2], 0.0);
+        assert_eq!(fog[3], 1.0);
+        assert!((density - 2.0 * WATER_DENSITY_PER_EXTINCTION).abs() < 1e-6);
+        assert_eq!(donor_water_look([0.2; 3], -1.0, sun).1, 0.0);
     }
 }
 
