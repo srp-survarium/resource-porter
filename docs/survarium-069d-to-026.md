@@ -509,7 +509,10 @@ the formulas come from both builds' shader disassembly):
   atmosphere.
 * Exposure, grading and curve are 0.69d's own (`tone.rs`), not fitted to frames. 0.69d
   exposes each view by `1 / (1.2 * 2^EV)`, `EV = clamp(log2(L) + 3 + bias, min, max)` of
-  the view's metered luminance (the environment's 6 to 12.5), grades in AP1 (shadows,
+  the view's metered luminance (the environment's 6 to 12.5), white-balances it
+  (`use_white_balance`: Unreal's balance, built by the exe at 0x200557070 from
+  `white_balance_temperature` and `white_balance_tint`, a 3x3 matrix in linear sRGB that
+  `tone_mapping.ps` applies before the grading), grades in AP1 (shadows,
   midtones, highlights) and draws the curve `x^a / (x^d b + c)`. 0.26's curve follows the
   adapted mean between 0.05 and 2 only. So the scene carries an exposure marker
   (`mie_fog_base_height` 33000 + the level's number, an integer above every camera: every
@@ -530,7 +533,11 @@ the formulas come from both builds' shader disassembly):
   (contrast 1.3, white point 2) drew the light 0.69d shows at 11 levels at 5 with the white's
   key 0.2132 (6.9 levels at worst); its key is 0.3346 (2.7 at worst, the highlights as much as
   the toe). School's stays the white's (1.107): no key above it draws nearer. 0.26's blue shift
-  of dark colours is off. The bloom is the donor's `bloom_intensity`, not the template's:
+  of dark colours is off. The grading texture includes 0.69d's white balance (`WhiteBalance`): every 0.69d
+  day map balances 6500 K with a tint of -0.07 to -0.1, which turns its light a little green
+  (grey to 0.95 1.02 0.97 at Cologne's -0.07, 0.93 1.03 0.95 at School's -0.1); left out until
+  cologne-069d@4, every port was less green than 0.69d (frame r/g over the kept poses, 0.69d = 1:
+  School 1.041 -> 0.981, Cologne 1.046 -> 1.014). The bloom is the donor's `bloom_intensity`, not the template's:
   0.26g lerps the frame toward its bloom (`bloom_combine`, six blur levels picked by the lens
   dirt texture where the environment names one) by it, 0.69d adds that share of a bloom of the
   light above its threshold; native Cologne's 1.3 drew every Cologne v0.69 view as its own

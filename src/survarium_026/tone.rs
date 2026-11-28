@@ -158,7 +158,66 @@ pub struct Tone {
     /// `auto_exposure_bias` (EV added: positive is darker).
     pub bias: f32,
     pub grading: Option<Grading>,
+    /// `use_white_balance`'s matrix, applied to the exposed colour before the grading
+    /// (`tone_mapping.ps`: `cb4[3..5].xyz` when `cb4[12].w` is set).
+    pub white_balance: Option<WhiteBalance>,
     pub curve: Curve,
+}
+
+/// 0.69d's white balance (Unreal's, ported to the exe: 0x200557070 builds it from
+/// `white_balance_temperature` and `white_balance_tint`): the source white is the daylight
+/// (Planckian below 4000 K) chromaticity of the temperature, moved along the isotherm by
+/// `tint * 0.05` in uv (the direction `normalize(u, v)`, as the exe has it), adapted to D65 by
+/// Bradford, in linear sRGB. Every 0.69d day map balances 6500 K with a tint of -0.07 to -0.1,
+/// which turns its light a little green.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct WhiteBalance(pub [[f32; 3]; 3]);
+
+impl WhiteBalance {
+    pub fn new(temperature: f32, tint: f32) -> Self {
+        let t = temperature;
+        let daylight = {
+            // Planck's law's revised constant: 6500 is D65.
+            let t = t * (1.4388 / 1.438);
+            let x = if t <= 7000.0 {
+                0.244_063 + (99.11 + (2_967_800.0 - 4_607_000_000.0 / t) / t) / t
+            } else {
+                0.237_04 + (247.48 + (1_901_800.0 - 2_006_400_000.0 / t) / t) / t
+            };
+            [x, -3.0 * x * x + 2.87 * x - 0.275]
+        };
+        let u = (0.860_117_757 + 1.541_182_54e-4 * t + 1.286_412_12e-7 * t * t) / (1.0 + 8.424_202_35e-4 * t + 7.081_451_63e-7 * t * t);
+        let v = (0.317_398_726 + 4.228_062_45e-5 * t + 4.204_816_91e-8 * t * t) / (1.0 - 2.897_418_16e-5 * t + 1.614_560_53e-7 * t * t);
+        let xy = |u: f32, v: f32| [3.0 * u / (2.0 * u - 8.0 * v + 4.0), 2.0 * v / (2.0 * u - 8.0 * v + 4.0)];
+        let planck = xy(u, v);
+        let len = (u * u + v * v).sqrt();
+        let isothermal = xy(u - v / len * tint * 0.05, v + u / len * tint * 0.05);
+        let base = if t < 4000.0 { planck } else { daylight };
+        let source = [base[0] + isothermal[0] - planck[0], base[1] + isothermal[1] - planck[1]];
+        let adapt = chromatic_adaptation(source, [0.3127, 0.329]);
+        Self(mul3(XYZ_TO_SRGB, mul3(adapt, SRGB_TO_XYZ)))
+    }
+
+    pub fn balanced(&self, rgb: [f32; 3]) -> [f32; 3] {
+        self.0.map(|row| dot(row, rgb))
+    }
+}
+
+const SRGB_TO_XYZ: [[f32; 3]; 3] = [[0.412_456_4, 0.357_576_1, 0.180_437_5], [0.212_672_9, 0.715_152_2, 0.072_175], [0.019_333_9, 0.119_192, 0.950_304_1]];
+const XYZ_TO_SRGB: [[f32; 3]; 3] = [[3.240_97, -1.537_383_2, -0.498_610_76], [-0.969_243_65, 1.875_967_5, 0.041_555_06], [0.055_630_08, -0.203_976_96, 1.056_971_5]];
+const BRADFORD: [[f32; 3]; 3] = [[0.8951, 0.2664, -0.1614], [-0.7502, 1.7135, 0.0367], [0.0389, -0.0685, 1.0296]];
+const BRADFORD_INVERSE: [[f32; 3]; 3] = [[0.986_992_9, -0.147_054_3, 0.159_962_7], [0.432_305_3, 0.518_360_3, 0.049_291_2], [-0.008_528_7, 0.040_042_8, 0.968_486_7]];
+
+fn mul3(a: [[f32; 3]; 3], b: [[f32; 3]; 3]) -> [[f32; 3]; 3] {
+    std::array::from_fn(|i| std::array::from_fn(|j| (0..3).map(|k| a[i][k] * b[k][j]).sum()))
+}
+
+/// Bradford's adaptation from the white `from` to `to` (CIE xy; the exe's 0x200556d20).
+fn chromatic_adaptation(from: [f32; 2], to: [f32; 2]) -> [[f32; 3]; 3] {
+    let xyz = |c: [f32; 2]| [c[0] / c[1].max(1e-10), 1.0, (1.0 - c[0] - c[1]) / c[1].max(1e-10)];
+    let (src, dst) = (BRADFORD.map(|row| dot(row, xyz(from))), BRADFORD.map(|row| dot(row, xyz(to))));
+    let scale: [[f32; 3]; 3] = std::array::from_fn(|i| std::array::from_fn(|j| if i == j { dst[i] / src[i] } else { 0.0 }));
+    mul3(BRADFORD_INVERSE, mul3(scale, BRADFORD))
 }
 
 /// The native tone block's constants for a 0.69d scene (resource-porter's
@@ -249,6 +308,8 @@ impl Tone {
             max_ev: number(environment, "max_auto_exposure_value").context("max_auto_exposure_value")?,
             bias: n("auto_exposure_bias", 0.0),
             grading,
+            white_balance: matches!(environment.named("use_white_balance"), Some(ConfigValue::Boolean(true)))
+                .then(|| WhiteBalance::new(n("white_balance_temperature", 6500.0), n("white_balance_tint", 0.0))),
             curve: Curve::new(
                 n("tone_mapping_contrast", 1.2),
                 n("tone_mapping_shoulder", 1.0),
@@ -266,6 +327,7 @@ impl Tone {
     /// What 0.69d shows (linear, before its sRGB encode) for an exposed
     /// colour.
     pub fn shown(&self, rgb: [f32; 3]) -> [f32; 3] {
+        let rgb = self.white_balance.map_or(rgb, |w| w.balanced(rgb));
         self.grading.map_or(rgb, |g| g.graded(rgb)).map(|v| self.curve.shown(v))
     }
 
@@ -400,6 +462,7 @@ mod tests {
                 shadows_max: 0.02,
                 highlights_min: 0.75,
             }),
+            white_balance: None,
             curve: Curve::new(1.3, 0.0, 0.28, 0.18, 2.0, -0.5),
         }
     }
@@ -486,7 +549,7 @@ mod tests {
     #[test]
     fn a_white_clipped_curve_keeps_its_toe_in_the_grading_texture() {
         // 0.69d level_02's (School's) curve: white clip -0.5 keeps it below 1 (its top 1 / b).
-        let school = Tone { min_ev: 11.5, max_ev: 14.0, bias: 0.0, grading: None, curve: Curve::new(1.4, 1.0, 0.18, 0.28, 20.0, -0.5) };
+        let school = Tone { min_ev: 11.5, max_ev: 14.0, bias: 0.0, grading: None, white_balance: None, curve: Curve::new(1.4, 1.0, 0.18, 0.28, 20.0, -0.5) };
         let c = school.curve;
         assert!(c.shown(1e4) < 0.67 && (c.shown(school.curve.white(16.0)) - TOP_SHARE / c.b).abs() < 1e-4);
         let e = school.exposure(33002.0);
@@ -511,7 +574,7 @@ mod tests {
     fn a_white_clipped_curve_with_a_steep_toe_takes_a_higher_key() {
         // 0.69d level_08's (Cologne's) curve: contrast 1.3, white point 2, white clip -0.5:
         // it rises to 1 / b = 0.896 only.
-        let cologne = Tone { min_ev: 5.0, max_ev: 11.0, bias: 0.0, grading: None, curve: Curve::new(1.3, 1.0, 0.28, 0.18, 2.0, -0.5) };
+        let cologne = Tone { min_ev: 5.0, max_ev: 11.0, bias: 0.0, grading: None, white_balance: None, curve: Curve::new(1.3, 1.0, 0.28, 0.18, 2.0, -0.5) };
         assert!(cologne.curve.shown(1e4) < 0.9);
         let e = cologne.exposure(33008.0);
         // The white's key (0.2132) left the toe up to 6.9 levels dark (the light 0.69d shows
@@ -523,7 +586,7 @@ mod tests {
         assert!(cologne.texture_error(&e) < 2.8, "{}", cologne.texture_error(&e));
         assert!((cologne.through_texture(&e, 0.0119) - 10.9).abs() < 3.0);
         // School's key stays the white's: no key above it draws its texture nearer.
-        let school = Tone { min_ev: 11.5, max_ev: 14.0, bias: 0.0, grading: None, curve: Curve::new(1.4, 1.0, 0.18, 0.28, 20.0, -0.5) };
+        let school = Tone { min_ev: 11.5, max_ev: 14.0, bias: 0.0, grading: None, white_balance: None, curve: Curve::new(1.4, 1.0, 0.18, 0.28, 20.0, -0.5) };
         assert!((school.exposure(33002.0).key - 1.107).abs() < 2e-3);
     }
 
@@ -576,5 +639,24 @@ mod tests {
         // A header of another shape is refused.
         like[12] = 32;
         assert!(tone.lut(&e, &like).is_err());
+    }
+}
+#[cfg(test)]
+mod wb_tests {
+    use super::*;
+
+    #[test]
+    fn white_balance_at_d65_without_tint_is_nearly_none_and_a_negative_tint_turns_grey_green() {
+        let none = WhiteBalance::new(6500.0, 0.0);
+        for i in 0..3 {
+            for j in 0..3 {
+                assert!((none.0[i][j] - if i == j { 1.0 } else { 0.0 }).abs() < 0.01, "{:?}", none.0);
+            }
+        }
+        for tint in [-0.07f32, -0.1] {
+            let grey = WhiteBalance::new(6500.0, tint).balanced([1.0, 1.0, 1.0]);
+            eprintln!("tint {tint}: grey -> {grey:?}, r/g {:.4} b/g {:.4}", grey[0] / grey[1], grey[2] / grey[1]);
+            assert!(grey[1] > grey[0] && grey[1] > grey[2], "{grey:?}");
+        }
     }
 }
