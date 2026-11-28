@@ -79,7 +79,7 @@ grading texture, which the map's pack carries.
 | The lobby room v0.69 (0.69d `lobby_scene/day`, EV fixed at 9.5) | 33100 | 0.104167 | 0.104167 | 0.2625 |
 | School v0.69 (0.69d `level_02` day, EV 11.5 to 14; key @21) | 33002 | 0.018414 | 0.104167 | 1.107 |
 | Vostok Radar Station v0.69 (0.69d `level_03` day, EV 10 to 12) | 33003 | 0.026042 | 0.104167 | 0.1232 |
-| Cologne v0.69 (0.69d `level_08` day, EV 5 to 11; @20) | 33008 | 0.001628 | 0.104167 | 0.1232 |
+| Cologne v0.69 (0.69d `level_08` day, EV 5 to 11; @20, key @22) | 33008 | 0.001628 | 0.104167 | 0.3346 |
 
 The curve is `1 - 2^(-X)`: sm_4_0's `exp` is `2^x` and its `log` is `log2` (the native block
 has no `log2(e)` before them), and a key is for that base. Up to @14 the map builder took the
@@ -98,8 +98,18 @@ darker than about 0.3 of its display in the grading texture's first interval, a 
 from black under 0.69d's toe: School's dark rooms showed at a fifth to a half of 0.69d's grey
 (stairs 27 -> 5.6 mean grey). Now the light where the curve reaches 0.96 of its top lands at
 0.98 of 0.26g's curve: key 1.107, the texture within 1.5 levels of 0.69d's display; with
-school-069d@8's texture made for it the stairs show 25.3. Vostok's (33003) and Cologne's (33008)
-curves clip the same way and keep 0.1232 until their packs are rebuilt with that rule.
+school-069d@8's texture made for it the stairs show 25.3. Vostok's (33003) curve clips the same way
+and keeps 0.1232 until its pack is rebuilt with that rule.
+
+@22 takes Cologne's key from that rule and the one after it (resource-porter
+`fix/cologne-069d-tone-key`): with its white at 0.96 of its top 0.69d level_08's curve (contrast
+1.3, white point 2, top 0.896) gave 0.2132, which still left its toe in the texture's first
+interval (0.26g encodes its curve before the lookup without sRGB's linear segment, 0 below
+0.0008: the light 0.69d shows at 11 levels drawn at 5); above the white's key the builder takes
+the key whose texture draws 0.69d's grey nearest, 0.3346 (2.7 levels at worst). Its grading
+texture comes with cologne-069d@4. Against @21 only the 10 `complex_post_process_blend.ps`
+programs change, each by the one literal of the 33008 branch (0.1232 -> 0.3346) and its
+checksum.
 
 A row's `sky` (1 when absent) scales the native sky behind its marker (`scale_sky`, after
 `build_sky`): 0.69d's sky scatters its tinted sun times `sky_intensity`, 0.26g's Rayleigh sky
