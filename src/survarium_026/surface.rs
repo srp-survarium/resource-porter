@@ -377,9 +377,129 @@ pub fn metal_maps(albedo: &[u8], metalness: &MetalInput, colour: [f32; 3]) -> Re
     Ok(MetalMaps { diffuse, fresnel, mean_fresnel: (sum / count.max(1) as f64) as f32 })
 }
 
+// ---------------------------------------------------------------------------
+// 0.26's own terrain effect (`g_stage_terrain`) with 0.69d's maps
+// ---------------------------------------------------------------------------
+//
+// Both builds draw the same four-layer splat: the layers weighted by the mask,
+// then the detail map laid over them with the overlay blend (`d < 0.5 ? 2 d b
+// : 1 - 2 (1 - d)(1 - b)`). 0.69d samples its colour maps as sRGB (their
+// options and trailing byte say so), blends and overlays in linear light and
+// encodes the result (`g_stage_terrain.ps`); 0.26 samples them raw and
+// overlays the encoded values (`terrain_gbuffer_pass.ps`). The same detail
+// texel therefore darkens 0.69d's ground far more: School's mid-grey detail
+// map (sRGB 97, linear 0.12) halves 0.69d's ground where it keeps 0.76 of
+// 0.26's.
+
+/// The colour maps as 0.26's terrain effect samples them: raw, the trailing
+/// colour-space byte linear (0). The layout is checked, the texels kept.
+pub fn raw_view(dds: &[u8]) -> Result<Vec<u8>> {
+    let t = Blocks::new(dds)?;
+    let end = t.offset(t.levels);
+    ensure!(dds.len() == end + 1, "a DDS of {} bytes, its chain needs {end} and the colour-space byte", dds.len());
+    let mut out = dds.to_vec();
+    out[end] = 0;
+    Ok(out)
+}
+
+/// How often each 8-bit value occurs in the level-0 colours of `dds` (every
+/// channel): what the detail map is laid over.
+pub fn texel_histogram(dds: &[u8], histogram: &mut [u64; 256]) -> Result<()> {
+    let t = Blocks::new(dds)?;
+    let (across, down) = t.grid(0);
+    for by in 0..down {
+        for bx in 0..across {
+            let (colours, cut) = t.colours(0, bx, by);
+            for (c, _) in colours.iter().zip(cut).filter(|(_, cut)| !cut) {
+                for v in c {
+                    histogram[*v as usize] += 1;
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
+fn overlay(d: f32, b: f32) -> f32 {
+    if d < 0.5 { 2.0 * d * b } else { 1.0 - 2.0 * (1.0 - d) * (1.0 - b) }
+}
+
+/// For each 0.69d detail texel (sRGB), the raw texel 0.26's overlay needs to
+/// show what 0.69d's linear overlay shows over layers whose encoded values
+/// occur as `histogram` says: the least-squares value over them.
+pub fn linear_overlay_table(histogram: &[u64; 256]) -> [u8; 256] {
+    let encode = |v: f32| srgb_encode(v) as f32 / 255.0;
+    let weights: Vec<(f32, f32, f64)> = (0..256)
+        .filter(|b| histogram[*b] > 0)
+        .map(|b| (b as f32 / 255.0, srgb_decode(b as u8), histogram[b] as f64))
+        .collect();
+    std::array::from_fn(|d| {
+        let linear = srgb_decode(d as u8);
+        let want: Vec<f32> = weights.iter().map(|(_, b, _)| encode(overlay(linear, *b))).collect();
+        (0..=255u8)
+            .min_by(|x, y| {
+                let error = |c: u8| {
+                    let c = c as f32 / 255.0;
+                    weights.iter().zip(&want).map(|((b, _, w), want)| w * f64::from((overlay(c, *b) - want).powi(2))).sum::<f64>()
+                };
+                error(*x).total_cmp(&error(*y))
+            })
+            .unwrap()
+    })
+}
+
+/// 0.69d's detail map re-expressed for 0.26's overlay (`linear_overlay_table`),
+/// every level of its chain, raw (trailing byte 0).
+pub fn linear_overlay_detail(detail: &[u8], table: &[u8; 256]) -> Result<Vec<u8>> {
+    let t = Blocks::new(detail)?;
+    ensure!(t.block == 8, "a detail map in DXT1");
+    let end = t.offset(t.levels);
+    ensure!(detail.len() == end + 1, "a DDS of {} bytes, its chain needs {end} and the colour-space byte", detail.len());
+    let mut out = detail[..128].to_vec();
+    for level in 0..t.levels {
+        let (across, down) = t.grid(level);
+        for by in 0..down {
+            for bx in 0..across {
+                let (colours, cut) = t.colours(level, bx, by);
+                out.extend_from_slice(&colour_block(&colours.map(|c| c.map(|v| table[v as usize])), &cut));
+            }
+        }
+    }
+    out.push(0);
+    Ok(out)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_detail_darkens_as_0_69d_overlays_it() {
+        // Layers of mid-grey, as School's: 0.69d's linear overlay of its
+        // sRGB-97 detail keeps about 0.52 of the encoded layer, 0.26's of the
+        // same texel 0.76; the table gives 0.26 a texel that keeps 0.52.
+        let mut histogram = [0u64; 256];
+        for v in 90..160 {
+            histogram[v] = 1;
+        }
+        let table = linear_overlay_table(&histogram);
+        let kept = |d: u8| 2.0 * d as f32 / 255.0;
+        assert!((kept(table[97]) - 0.52).abs() < 0.03, "{}", table[97]);
+        // White and black stay; the table rises.
+        assert_eq!((table[0], table[255]), (0, 255));
+        assert!(table.windows(2).all(|w| w[0] <= w[1]));
+        // Through a texture, every level, the colour-space byte linear.
+        let srgb = dxt1([97, 97, 97], 3);
+        let mut detail = srgb.clone();
+        *detail.last_mut().unwrap() = 0;
+        let out = linear_overlay_detail(&srgb, &table).unwrap();
+        assert_eq!((out.len(), out[out.len() - 1]), (detail.len(), 0));
+        let b = Blocks::new(&out).unwrap();
+        for level in 0..3 {
+            assert!(b.colours(level, 0, 0).0.iter().all(|c| c[0].abs_diff(table[97]) <= 4), "{level}");
+        }
+        assert_eq!(raw_view(&srgb).unwrap(), detail);
+    }
 
     #[test]
     fn gloss_follows_the_two_alphas() {
