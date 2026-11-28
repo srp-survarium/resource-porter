@@ -536,7 +536,11 @@ the formulas come from both builds' shader disassembly):
   light above its threshold; native Cologne's 1.3 drew every Cologne v0.69 view as its own
   blur (a milky veil, the lens dirt's blotches over the dark, the shade lifted by the sky's
   light), its 0.02 draws a faint halo, as 0.69d does (Rudnya, School and Vostok keep their
-  templates' 0.3, 0.5 and 1 until their packs are rebuilt). Gone with the donor's tone: `exposure_bias`, `sun_saturation`, the raising of
+  templates' 0.3, 0.5 and 1 until their packs are rebuilt). No god rays: the template's
+  (`god_rays.ps`, a radial blur of the sky round the sun added before the curve in its warm
+  `god_rays_color_1/2`) are its own sun effect, not 0.69d's light shafts, which 0.26g has no
+  program for; native Cologne's 1.65 laid a warm glow over the bridge's girders round the sun
+  (Rudnya's 5, School's 0 and Vostok's 0.65 stay until they are rebuilt). Gone with the donor's tone: `exposure_bias`, `sun_saturation`, the raising of
   dark interior probes (`adaptation_gain`), the per-area gains (`area_gains`) and the floor
   under darkening lights. The pond's mist is the donor's `volume_fog`, the same program and
   constants in both builds (its colour is a constant, `color^2.2`, lit by nothing): copied
@@ -643,7 +647,8 @@ reused; 28.0 MiB of geometry for TDM, 31.1 MiB at most (charging stations).
   as 0.26g's (165 adding, 58 brightening, 1 darkening; one it fades out farther than every spawn
   left out), its sun (0.9 at 80 degrees, tint 1.0 0.824 0.675);
 - exposure: EV 5 to 11, marker 33008 (floor 0.001628, ceiling 0.104167, key 0.3346; 0.1232 until
-  cologne-069d@4), bloom 0.02 (the donor's; native Cologne's 1.3 until @4), sky 0.8589,
+  cologne-069d@4), bloom 0.02 (the donor's; native Cologne's 1.3 until @4), no god rays (1.65 until @4),
+  sky 0.8589,
   vignette 0.12: `three-maps-021-lighting@22`'s row (@20 with key 0.1232);
 - the donor's 6 sound emitters (4 collections, 2 singles), each in the form it plays, all of them 0.26g's own files;
 - spawns: the 133 of `logic/modes/team_deathmatch/` (team 0: 72, team 1: 61). Protective
