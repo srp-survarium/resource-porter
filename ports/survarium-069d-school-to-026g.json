@@ -105,6 +105,8 @@
     "vertex_blend_two_sided": "tiled/concrete/concrete_01_floor_burned_vc",
     "vertex_blend_technique0": "tiled/concrete/concrete_split_concrete_03_vc",
     "vertex_blend_technique1": "tiled/stucco/stucco_dirt_trash_bricks_vc",
+    "vertex_blend_technique0_normal": "tiled/bricks/brick_05_stucco_09_vc",
+    "vertex_blend_technique1_tiled_mask_normal": "tiled/bricks/brick_02_top_vc",
     "vertex_blend_technique2_tiled_mask": "tiled/floor/floor_trash_vc",
     "vertex_blend_two_sided_technique0": "tiled/concrete/concrete_black_greenwall_vc",
     "vertex_blend_alpha_test": "tiled/stucco/stucco_wood_stucco_mask_03_vc",
