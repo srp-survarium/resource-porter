@@ -90,6 +90,10 @@ impl Curve {
 /// 2.7, 0.98: 4.1 in the toe; the search limit 16 it took before: 15).
 const TOP_SHARE: f32 = 0.96;
 
+/// Keys tried above the white's, in steps of a twentieth of an octave up to two octaves (`Tone::exposure`).
+const KEY_STEPS: u32 = 40;
+const KEY_STEPS_PER_OCTAVE: f32 = 20.0;
+
 /// One range's grading constants per channel (`tone_mapping.ps`).
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct Range {
@@ -277,7 +281,53 @@ impl Tone {
         let (gain, _) = exposure.at_ceiling();
         let white = self.curve.white(16.0);
         exposure.key = -(0.02f32).log2() * 10.0 * ceiling / (white * gain).powf(1.2);
+        // A curve that never reaches 1 (its white taken at `TOP_SHARE` of its top) can still
+        // leave its toe in the texture's first interval: 0.26g's encode before the lookup
+        // (`pow(c, 1/2.4) * 1.055 - 0.055`, no linear segment) is 0 for every colour its curve
+        // shows below 0.0008, and the 16 texels draw a straight line from black to the first.
+        // Cologne's (contrast 1.3, white point 2) drew the light 0.69d shows at 11 levels at 5
+        // and at 18 at 14 with the white's key (0.2132): its shade under the bridge near black.
+        // So above the white's key, the key whose texture draws 0.69d's grey nearest
+        // (`texture_error`); never below it, which keeps the whites their places.
+        if self.curve.a == self.curve.d && self.curve.shown(16.0) < 1.0 {
+            let white_key = exposure.key;
+            let mut best = (self.texture_error(&exposure), white_key);
+            for step in 1..=KEY_STEPS {
+                let key = white_key * 2f32.powf(step as f32 / KEY_STEPS_PER_OCTAVE);
+                let error = self.texture_error(&Exposure { key, ..exposure });
+                if error < best.0 {
+                    best = (error, key);
+                }
+            }
+            exposure.key = best.1;
+        }
         exposure
+    }
+
+    /// What the program shows for a grey light `x` (0.26g's scale at the ceiling) through the
+    /// grading texture made for `e`, in 8-bit levels: 0.26g's curve, encoded as the program
+    /// encodes it, looked up at `c * 15/16 + 1/32` between the 16 texels of the grey diagonal
+    /// (linear filtering), each texel 0.69d's curve for the light that gives it.
+    fn through_texture(&self, e: &Exposure, x: f32) -> f32 {
+        let encode = |v: f32| (v.max(0.0).powf(1.0 / 2.4) * 1.055 - 0.055).clamp(0.0, 1.0);
+        let decode = |v: f32| ((v + 0.055) / 1.055).max(0.0).powf(2.4);
+        let texel = |i: usize| if i == 0 { 0.0 } else { encode(self.curve.shown(e.light(decode(i as f32 / 15.0)))) };
+        let u = ((encode(e.shown(x)) * 15.0 / 16.0 + 1.0 / 32.0) * 16.0 - 0.5).clamp(0.0, 15.0);
+        let i = u.floor() as usize;
+        let f = u - i as f32;
+        (texel(i) * (1.0 - f) + texel((i + 1).min(15)) * f) * 255.0
+    }
+
+    /// The most the texture made for `e` misses 0.69d's display of a grey light by, in 8-bit
+    /// levels, over every light 0.69d shows at 8 levels or more (10^-3 to 20 of the scale).
+    fn texture_error(&self, e: &Exposure) -> f32 {
+        let encode = |v: f32| (v.max(0.0).powf(1.0 / 2.4) * 1.055 - 0.055).clamp(0.0, 1.0);
+        (0..=400)
+            .map(|k| 10f32.powf(-3.0 + 4.3 * k as f32 / 400.0))
+            .map(|x| (x, encode(self.curve.shown(x)) * 255.0))
+            .filter(|(_, shown)| *shown >= 8.0)
+            .map(|(x, shown)| (self.through_texture(e, x) - shown).abs())
+            .fold(0.0, f32::max)
     }
 
     /// The scene's colour grading texture, on a native one's header
@@ -455,6 +505,26 @@ mod tests {
         assert!(worst(&old) > 10.0, "{}", worst(&old));
         // Rudnya's curve reaches 1: its key stays.
         assert!((rudnya().exposure(33001.0).key - 0.3367).abs() < 5e-4);
+    }
+
+    #[test]
+    fn a_white_clipped_curve_with_a_steep_toe_takes_a_higher_key() {
+        // 0.69d level_08's (Cologne's) curve: contrast 1.3, white point 2, white clip -0.5:
+        // it rises to 1 / b = 0.896 only.
+        let cologne = Tone { min_ev: 5.0, max_ev: 11.0, bias: 0.0, grading: None, curve: Curve::new(1.3, 1.0, 0.28, 0.18, 2.0, -0.5) };
+        assert!(cologne.curve.shown(1e4) < 0.9);
+        let e = cologne.exposure(33008.0);
+        // The white's key (0.2132) left the toe up to 6.9 levels dark (the light 0.69d shows
+        // at 11 drawn at 5); the key the texture draws best with misses by 2.7 at most, in the
+        // highlights as much as in the toe.
+        let white = Exposure { key: 0.2132, ..e };
+        assert!(cologne.texture_error(&white) > 6.5, "{}", cologne.texture_error(&white));
+        assert!((e.key - 0.3346).abs() < 1e-3, "{e:?}");
+        assert!(cologne.texture_error(&e) < 2.8, "{}", cologne.texture_error(&e));
+        assert!((cologne.through_texture(&e, 0.0119) - 10.9).abs() < 3.0);
+        // School's key stays the white's: no key above it draws its texture nearer.
+        let school = Tone { min_ev: 11.5, max_ev: 14.0, bias: 0.0, grading: None, curve: Curve::new(1.4, 1.0, 0.18, 0.28, 20.0, -0.5) };
+        assert!((school.exposure(33002.0).key - 1.107).abs() < 2e-3);
     }
 
     #[test]
