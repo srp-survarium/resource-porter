@@ -647,6 +647,16 @@ none is larger than 0.26g's stock maps use for its kind (2048; terrain normal an
 maps 1024). `reuse_native_textures`: 238 of the 463 are the same image as 0.26g's file at
 the same path (0.69d re-encoded what it kept: about 1 level apart, its retouched ones 3 to
 60) and are drawn from it, 345 MiB not imported; the other 225 (297 MiB) are imported.
+The same holds between the 0.69d maps (`--shared-pack`, `shared_textures.rs`; owner,
+2026-11-29: "we had dedup mechanisms hopefully we use them"): a texture a map's materials
+bind whose bytes and options equal a file an earlier 0.69d pack ships (skhid-srp's
+release/content.tsv order: Rudnya, Vostok, School, Cologne) is drawn from that pack's file,
+and the map's pack requires that pack (the bundle's `shared-packs.json`, carried into
+pack.json's `requires`). The earlier packs are the ones built with it, in order, so a
+reference names bytes that ship; a texture anything but a material names stays the map's own
+(the build stops otherwise). Before it, Vostok, School and Cologne copied 158, 265 and 85 MB
+of Rudnya's and each other's textures under their own namespaces (vostok-069d@6,
+school-069d@10, cologne-069d@4).
 LOD0 and LOD-less surfaces keep their authored geometry (no `lod0_*`); only authored
 far LODs are simplified (110 k -> 52 k triangles). The terrain keeps every vertex:
 simplified tiles under full-density blend overlays (`*_vc`) left the overlays up to 2 m

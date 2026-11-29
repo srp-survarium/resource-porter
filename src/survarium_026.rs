@@ -15,6 +15,7 @@ use std::{
 mod early;
 pub mod later;
 pub mod lighting;
+mod shared_textures;
 pub mod surface;
 pub mod tone;
 pub use early::{collector_visual, repair_chemical_collector_zone};

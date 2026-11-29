@@ -4831,6 +4831,7 @@ pub fn build(
     donor_path: &Path,
     target_path: &Path,
     published_patches: &[std::path::PathBuf],
+    shared_packs: &[std::path::PathBuf],
     output: &Path,
 ) -> Result<Record> {
     let m: Manifest = serde_json::from_reader(fs::File::open(manifest_path)?)
@@ -6053,10 +6054,31 @@ pub fn build(
         notes.push(format!("{halved} top mips dropped from imported textures above {:?} texels (per-suffix limits {:?}) for 0.26 memory budgets", m.max_texture_size, m.texture_limits));
     }
 
+    // Textures an earlier 0.69d pack ships with the same bytes and options are drawn
+    // from it (`shared_textures`): only those the materials bind.
+    let referenced: BTreeSet<String> = converted_materials
+        .values()
+        .flat_map(|c| {
+            let mut root = c.root.clone();
+            rewrite_textures(&mut root, &donor_textures, &native_textures, &ns);
+            bound_textures(&root)
+        })
+        .collect();
+    let shared = super::shared_textures::Shared::take(&super::shared_textures::SharedTextures::load(shared_packs)?, &output.join("overlay"), &ns, &referenced, &mut files)?;
+    if !shared_packs.is_empty() {
+        notes.push(format!(
+            "textures: {} the same bytes and options as a file of an earlier 0.69d pack, drawn from it ({:.1} MiB not imported; requires {})",
+            shared.textures.len(),
+            shared.bytes as f64 / (1024.0 * 1024.0),
+            if shared.requires.is_empty() { "none".to_owned() } else { shared.requires.iter().cloned().collect::<Vec<_>>().join(", ") }
+        ));
+    }
+
     // Materials.
     for (name, converted) in &converted_materials {
         let mut root = converted.root.clone();
         rewrite_textures(&mut root, &donor_textures, &native_textures, &ns);
+        shared.redirect(&mut root);
         let dest = format!("material_instances/{}.material", material_dest(name));
         ensure!(!target.contains(&dest), "would overwrite native {dest}");
         emit(output, &dest, &BinaryConfig { root }.to_bytes()?, &format!("0.26g template {}", converted.template), &mut files)?;
@@ -6066,6 +6088,7 @@ pub fn build(
             let converted = converted_materials.get(&glow.material).with_context(|| format!("glowing surface: no converted material {}", glow.material))?;
             let mut root = converted.root.clone();
             rewrite_textures(&mut root, &donor_textures, &native_textures, &ns);
+            shared.redirect(&mut root);
             let albedo = effect_text(&root, "g_stage", "texture_diffuse").context("glowing surface: no diffuse texture")?;
             set_effect(&mut root, "g_stage", "use_emissive", ConfigValue::Boolean(true))?;
             set_effect(&mut root, "g_stage", "texture_emissive", ConfigValue::String(albedo))?;
@@ -6665,6 +6688,9 @@ pub fn build(
         compatibility_notes: notes,
         vegetation_instances,
     };
+    shared.check(&output.join("overlay"), &record.files)?;
+    // The packs this one requires (`shared_textures`), for its pack.json.
+    serde_json::to_writer_pretty(fs::File::create(output.join("shared-packs.json"))?, &shared)?;
     serde_json::to_writer_pretty(fs::File::create(output.join("port-manifest.json"))?, &record)?;
     let summary = match &port {
         Port::Map(spec) => serde_json::json!({ "map": spec, "counts": scene.counts, "native_models": native_models, "donor_models": donor_models }),
