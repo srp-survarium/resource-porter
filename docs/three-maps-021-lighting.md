@@ -126,6 +126,15 @@ Vostok 0.15 and 1, Cologne 0.2 and 1, the lobby room 0.1 and 1. Against @23 the 
 `complex_post_process_blend.ps` programs change in each profile's branch (its key and one power, below)
 and `eye_adaptation.ps` is new to the pack.
 
+@25 gives every exposure profile 0.69d's metering floor of the moment (resource-porter
+`fix/069d-metering-floor-25`; "Metering" below): 0.69d meters a point at no less than 0.01 of the
+frame it pre-exposed with the last frame's exposure, where the port metered it at no less than the
+floor of the profile's longest exposure (64 times lower on Cologne). Against @24 the three metering
+programs change in each profile's branch (three floors) and `eye_adaptation.ps` takes the mean at the
+floor of the last adapted mean. In the port as it stands it darkens views with deep shade (the shade
+is darker than 0.69d's for another cause): Cologne's 57 kept poses from a mean grey of 67.6 to
+67.0 (0.69d 76.9), the view out of the room of the owner's report from 62.4 to 59.2 (0.69d 68.3).
+
 A row's `sky` (1 when absent) scales the native sky behind its marker (`scale_sky`, after
 `build_sky`): 0.69d's sky scatters its tinted sun times `sky_intensity`, 0.26g's Rayleigh sky
 follows `sun_intensity^1.4`, so under the port's sun 0.69d's sky is that factor times 0.26g's
@@ -204,18 +213,30 @@ scene the first writes `w log2(max(luminance, floor))` into x and `w` into w (th
 aspect from its own size, `resinfo`), the reductions sum w as they sum x, and the last
 writes `2^(x / w)`: the weighted geometric mean of the frame in 0.26g's light scale, the
 quantity 0.69d's exposure value is the logarithm of, so the profile's `floor`, `ceiling`
-and `key` stay as they are. y and z (the least and the greatest luminance) and every other
-scene keep the native instructions (and w its native 0).
+and `key` stay as they are. y and z (the least and the greatest luminance, which no
+program reads: the tone and depth-of-field blocks read x alone) and every other scene keep
+the native instructions (and w its native 0); from @25 a profile's scene has its three
+floors' sums in x, y and z.
 
 - `floor` is 0.69d's 0.01, which is of its pre-exposed frame: `0.01 * Lc / ceiling` in
-  0.26g's scale, with `Lc` the profile's clamped mean. The first program does not have the
-  adapted mean (its pass binds the frame alone, and a texture is bound only to the program
-  current when the stage sets it: `backend::set_ps_texture`, 0x11B630, looks the name up in
-  the bound program's reflection, 0x3D6960), so it uses the least of them,
-  `0.01 * floor / ceiling` (Rudnya v0.69: 0.00011), and meters a point darker than 0.69d's
-  floor of the moment below what 0.69d meters it at: the mean is then lower than 0.69d's,
-  by `(Lc / floor)^p` at most for a part `p` of the frame that dark. Exact needs the stage
-  to bind the adapted luminance in that pass (an executable change).
+  0.26g's scale, with `Lc` the clamped mean of the exposure the frame was drawn with (the
+  last frame's). The metering programs do not have the adapted mean (their pass binds the
+  frame alone, and a texture is bound only to the program current when the stage sets it:
+  `backend::set_ps_texture`, 0x11B630, looks the name up in the bound program's reflection,
+  0x3D6960). Until @25 the first used the least of them, `0.01 * floor / ceiling` (Rudnya
+  v0.69: 0.00011), and metered a point darker than 0.69d's floor of the moment below what
+  0.69d meters it at: the mean was lower than 0.69d's by up to `(Lc / floor)^p` for a part
+  `p` of the frame that dark, so a view out of a dark room was exposed brighter than 0.69d
+  exposes it (Cologne's grass white beyond the room). From @25 the chain meters the frame at
+  three floors at once, those of `Lc` = the row's floor, the middle of its range
+  (geometric) and its ceiling (x, y and z; `metering::pixel_floors`), the reductions sum all
+  four channels and the last program writes the three means; `eye_adaptation.ps`, which has
+  the last adapted mean, takes the mean at the floor of that mean, linearly in the
+  logarithms between the two knots round it (`adaptation::metered_at_floor`). Over kept
+  0.69d frames and the port's views of Cologne the interpolation is 1.00 to 1.10 of the
+  exact mean (knots 8 times apart on Cologne's 64-times range; closer on the others). Exact
+  would need the stage to bind the adapted luminance in the first pass (an executable
+  change).
 - Where no weight reaches the last program (a target that dropped w), it divides by 65536:
   the unweighted mean, never a division by 0.
 - The programs had no constant buffer, so the marker's `static_globals` is their first and

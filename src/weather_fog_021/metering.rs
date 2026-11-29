@@ -14,10 +14,14 @@
 //! `exp(x / w)` on the CPU (0x200504640), then divides by the exposure the frame was drawn
 //! with (0x200504517).
 //!
-//! For a marked scene the first program writes `w log2(max(luminance, floor))` into x and
-//! `w` into w, the reductions sum w as they sum x, and the last writes `2^(x / w)`: the same
-//! weighted geometric mean, in 0.26g's light scale. y and z and every other scene keep the
-//! native instructions.
+//! For a marked scene the first program writes `w log2(max(luminance, F))` for three floors
+//! `F` into x, y and z and `w` into w, the reductions sum all four, and the last writes
+//! `2^(sum / w)` into x, y and z: the same weighted geometric mean, in 0.26g's light scale,
+//! with the darkest points metered at each of the three floors. 0.69d's floor follows its
+//! exposure (0.01 of the frame it pre-exposed with the last frame's exposure), and these
+//! programs do not have it: `eye_adaptation.ps` (`adaptation.rs`), which has the last
+//! adapted mean, takes the mean at 0.69d's floor of the moment between the three. Every
+//! other scene keeps the native instructions.
 use super::tone_map::{ExposureProfile, MIN_KEY_MARKER, add_marker_buffer};
 use super::{assemble, bytes, chunks, instructions, pinned_code, words};
 use anyhow::{Context, Result, ensure};
@@ -40,13 +44,20 @@ const PIXEL_FLOOR_069: f32 = 0.01;
 const DISC_RADIUS_069: f32 = 2.0;
 
 /// The least luminance a point of a marked scene's frame is metered at, in 0.26g's light
-/// scale. 0.69d's floor is 0.01 of its pre-exposed frame, which in 0.26g's scale is
-/// `0.01 * Lc / ceiling` (`Lc` the profile's clamped mean: 0.01 at the ceiling, where the
-/// two scales meet). The metering program does not have the adapted mean (the stage binds
-/// it no texture but the frame), so it takes the floor of the longest exposure, the least
-/// one 0.69d has: no point is metered brighter than 0.69d meters it.
-fn pixel_floor(e: &ExposureProfile) -> f32 {
-    PIXEL_FLOOR_069 * e.floor / e.ceiling
+/// scale, at the three knots `eye_adaptation.ps` interpolates between. 0.69d's floor is
+/// 0.01 of its pre-exposed frame, which in 0.26g's scale is `0.01 * Lc / ceiling` (`Lc` the
+/// profile's clamped mean: 0.01 at the ceiling, where the two scales meet). The metering
+/// programs do not have the adapted mean (the stage binds them no texture but the frame:
+/// `backend::set_ps_texture`, 0x11B630 of the 0.26g exe, binds a name only to the program
+/// current when the stage sets it), so they meter the frame at the floors of `Lc` = the
+/// profile's floor, the middle of its range (geometric) and its ceiling.
+pub(super) fn pixel_floors(e: &ExposureProfile) -> [f32; 3] {
+    pixel_floors_of(e.floor, e.ceiling)
+}
+
+/// `pixel_floors` of a range.
+pub(super) fn pixel_floors_of(floor: f32, ceiling: f32) -> [f32; 3] {
+    [floor, (floor * ceiling).sqrt(), ceiling].map(|lc| PIXEL_FLOOR_069 * lc / ceiling)
 }
 
 fn check(exposures: &[ExposureProfile]) -> Result<()> {
@@ -106,9 +117,8 @@ fn open(ops: &[Vec<u32>], slot: u32, body: usize, extra: u32) -> Result<(Vec<Vec
 /// and a marked scene has, for the `add` and the `mov`,
 ///
 /// ```text
-/// add o0.yz, r0.xxxx, l(0, 0.001, 0.001, 0)           y and z as the native add
-/// max r1.x, r0.x, l(floor)
-/// log r1.x, r1.x
+/// max r1.xyz, r0.xxxx, l(F1, F2, F3, 0)               the three floors (`pixel_floors`)
+/// log r1.xyz, r1.xyzx
 /// resinfo r2.xy, l(0), t0.xyzw                        the frame's width and height
 /// div r2.x, r2.x, r2.y
 /// mad r2.yz, v1.xxyx, l(2, 2, 2, 2), l(-1, -1, -1, -1)
@@ -116,7 +126,7 @@ fn open(ops: &[Vec<u32>], slot: u32, body: usize, extra: u32) -> Result<(Vec<Vec
 /// dp2 r2.y, r2.yzyy, r2.yzyy
 /// ge r2.y, l(radius^2), r2.y
 /// and r2.y, r2.y, l(1.0)                              the weight: 1 in the disc, else 0
-/// mul o0.x, r1.x, r2.y
+/// mul o0.xyz, r1.xyzx, r2.yyyy
 /// mov o0.w, r2.y
 /// ```
 fn log_meter(ops: &[Vec<u32>], slot: u32, exposures: &[ExposureProfile]) -> Result<Vec<Vec<u32>>> {
@@ -134,9 +144,10 @@ fn log_meter(ops: &[Vec<u32>], slot: u32, exposures: &[ExposureProfile]) -> Resu
     let minus_one = (-1f32).to_bits();
     for e in exposures {
         out.extend(if_marked(slot, t, e.marker));
-        out.push(vec![0x0a000000, 0x00102062, 0, 0x00100006, 0, 0x00004002, 0, ADD[7], ADD[8], 0]);
-        out.push(vec![0x07000034, 0x00100012, t, 0x0010000a, 0, 0x00004001, pixel_floor(e).to_bits()]);
-        out.push(vec![0x0500002f, 0x00100012, t, 0x0010000a, t]);
+        // max rT.xyz, r0.xxxx, l(F1, F2, F3, 0); log rT.xyz, rT.xyzx
+        let [f1, f2, f3] = pixel_floors(e).map(f32::to_bits);
+        out.push(vec![0x0a000034, 0x00100072, t, 0x00100006, 0, 0x00004002, f1, f2, f3, 0]);
+        out.push(vec![0x0500002f, 0x00100072, t, 0x00100246, t]);
         out.push(vec![0x0700003d, 0x00100032, u, 0x00004001, 0, 0x00107e46, 0]);
         out.push(vec![0x0700000e, 0x00100012, u, 0x0010000a, u, 0x0010001a, u]);
         out.push(vec![0x0f000032, 0x00100062, u, 0x00101106, 1, 0x00004002, two, two, two, two, 0x00004002, minus_one, minus_one, minus_one, minus_one]);
@@ -144,7 +155,8 @@ fn log_meter(ops: &[Vec<u32>], slot: u32, exposures: &[ExposureProfile]) -> Resu
         out.push(vec![0x0700000f, 0x00100022, u, 0x00100596, u, 0x00100596, u]);
         out.push(vec![0x0700001d, 0x00100022, u, 0x00004001, (DISC_RADIUS_069 * DISC_RADIUS_069).to_bits(), 0x0010001a, u]);
         out.push(vec![0x07000001, 0x00100022, u, 0x0010001a, u, 0x00004001, 1f32.to_bits()]);
-        out.push(vec![0x07000038, 0x00102012, 0, 0x0010000a, t, 0x0010001a, u]);
+        // mul o0.xyz, rT.xyzx, rU.yyyy; mov o0.w, rU.y
+        out.push(vec![0x07000038, 0x00102072, 0, 0x00100246, t, 0x00100556, u]);
         out.push(vec![0x05000036, 0x00102082, 0, 0x0010001a, u]);
         out.push(vec![0x01000012]);
     }
@@ -155,20 +167,39 @@ fn log_meter(ops: &[Vec<u32>], slot: u32, exposures: &[ExposureProfile]) -> Resu
     Ok(out)
 }
 
-/// `r0.w + r1.w + r2.w + r3.w` into `dest` (the target's operand token and register), by
-/// way of `rT.x`: the weights of the four samples of a 2 x 2 reduction, in `r0` to `r3`
-/// with their w untouched after them (as both reductions have them, pinned by their hashes).
-fn sum_of_weights(dest: u32, register: u32, t: u32) -> [Vec<u32>; 3] {
-    [
-        vec![0x07000000, 0x00100012, t, 0x0010003a, 0, 0x0010003a, 1],
-        vec![0x07000000, 0x00100012, t, 0x0010000a, t, 0x0010003a, 2],
-        vec![0x07000000, dest, register, 0x0010000a, t, 0x0010003a, 3],
-    ]
+/// The four samples of a 2 x 2 reduction again, into `first` to `first + 3`, and their sum
+/// (all four components) into `first`: the native instructions keep their running sums in
+/// the samples' own registers, so a marked branch after them samples anew. The native
+/// samples are found by their opcode (`sample` with an offset) and copied with only their
+/// destination register changed.
+fn resummed(ops: &[Vec<u32>], first: u32) -> Result<Vec<Vec<u32>>> {
+    let samples: Vec<&Vec<u32>> = ops.iter().filter(|op| op[0] & 2047 == 0x45).collect();
+    ensure!(
+        samples.len() == 4
+            && samples.iter().enumerate().all(|(i, op)| op[0] >> 31 == 1 && op.len() == 10 && op[2] == 0x001000f2 && op[3] == i as u32),
+        "the native reduction's samples changed"
+    );
+    let mut out: Vec<Vec<u32>> = samples
+        .iter()
+        .enumerate()
+        .map(|(i, op)| {
+            let mut copy = op.to_vec();
+            copy[3] = first + i as u32;
+            copy
+        })
+        .collect();
+    for i in 1..4 {
+        // add rA.xyzw, rA.xyzw, rB.xyzw
+        out.push(vec![0x07000000, 0x001000f2, first, 0x00100e46, first, 0x00100e46, first + i]);
+    }
+    Ok(out)
 }
 
-/// `gather_luminance` summing the weight of a marked scene's points into w as it sums x.
-/// Its first instruction (`mov o0.w, l(0)`) and last (`ret`) are pinned; a marked scene
-/// then has `w = r0.w + r1.w + r2.w + r3.w`.
+/// `gather_luminance` summing all four sums of a marked scene's points (x, y, z: the
+/// weighted logarithms at the three floors; w: the weights), where the native program sums
+/// x, takes the least y and the greatest z and writes 0 into w. Its first instruction
+/// (`mov o0.w, l(0)`) and last (`ret`) are pinned; a marked scene then has its branch
+/// (`resummed`, `mov o0.xyzw, rA`).
 fn sum_meter(ops: &[Vec<u32>], slot: u32, exposures: &[ExposureProfile]) -> Result<Vec<Vec<u32>>> {
     let n = ops.len();
     let first = ops.iter().position(|op| op[0] & 2047 == 104).context("missing temporaries")? + 1;
@@ -176,10 +207,11 @@ fn sum_meter(ops: &[Vec<u32>], slot: u32, exposures: &[ExposureProfile]) -> Resu
         n > first + 1 && ops[first] == [0x05000036, 0x00102082, 0, 0x00004001, 0] && ops[n - 1] == [0x0100003e],
         "the native reduction changed"
     );
-    let (mut out, t) = open(ops, slot, n - 1, 1)?;
+    let (mut out, t) = open(ops, slot, n - 1, 5)?;
     for e in exposures {
         out.extend(if_marked(slot, t, e.marker));
-        out.extend(sum_of_weights(0x00102082, 0, t));
+        out.extend(resummed(ops, t + 1)?);
+        out.push(vec![0x05000036, 0x001020f2, 0, 0x00100e46, t + 1]);
         out.push(vec![0x01000012]);
     }
     out.extend(std::iter::repeat_n(vec![0x01000015], exposures.len()));
@@ -187,7 +219,7 @@ fn sum_meter(ops: &[Vec<u32>], slot: u32, exposures: &[ExposureProfile]) -> Resu
     Ok(out)
 }
 
-/// `gather_exp_luminance` turning the weighted mean of the logarithms back for a marked
+/// `gather_exp_luminance` turning the weighted means of the logarithms back for a marked
 /// scene. Its last two instructions are pinned,
 ///
 /// ```text
@@ -195,8 +227,9 @@ fn sum_meter(ops: &[Vec<u32>], slot: u32, exposures: &[ExposureProfile]) -> Resu
 /// ret
 /// ```
 ///
-/// and a marked scene has `w = r0.w + r1.w + r2.w + r3.w` (65536 where it is 0: no weight
-/// reached it), then `div r4.x, r0.x, r4.y` and `exp o0.x, r4.x`.
+/// and a marked scene has the four sums in `rA` (`resummed`), `w` 65536 where it is 0 (no
+/// weight reached it), then `div rA.xyz, rA.xyz, w` and `exp o0.xyz, rA.xyz`: the mean at
+/// each of the three floors. w stays the native 0.
 fn mean_meter(ops: &[Vec<u32>], slot: u32, exposures: &[ExposureProfile]) -> Result<Vec<Vec<u32>>> {
     const MEAN: [u32; 7] = [0x07000038, 0x00102012, 0, 0x0010000a, 0, 0x00004001, 0x37800000];
     let n = ops.len();
@@ -204,14 +237,17 @@ fn mean_meter(ops: &[Vec<u32>], slot: u32, exposures: &[ExposureProfile]) -> Res
         n > 2 && ops[n - 2] == MEAN && ops[n - 1] == [0x0100003e],
         "the native mean luminance program changed"
     );
-    let (mut out, t) = open(ops, slot, n - 2, 1)?;
+    let (mut out, t) = open(ops, slot, n - 2, 5)?;
+    let a = t + 1;
     for e in exposures {
         out.extend(if_marked(slot, t, e.marker));
-        out.extend(sum_of_weights(0x00100022, t, t));
-        out.push(vec![0x07000018, 0x00100042, t, 0x0010001a, t, 0x00004001, 0]);
-        out.push(vec![0x09000037, 0x00100022, t, 0x0010002a, t, 0x00004001, 65536f32.to_bits(), 0x0010001a, t]);
-        out.push(vec![0x0700000e, 0x00100012, t, 0x0010000a, 0, 0x0010001a, t]);
-        out.push(vec![0x05000019, 0x00102012, 0, 0x0010000a, t]);
+        out.extend(resummed(ops, a)?);
+        // eq rT.y, rA.w, l(0); movc rT.y, rT.y, l(65536), rA.w
+        out.push(vec![0x07000018, 0x00100022, t, 0x0010003a, a, 0x00004001, 0]);
+        out.push(vec![0x09000037, 0x00100022, t, 0x0010001a, t, 0x00004001, 65536f32.to_bits(), 0x0010003a, a]);
+        // div rA.xyz, rA.xyzx, rT.yyyy; exp o0.xyz, rA.xyzx
+        out.push(vec![0x0700000e, 0x00100072, a, 0x00100246, a, 0x00100556, t]);
+        out.push(vec![0x05000019, 0x00102072, 0, 0x00100246, a]);
         out.push(vec![0x01000012]);
     }
     out.push(ops[n - 2].clone());
@@ -371,7 +407,7 @@ mod tests {
     /// What a program writes: the instructions these programs have, on four-component
     /// registers. `texels` are what its samples return, in order; `marker` is cb[18].w.
     fn run_at(ops: &[Vec<u32>], texels: &[[f32; 4]], marker: f32, point: Point) -> [f32; 4] {
-        let mut temps = [[0f32; 4]; 8];
+        let mut temps = [[0f32; 4]; 12];
         let mut output = [f32::NAN; 4];
         let mut texels = texels.iter();
         // Per open `if`: whether the branch being read runs.
@@ -574,7 +610,7 @@ mod tests {
             let (native, adapted) = (native_mean(), mean_meter(&native_mean(), 0, profiles).unwrap());
             assert_eq!(adapted[..4], native[..4]);
             assert_eq!(adapted[4], [0x04000059, 0x00208e46, 0, 19]);
-            assert_eq!(adapted[5], [0x02000068, 5]);
+            assert_eq!(adapted[5], [0x02000068, 9]);
             assert_eq!(adapted[6..22], native[5..21]);
             let n = adapted.len();
             assert_eq!(adapted[n - 2 - ends], native[21]);
@@ -588,11 +624,11 @@ mod tests {
             let (native, adapted) = (native_sum(), sum_meter(&native_sum(), 0, profiles).unwrap());
             assert_eq!(adapted[..4], native[..4]);
             assert_eq!(adapted[4], [0x04000059, 0x00208e46, 0, 19]);
-            assert_eq!(adapted[5], [0x02000068, 5]);
+            assert_eq!(adapted[5], [0x02000068, 9]);
             let n = adapted.len();
-            // The native instructions, then per profile its branch (two, three and an else),
-            // the ends and the `ret`.
-            assert_eq!(adapted[6..n - 1 - 7 * ends], native[5..native.len() - 1]);
+            // The native instructions, then per profile its branch (two, four samples, three
+            // sums, a mov and an else), the ends and the `ret`.
+            assert_eq!(adapted[6..n - 1 - 12 * ends], native[5..native.len() - 1]);
             assert_eq!(adapted[n - 1], native[native.len() - 1]);
             let texels = texels.map(|[x, y, z, _]| [x, y, z, 7.0]);
             let expected = run(&native, &texels, 0.0).map(f32::to_bits);
@@ -606,37 +642,46 @@ mod tests {
 
     #[test]
     fn a_marked_scene_is_metered_by_its_geometric_mean() {
-        let floor = pixel_floor(&RUDNYA);
-        // 0.69d's 0.01 of the pre-exposed frame at its longest exposure (EV 6 of 6..12.5).
+        let floors = pixel_floors(&RUDNYA);
+        let floor = floors[0];
+        // 0.69d's 0.01 of the pre-exposed frame at its longest exposure (EV 6 of 6..12.5),
+        // at the middle of its range (EV 9.25) and at its shortest (EV 12.5).
         assert!((floor / (0.01 * 2f32.powf(6.0 - 12.5)) - 1.0).abs() < 1e-3);
+        assert!((floors[1] / (0.01 * 2f32.powf(9.25 - 12.5)) - 1.0).abs() < 1e-3);
+        assert_eq!(floors[2], 0.01);
         let log = log_meter(&native_log(), 0, &[RUDNYA]).unwrap();
         let mean = mean_meter(&native_mean(), 0, &[RUDNYA]).unwrap();
         let native = [native_log(), native_mean()];
         let grey = |l: f32| [l, l, l, 1.0];
         let luminance = |l: f32| l * (0.2125 + 0.7154 + 0.0721);
-        // One point: the logarithm in x; y, z and w as the native program writes them.
+        // One point: the logarithm at each of the three floors in x, y and z, the weight in w.
         for l in [0.0, 1e-5, 0.003, 0.2, 40.0] {
-            let (marked, plain) = (run(&log, &[grey(l)], 33001.0), run(&native[0], &[grey(l)], 33001.0));
-            assert!((marked[0] - luminance(l).max(floor).log2()).abs() < 1e-5, "{l}");
-            assert_eq!(marked.map(f32::to_bits)[1..3], plain.map(f32::to_bits)[1..3]);
+            let marked = run(&log, &[grey(l)], 33001.0);
+            for k in 0..3 {
+                assert!((marked[k] - luminance(l).max(floors[k]).log2()).abs() < 1e-5, "{l} {k}");
+            }
             assert_eq!(marked[3], 1.0);
         }
-        // The reductions sum the weight; the last gives 2^(x / w), the least y and the
-        // greatest z as before.
+        // The reductions sum all four (the native x sum bit for bit); the last gives
+        // 2^(sum / w) in x, y and z and the native 0 in w. The native program reads its
+        // texels once and the marked branch once more.
         let sum = sum_meter(&native_sum(), 0, &[RUDNYA]).unwrap();
-        let texels = [[-200000.0, 0.2, 0.9, 16384.0], [-150000.0, 0.004, 0.5, 16384.0], [-80000.0, 0.3, 4.0, 16384.0], [-94288.0, 0.1, 0.2, 16384.0]];
-        let (marked, plain) = (run(&sum, &texels, 33001.0), run(&native_sum(), &texels, 33001.0));
-        assert_eq!(marked.map(f32::to_bits)[..3], plain.map(f32::to_bits)[..3]);
-        assert_eq!(marked[3], 65536.0);
-        let (marked, plain) = (run(&mean, &texels, 33001.0), run(&native[1], &texels, 33001.0));
+        let texels = [[-200000.0, -100.0, 8.0, 16384.0], [-150000.0, -50.0, 4.0, 16384.0], [-80000.0, -30.0, 2.0, 16384.0], [-94288.0, -20.0, 2.0, 16384.0]];
+        let twice: Vec<[f32; 4]> = texels.iter().chain(texels.iter()).cloned().collect();
+        let (marked, plain) = (run(&sum, &twice, 33001.0), run(&native_sum(), &texels, 33001.0));
+        assert_eq!(marked[0].to_bits(), plain[0].to_bits());
+        assert_eq!(marked, [-524288.0, -200.0, 16.0, 65536.0]);
+        let marked = run(&mean, &twice, 33001.0);
         assert!((marked[0] - 2f32.powf(-8.0)).abs() < 1e-7);
-        assert_eq!(marked.map(f32::to_bits)[1..], plain.map(f32::to_bits)[1..]);
+        assert!((marked[1] / 2f32.powf(-200.0 / 65536.0) - 1.0).abs() < 1e-6);
+        assert!((marked[2] / 2f32.powf(16.0 / 65536.0) - 1.0).abs() < 1e-6);
+        assert_eq!(marked[3], 0.0);
         // Half the weight: the same sum is twice the mean logarithm.
-        let halved = texels.map(|[x, y, z, w]| [x, y, z, w / 2.0]);
+        let halved: Vec<[f32; 4]> = twice.iter().map(|[x, y, z, w]| [*x, *y, *z, w / 2.0]).collect();
         assert!((run(&mean, &halved, 33001.0)[0] - 2f32.powf(-16.0)).abs() < 1e-9);
         // No weight at all (w not kept by the targets): the unweighted mean, never a
         // division by 0.
-        let unweighted = texels.map(|[x, y, z, _]| [x, y, z, 0.0]);
+        let unweighted: Vec<[f32; 4]> = twice.iter().map(|[x, y, z, _]| [*x, *y, *z, 0.0]).collect();
         assert!((run(&mean, &unweighted, 33001.0)[0] - 2f32.powf(-8.0)).abs() < 1e-7);
         // A church with a sunlit doorway: nine parts in ten at 0.001, one at 0.2. The chain
         // (the reductions between the two programs sum x) gives the geometric mean, which
@@ -645,7 +690,8 @@ mod tests {
             let (dark, bright) = (run(first, &[grey(0.001)], marker)[0], run(first, &[grey(0.2)], marker)[0]);
             let quarter = 65536.0 / 4.0;
             let sums = [dark, dark, 0.6 * dark + 0.4 * bright, dark].map(|x| [x * quarter, 0.0, 0.0, quarter]);
-            run(last, &sums, marker)[0]
+            let twice: Vec<[f32; 4]> = sums.iter().chain(sums.iter()).cloned().collect();
+            run(last, &twice, marker)[0]
         };
         let geometric = chain(&log, &mean, 33001.0);
         assert!((geometric / (0.001f32.powf(0.9) * 0.2f32.powf(0.1)) - 1.0).abs() < 1e-3, "{geometric}");
@@ -655,7 +701,7 @@ mod tests {
         // A flat frame meters as itself, so the profile's range and key stay as they are.
         let flat = |l: f32| {
             let x = run(&log, &[grey(l)], 33001.0)[0] * 65536.0 / 4.0;
-            run(&mean, &[[x, 0.0, 0.0, 65536.0 / 4.0]; 4], 33001.0)[0]
+            run(&mean, &[[x, 0.0, 0.0, 65536.0 / 4.0]; 8], 33001.0)[0]
         };
         for l in [RUDNYA.floor, 0.01, RUDNYA.ceiling, 1.5] {
             assert!((flat(l) / luminance(l) - 1.0).abs() < 1e-4, "{l}");
@@ -694,7 +740,8 @@ mod tests {
         let quarter = 65536.0 / 4.0;
         // Four quarters of the frame: one of sides, three of the middle.
         let sums = [side, middle, middle, middle].map(|[x, _, _, w]| [x * quarter, 0.0, 0.0, w * quarter]);
-        let metered = run(&mean, &sums, 33001.0)[0];
+        let twice: Vec<[f32; 4]> = sums.iter().chain(sums.iter()).cloned().collect();
+        let metered = run(&mean, &twice, 33001.0)[0];
         assert!((metered / (0.01 * (0.2125 + 0.7154 + 0.0721)) - 1.0).abs() < 1e-3, "{metered}");
     }
 
@@ -703,10 +750,11 @@ mod tests {
         let other = ExposureProfile { marker: 33002.0, floor: 0.01, ceiling: 0.1, key: 0.2, vignette: 0.0 };
         let log = log_meter(&native_log(), 0, &[RUDNYA, other]).unwrap();
         let mean = mean_meter(&native_mean(), 0, &[RUDNYA, other]).unwrap();
-        assert_eq!(run(&log, &[[0.0; 4]], 33001.0)[0], pixel_floor(&RUDNYA).log2());
+        assert_eq!(run(&log, &[[0.0; 4]], 33001.0)[0], pixel_floors(&RUDNYA)[0].log2());
         assert_eq!(run(&log, &[[0.0; 4]], 33002.0)[0], 0.001f32.log2());
+        assert_eq!(run(&log, &[[0.0; 4]], 33002.0)[2], 0.01f32.log2());
         for marker in [33001.0, 33002.0] {
-            assert_eq!(run(&mean, &[[-65536.0, 0.0, 0.0, 0.0]; 4], marker)[0], 2f32.powf(-4.0));
+            assert_eq!(run(&mean, &[[-65536.0, 0.0, 0.0, 0.0]; 8], marker)[0], 2f32.powf(-4.0));
         }
         // The buffer's slot is the one the reflection gave it.
         let at_b1 = log_meter(&native_log(), 1, &[RUDNYA]).unwrap();
