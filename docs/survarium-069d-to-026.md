@@ -438,16 +438,30 @@ the formulas come from both builds' shader disassembly):
   the outdoor light of the global ones showed through (the church nave's pale line: 0.69d
   83 -> 87-94 -> 100, the port 83 -> 160-293 -> 100). A local probe (layer 1) is placed for skhid's
   exe patch 203, which draws a 0.69d scene's local probes as 0.69d's tier with three-maps-021-lighting's
-  `environment_probe_tier_*` programs (@16): a box (a cylinder in its circumscribed box), no smart
-  attenuation, its radius `-(shape + 0.25 + 0.5 / (1 + R))` (`local_probe_radius`: below 0 the
-  mark, shape 1 a box and 2 a cylinder for the programs, the fraction keeping 0.26's order by the
-  sort radius R among them). The build stops on a local sphere, a local probe whose
-  `attenuation_power` is not 1 (the programs draw 0.69d's linear falloff) and a detail-tier
-  probe. Global probes stay 0.26's own draw. Rudnya: 62 local (2 cylinders, the church's
-  belfry and tower), 7 global and the map-wide sphere. A lobby's probes are not marked (its
-  builder places them as 0.26 draws them). The map's pack ships with the exe patch and the
-  lighting pack: an exe without patch 203 would draw the local probes by 0.26's lerp after every
-  global one, with the box programs' smoothstep.
+  `environment_probe_tier_*` programs (@16), and from @25 its detail tier (layer 2) after the
+  local one and over it, as 0.69d scales its local tier by `saturate(1 - W_detail)`, with the
+  `environment_probe_tier_falloff_*` programs, which draw a tiered probe's whole 0.69d falloff
+  (`environment_probe.ps`: `(1 - t)^attenuation_power` over the side width, per axis for a box, of
+  the distance for a sphere, and with `gradient_attenuation` times `saturate(0.5 - 0.5 y)^power`
+  along its local y). Every layer 1 and 2 probe is placed as a box (a cylinder's or a sphere's
+  circumscribed one), no smart attenuation, its radius
+  `-(1024 detail + 1 + floor(511 / (1 + R)) + (c + 0.5) / 1024)` (`tiered_probe_radius`: below 0
+  the mark, below -1024 the detail tier; the whole part keeps 0.26's order by the sort radius R in
+  a tier and puts the detail tier after the local one; `c = shape + 4 gradient + 8 q`, shape 0 a
+  box, 1 a cylinder, 2 a sphere, `q` the power in 0.05 steps, 1 to 127, which the programs read
+  back from `light_range`). The build stops on a power the programs cannot hold. Until
+  school-069d@12 a detail probe, a local one with a power other than 1 and a local sphere were
+  left to 0.26's lerp, unmarked: School's detail probe `insidefloor2_3(7)`, a box turned about x
+  with `gradient_attenuation`, drew a hard-edged bright box on the upper floor (the owner's "shadow
+  that pops in near the dark room", 2026-11-29; the floor across it 7 -> 30 grey where 0.69d ramps
+  9 -> 18), and the tier programs drew no gradient. School: 136 local (1 sphere), 16 detail (13
+  with the gradient, 9 tiered probes with a power other than 1), 10 global; Cologne's three local
+  probes of power 0.1 and 2 are tiered now; Rudnya, Vostok and Cologne have no detail probe.
+  Global probes stay 0.26's own draw. Rudnya: 62 local (2 cylinders, the church's belfry and
+  tower), 7 global and the map-wide sphere. A lobby's probes are not marked (its builder places
+  them as 0.26 draws them). The map's pack ships with the exe patch and the lighting pack: an exe
+  without patch 203 would draw the tiered probes by 0.26's lerp after every global one, with the
+  box programs' smoothstep.
 * Ambient lights are 0.26's own ambient lights, all 288 (`lighting::NativeLight`). 0.26 draws
   one with an intensity above 1 as adding `colour^2.2 * (intensity - 1)` times its falloff to
   the diffuse light, and one at or below 1 as multiplying the light under it
