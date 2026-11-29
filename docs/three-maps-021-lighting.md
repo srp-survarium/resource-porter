@@ -322,3 +322,13 @@ angle), bends the direction towards the normal by it, corrects it for the probe'
 weights it by Fresnel `F0 A + B` of its `dfg_1` table. Only the 8 `environment_probe_tier_light`
 blobs differ from @23. School's owner poses against the reference rig: the ground floor's and
 the fire room's sheen gone, as in 0.69d; the sweep's nine indoor poses as 0.69d's.
+
+@25 adds three families, `environment_probe_tier_falloff_{weight,damp,light}`: the same passes,
+each tiered probe drawn with its whole 0.69d falloff (`environment_probe.ps`: `(1 - t)^power` over
+the side width, per axis for a box, of the distance for a sphere, and with `gradient_attenuation`
+times `saturate(0.5 - 0.5 y)^power` along its local y), the shape, power and gradient read from the
+fraction of its radius (resource-porter `tiered_probe_radius`), for 0.69d's local tier and its
+detail tier (layer 2), which skhid's patch 203 now draws after the local one and over it. The exe
+draws with these from then on; the 24 earlier blobs stay byte for byte (`probes.sh build`, 48
+blobs). The owner's School report of 2026-11-29 ("a shadow that pops in near the dark room") was
+the hard edge of the detail probe `insidefloor2_3(7)`, which the tiers had left to 0.26g's lerp.
