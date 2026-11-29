@@ -75,10 +75,10 @@ grading texture, which the map's pack carries.
 
 | Scene | Marker | floor | ceiling | key |
 | --- | --- | --- | --- | --- |
-| Rudnya v0.69 (0.69d `level_01` day, EV 6 to 12.5) | 33001 | 0.001151 | 0.104167 | 0.3367 |
+| Rudnya v0.69 (0.69d `level_01` day, EV 6 to 12.5; key @23) | 33001 | 0.001151 | 0.104167 | 0.3368 |
 | The lobby room v0.69 (0.69d `lobby_scene/day`, EV fixed at 9.5) | 33100 | 0.104167 | 0.104167 | 0.2625 |
 | School v0.69 (0.69d `level_02` day, EV 11.5 to 14; key @21) | 33002 | 0.018414 | 0.104167 | 1.107 |
-| Vostok Radar Station v0.69 (0.69d `level_03` day, EV 10 to 12) | 33003 | 0.026042 | 0.104167 | 0.1232 |
+| Vostok Radar Station v0.69 (0.69d `level_03` day, EV 10 to 12; key @23) | 33003 | 0.026042 | 0.104167 | 0.3102 |
 | Cologne v0.69 (0.69d `level_08` day, EV 5 to 11; @20, key @22) | 33008 | 0.001628 | 0.104167 | 0.3346 |
 
 The curve is `1 - 2^(-X)`: sm_4_0's `exp` is `2^x` and its `log` is `log2` (the native block
@@ -110,6 +110,12 @@ the key whose texture draws 0.69d's grey nearest, 0.3346 (2.7 levels at worst). 
 texture comes with cologne-069d@4. Against @21 only the 10 `complex_post_process_blend.ps`
 programs change, each by the one literal of the 33008 branch (0.1232 -> 0.3346) and its
 checksum.
+
+@23 takes Vostok's key by the same two rules, now that vostok-069d@8 is built from resource-porter
+`port/069d` (the one 0.69d pipeline): 0.69d level_03's curve (contrast 1.4, white clip, a = d)
+gives 0.3102, where it drew 0.1232; vostok-069d@8's grading texture is made for it. Rudnya's
+(33001) is 0.3368 as rudnya-069d@12's build prints it (0.3367 before: the same rule, rounded
+another way). Against @22 only the programs' 33003 and 33001 literals and their checksums change.
 
 A row's `sky` (1 when absent) scales the native sky behind its marker (`scale_sky`, after
 `build_sky`): 0.69d's sky scatters its tinted sun times `sky_intensity`, 0.26g's Rayleigh sky
