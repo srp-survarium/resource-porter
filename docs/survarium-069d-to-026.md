@@ -796,3 +796,50 @@ at 0.6 ± 0.1 in both projects, 16 474 instances); two engine differences drew t
   `translucency_dir_power` 25). Under the bridge the port's grass glowed yellow, 58,70,37 where
   0.69d is 28,43,30 (grass in `br_battery_2`, mean sRGB). 0.69d grass is drawn without it
   (`use_ttranslucency` off; the permutation ships), which also leaves its translucency maps out.
+
+### Ambient occlusion (rules every 0.69d map takes)
+
+The owner, School (v0.69), 2026-11-29: "r_ambient_occlusion_quality is broken again the same way
+it was on other maps". The ports had their templates' fields, native levels' own (School 1.2 and
+1.5, Cologne 1.29 and 1.25, Rudnya and Vostok 1 and 1.25), so not the STALKER maps' over-strength
+(skhid-srp `stalker-maps.md`, "Ambient occlusion"): the two builds draw different programs.
+
+* **0.69d** (`ssao_generate.ps` 1010/1011/1012, `ssao_blur.ps`, `ssao_apply.ps`; its environment's
+  `ssao_intensity` and `ssao_radius`, 4 and 1 on Rudnya, Vostok and Cologne, 3 and 2 on School): 8
+  (16) samples on a 4 x 4 interleaved spiral at half (quarter) resolution, reaching about 0.3 x
+  `ssao_radius` metres, each counted by `saturate(cos(angle to the normal) - 0.25)` and a falloff
+  `max(1 - 3 d^2 / r^2, 0)`: a flat surface occludes nothing. `(1 - min(sum / 6, 1))^ssao_intensity`,
+  faded out from 20 to 50 m, blurred by 8 depth- and normal-weighted taps, upsampled by depth.
+* **0.26g** (`ssao_hemisphere_optimized.ps` at `r_ambient_occlusion_quality` 1,
+  `ssao_hemisphere_stable_radius.ps` at 2 and 3): 32 kernel vectors (stable radius: 32 world-fixed directions at three distances, 96 samples) reflected by
+  the 4 x 4 `textures/engine/ssao_rotate.dds` tiled over 8 screen pixels, offset in screen space
+  (`ao_radius` x up to 0.054 of the screen: 0.108 x `ao_radius` x the depth in metres at a 90 degree
+  field of view) and tested against the depth ratio, `(1 - mean)^(2 x ao_saturation) x 1.1` (3 x at
+  2 and 3), no fade, a 3 x 3 depth-weighted filter at half resolution. It occludes a flat surface seen
+  at a slant (the depth ratio across a screen offset), in the rotation texture's pattern, which a 3 x
+  3 filter leaves a third of: the stripes; and it rings every object with a shadow that grows with
+  the distance.
+
+No field makes one the other, so the rule sets how much 0.26g's darkens: as much as 0.69d's. Over
+eight synthetic views (a room's floor, walls and a pillar, 0 to 12 m, level and 20 degrees down;
+both programs from their disassembly, each with its filter) 0.69d leaves 0.991 of the ambient
+light (1 m, 4) and 0.984 (2 m, 3); School's template 0.918, Cologne's 0.923. At stock's lowest
+exponent, 1 (an integer in Rudnya's and Vostok's templates, which build-content keeps one), the
+radius nearest 0.69d for both of its settings is 0.5: 0.988, mean squared error 0.0029 and 0.0044
+(stock's weakest radius, 1: 0.0054 and 0.0063; School's template 0.015). Every 0.69d map takes
+`ao_saturation` 1, `ao_radius` 0.5 (`later.rs` `AO_069D`); the build's note gives the template's
+fields and the donor's. The pattern stays the engine's at any strength: at 0.5 its contrast on a
+slanted floor is a third of School's template's (0.009 against 0.026).
+
+In the game (headless captures, 1280 x 720, the owner's settings: AO quality 1, shadow quality 1,
+SSDO on; the AO's own darkening as the frame at quality 1 over the frame at quality 0): School's
+corridor (`in_corridor_0_wall`) 0.148 of the light with School's template, 0.039 with the rule
+(native School at the same spot: 0.082); the 8-pixel grid's share of the frame's detail 8.87/1000,
+3.78 with the rule, 3.07 without occlusion (native School 8.51). Quality 2 and 3 (the stable-radius
+program) draw no grid (2.99) and 0.081 of the light, 0.040 with the rule. The temporal filter does
+not change the grid (it is fixed to the screen). Grass is the exception: every blade has other
+blades at another depth within any screen offset, so Cologne's shed grass loses 31 % of its light to
+the occlusion with the template's fields and 27 % with the rule (green 41.5 -> 28.7, 30.2), at
+quality 1 and 3 alike; 0.26g's apply pass multiplies every pixel's ambient light, grass included,
+and since #115 took 0.26g's translucency off, grass in shade has only that light. No field changes
+it; only another program could.
