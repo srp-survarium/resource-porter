@@ -299,7 +299,7 @@ times, with three program families this pack adds (`src/weather_fog_021/probe_ti
 | --- | --- | --- |
 | `environment_probe_tier_weight` | rt 32 (accum_ambient_lights) minus w/4, w 0.69d's linear falloff over the side width (a cylinder's in its circumscribed box) | ONE / ONE, reverse subtract |
 | `environment_probe_tier_damp` | the light under the tier times (1 - min(W, 1))^(w/W) | ZERO / SRC_ALPHA |
-| `environment_probe_tier_light` | the stock probe program's diffuse and specular, times w / max(W, 1) | ONE / ONE |
+| `environment_probe_tier_light` | the stock probe program's diffuse and the probe's reflection as 0.69d draws it (@24; until @23 the stock specular), times w / max(W, 1) | ONE / ONE |
 
 Each family has the stock `environment_probe_lighting.ps`'s mask and its 8 box keys (geometry 1,
 LOD_INDEX 0; GLOBAL_LIGHTING_QUALITY 0 and 3, affect_diffuse, blend), each blob the stock blob's
@@ -311,3 +311,14 @@ apart). The light pass is the stock pass times w / max(W, 1) and nothing else: t
 diffuse by the normal and the specular by the reflection vector as the stock program has them.
 No native program changes, and no scene without patch 203's local probes draws these: the pack
 and the exe patch ship together.
+
+@24: the light pass draws a local probe's reflection as 0.69d's `environment_probe.ps` does
+(skhid `srp-026g/docs/notes/probe-tiers-069d.md`, "The reflection"). The stock program picks the
+cube's mip by `r sqrt(N.V) (n - 1)`, so a rough floor seen at a grazing angle took mip 1.9 of 6 of
+0.69d's own chain, a mirror of the room's windows and doors (School's ground floor and dark
+rooms "too glossy", Cologne's lab table: the owner, 2026-11-29); 0.69d takes the mip of its
+roughness alone (`log2(rho (2^(0.85 (M - 1)) - 1) + 1) / 0.85`, 5.9 for that floor at every
+angle), bends the direction towards the normal by it, corrects it for the probe's box and
+weights it by Fresnel `F0 A + B` of its `dfg_1` table. Only the 8 `environment_probe_tier_light`
+blobs differ from @23. School's owner poses against the reference rig: the ground floor's and
+the fire room's sheen gone, as in 0.69d; the sweep's nine indoor poses as 0.69d's.
