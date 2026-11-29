@@ -117,6 +117,24 @@ gives 0.3102, where it drew 0.1232; vostok-069d@8's grading texture is made for 
 (33001) is 0.3368 as rudnya-069d@12's build prints it (0.3367 before: the same rule, rounded
 another way). Against @22 only the programs' 33003 and 33001 literals and their checksums change.
 
+@26 gives every exposure profile 0.69d's eye adaptation and an exposure that follows `1 / Lc`
+(resource-porter `fix/069d-adaptation-26`; "Eye adaptation" below), for the owner's report on
+Cologne v0.69 (map 545): sunlit grass white seen from a dark room, and a dark room below that
+lightens only once you walk in. A row's `eye_adaptation_time_light` and
+`eye_adaptation_time_darkness` are its 0.69d environment's: Rudnya 0.1 and 0.5 s, School 0.1 and 1,
+Vostok 0.15 and 1, Cologne 0.2 and 1, the lobby room 0.1 and 1. Against @25 the 10
+`complex_post_process_blend.ps` programs change in each profile's branch (its key and one power, below)
+and `eye_adaptation.ps` is new to the pack.
+
+@27 gives every exposure profile 0.69d's metering floor of the moment (resource-porter
+`fix/069d-metering-floor-27`; "Metering" below): 0.69d meters a point at no less than 0.01 of the
+frame it pre-exposed with the last frame's exposure, where the port metered it at no less than the
+floor of the profile's longest exposure (64 times lower on Cologne). Against @26 the three metering
+programs change in each profile's branch (three floors) and `eye_adaptation.ps` takes the mean at the
+floor of the last adapted mean. In the port as it stands it darkens views with deep shade (the shade
+is darker than 0.69d's for another cause): Cologne's 57 kept poses from a mean grey of 67.6 to
+67.0 (0.69d 76.9), the view out of the room of the owner's report from 62.4 to 59.2 (0.69d 68.3).
+
 A row's `sky` (1 when absent) scales the native sky behind its marker (`scale_sky`, after
 `build_sky`): 0.69d's sky scatters its tinted sun times `sky_intensity`, 0.26g's Rayleigh sky
 follows `sun_intensity^1.4`, so under the port's sun 0.69d's sky is that factor times 0.26g's
@@ -143,6 +161,38 @@ which has no such property); 209 native and ported environments set it true (rai
 pre-rain, the ported STALKER and 0.11e maps), and no gameplay effect does. An exposure profile for a
 scene that sets it would need these two programs adapted too.
 
+### Eye adaptation
+
+0.26g adapts the metered mean itself: `eye_adaptation.ps` writes `max(lerp(L_prev, L_cur, f), 0)` with
+`f = dt / eye_adaptation_speed` (`stage_postprocess::compute_per_pixel_eye_adaptated_luminance`,
+0x1B1400 of the 0.26g exe; dt clamped to 1/30 s at 0x1B142D..0x1B147F), and the tone block clamps the
+result to the profile's range. 0.69d adapts the exposure `E = 1 / (1.2 * 2^EV)` of the clamped EV
+(the retail exe, 0x2005041A0..0x20050462A): `E += (E_target - E) * (1 - e^(-dt / T))`, `T` the
+environment's `eye_adaptation_time_light` where the exposure falls (a brighter view; +0x464 of its
+environment, loaded from that name at 0x2002241D3) and `eye_adaptation_time_darkness` where it
+rises (+0x468, 0x200224225), dt clamped to 1 s. So in 0.26g a view going dark fell by equal steps of
+the bright light: from a street above the ceiling into a room below the floor (Cologne) the exposure
+took 1.6 s to start moving and 5 to 6 s to come within two times of the room's, where 0.69d's is
+there in 0.7 s; and the adapted mean had no range, so after a room far darker than the floor it
+started back from below it.
+
+For a profile's scene the program now writes, after the native instructions, the mean whose exposure
+0.69d would have after the frame: with `p` and `c` the previous and the metered mean clamped to the
+row's range, `e = 2^(-dt log2(e) / T)` and `L = 1 / (e / p + (1 - e) / c)` (`AdaptationProfile`,
+`adaptation.rs`). It takes `adaptation_factor` as dt: every 0.69d port's environment has
+`eye_adaptation_speed` 1 (the templates'). y and z (the frame's least and greatest luminance) and
+every other scene keep the native arithmetic; the program gets the marker's buffer at b1 beside its
+`$Globals`.
+
+The exposure between floor and ceiling now follows `1 / Lc`, as 0.69d's does (`EV = log2(L) + 3`). The
+native block multiplies the light by `(k / Lc)^0.2` before its power 1.2 and divides by `Lc` after,
+so it followed `Lc^-1.033` of the light: at Cologne's floor 15 % more light than at its ceiling (its
+range is 64 times; Rudnya's 90 times, 16 %), and the grading texture, made for the ceiling, showed
+that as 0.69d shows 15 % more light. A profile's branch takes the power `1/6` for `0.2`
+(`c^1.2 k^0.2 / Lc^1.2`) and its key times `(k(ceiling) / ceiling)^0.04`, which keeps what the
+ceiling shows as it was: the row's key stays the number the 0.69d map builder prints for the native
+`0.2` at the ceiling.
+
 ### Metering
 
 The mean the tone block follows is metered as 0.69d meters it (`metering.rs`). 0.26g's is
@@ -163,18 +213,30 @@ scene the first writes `w log2(max(luminance, floor))` into x and `w` into w (th
 aspect from its own size, `resinfo`), the reductions sum w as they sum x, and the last
 writes `2^(x / w)`: the weighted geometric mean of the frame in 0.26g's light scale, the
 quantity 0.69d's exposure value is the logarithm of, so the profile's `floor`, `ceiling`
-and `key` stay as they are. y and z (the least and the greatest luminance) and every other
-scene keep the native instructions (and w its native 0).
+and `key` stay as they are. y and z (the least and the greatest luminance, which no
+program reads: the tone and depth-of-field blocks read x alone) and every other scene keep
+the native instructions (and w its native 0); from @27 a profile's scene has its three
+floors' sums in x, y and z.
 
 - `floor` is 0.69d's 0.01, which is of its pre-exposed frame: `0.01 * Lc / ceiling` in
-  0.26g's scale, with `Lc` the profile's clamped mean. The first program does not have the
-  adapted mean (its pass binds the frame alone, and a texture is bound only to the program
-  current when the stage sets it: `backend::set_ps_texture`, 0x11B630, looks the name up in
-  the bound program's reflection, 0x3D6960), so it uses the least of them,
-  `0.01 * floor / ceiling` (Rudnya v0.69: 0.00011), and meters a point darker than 0.69d's
-  floor of the moment below what 0.69d meters it at: the mean is then lower than 0.69d's,
-  by `(Lc / floor)^p` at most for a part `p` of the frame that dark. Exact needs the stage
-  to bind the adapted luminance in that pass (an executable change).
+  0.26g's scale, with `Lc` the clamped mean of the exposure the frame was drawn with (the
+  last frame's). The metering programs do not have the adapted mean (their pass binds the
+  frame alone, and a texture is bound only to the program current when the stage sets it:
+  `backend::set_ps_texture`, 0x11B630, looks the name up in the bound program's reflection,
+  0x3D6960). Until @27 the first used the least of them, `0.01 * floor / ceiling` (Rudnya
+  v0.69: 0.00011), and metered a point darker than 0.69d's floor of the moment below what
+  0.69d meters it at: the mean was lower than 0.69d's by up to `(Lc / floor)^p` for a part
+  `p` of the frame that dark, so a view out of a dark room was exposed brighter than 0.69d
+  exposes it (Cologne's grass white beyond the room). From @27 the chain meters the frame at
+  three floors at once, those of `Lc` = the row's floor, the middle of its range
+  (geometric) and its ceiling (x, y and z; `metering::pixel_floors`), the reductions sum all
+  four channels and the last program writes the three means; `eye_adaptation.ps`, which has
+  the last adapted mean, takes the mean at the floor of that mean, linearly in the
+  logarithms between the two knots round it (`adaptation::metered_at_floor`). Over kept
+  0.69d frames and the port's views of Cologne the interpolation is 1.00 to 1.10 of the
+  exact mean (knots 8 times apart on Cologne's 64-times range; closer on the others). Exact
+  would need the stage to bind the adapted luminance in the first pass (an executable
+  change).
 - Where no weight reaches the last program (a target that dropped w), it divides by 65536:
   the unweighted mean, never a division by 0.
 - The programs had no constant buffer, so the marker's `static_globals` is their first and
