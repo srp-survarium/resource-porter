@@ -373,3 +373,13 @@ detail tier (layer 2), which skhid's patch 203 now draws after the local one and
 draws with these from then on; the 24 earlier blobs stay byte for byte (`probes.sh build`, 48
 blobs). The owner's School report of 2026-11-29 ("a shadow that pops in near the dark room") was
 the hard edge of the detail probe `insidefloor2_3(7)`, which the tiers had left to 0.26g's lerp.
+
+@28 rebuilds the 24 `environment_probe_tier_falloff_*` blobs: they read a tiered probe's falloff as
+skhid's patch 203 now sends it for each tiered pass, its code `shape + 4 gradient + 8 x 20 x power`
+as `light_range` and the side width as `inner_radius`, both exact. @25's read the code from the
+fraction of `light_range / 0.98`, but the engine adds a tie-breaker of 0 to 0.1 to every probe's
+radius (a hash of the probe's address, the render probe's +380h, set_properties 0x1C370F) before
+the loop sends 0.98 x it: 102 of the fraction's 1024ths, so most tiered probes were drawn with
+another shape, power or gradient (in the game the detail edge 9 -> 25 -> 50 and rooms washed out
+with rounded patches; skhid `check_probe_tiers_026g.py` runs the loop in Unicorn). The other 24
+blobs stay byte for byte (`probes.sh build`); the converter's radius is @25's.
