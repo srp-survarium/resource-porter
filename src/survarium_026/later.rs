@@ -7615,9 +7615,13 @@ mod tests {
         // Masked, neither layer opaque: the donor's strength rides in the selector.
         let c = convert_material(&donor(true, false, 1), vc, &templates, Gloss::Smoothness, "editor/default_nmap").unwrap();
         assert_eq!(strength(&c), Some(ConfigValue::Integer(-(33_554_432 + 3 * 131_072))));
-        // Another technique: left as 0.26g cuts it, noted.
-        let c = convert_material(&donor(true, false, 2), vc, &templates, Gloss::Smoothness, "editor/default_nmap").unwrap();
+        // Another technique that cuts by the second layer: left as 0.26g cuts it, noted.
+        let c = convert_material(&donor(true, false, 0), vc, &templates, Gloss::Smoothness, "editor/default_nmap").unwrap();
         assert!(c.notes.iter().any(|n| n.contains("not converted")), "{:?}", c.notes);
+        // Technique 2 draws no second layer in either build, so neither cuts by
+        // it: nothing to select, nothing noted.
+        let c = convert_material(&donor(true, false, 2), vc, &templates, Gloss::Smoothness, "editor/default_nmap").unwrap();
+        assert!(!c.notes.iter().any(|n| n.contains("second layer's alpha")), "{:?}", c.notes);
         assert_eq!(blend_cut_masked(0.5), Some(-(33_554_432 + 65_536)));
     }
 
