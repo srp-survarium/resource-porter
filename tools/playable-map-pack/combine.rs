@@ -6,6 +6,7 @@ use std::{
     env, fs,
     path::{Path, PathBuf},
 };
+use vostok_resource_porter::archive::{NewFile, write_over};
 use vostok_resource_porter::{BinaryConfig, ResourceDb, binary_config::ConfigValue};
 type Result<T> = std::result::Result<T, Box<dyn std::error::Error>>;
 fn rewrite(v: &mut ConfigValue) {
@@ -74,11 +75,10 @@ fn main() -> Result<()> {
         (&args[4], "v011a", false, vec![193]),
     ] {
         let mut db = ResourceDb::open(source)?;
-        let paths: Vec<_> = db
-            .entries()
-            .keys()
+        let paths: Vec<String> = db
+            .paths()
             .filter(|p| db.is_file(p) && p.contains(namespace) && !p.starts_with("gameplay/"))
-            .cloned()
+            .map(str::to_owned)
             .collect();
         let mut configs = 0;
         let mut changed = 0;
@@ -166,12 +166,12 @@ fn main() -> Result<()> {
         work.join("selected-resources.json"),
         serde_json::to_vec_pretty(&records)?,
     )?;
-    let source = resources_db::pack::build_src_tree(&overlay)?;
-    let overlay_db = work.join("overlay.db");
-    println!("Packing {} selected resources", records.len());
-    resources_db::pack::assemble_to_file(&source, &overlay_db)?;
-    println!("Applying to preserved School base archive");
-    let stats = resources_db::overlay::apply_db_overlay(Path::new(&args[1]), &overlay_db, &output)?;
+    println!("Writing {} selected resources over the preserved School base archive", records.len());
+    let files: BTreeMap<String, NewFile> = vostok_resource_porter::archive::folder_files(&overlay)?
+        .into_iter()
+        .map(|(path, file)| (path, NewFile::Disk(file)))
+        .collect();
+    let stats = write_over(&mut base, &files, Path::new(&output))?;
     println!("{stats:?}");
     let mut result = ResourceDb::open(&output)?;
     for (path, record) in &records {
@@ -181,11 +181,10 @@ fn main() -> Result<()> {
         }
     }
     // The existing School project and all its namespaced resources must remain exact.
-    let school: Vec<_> = base
-        .entries()
-        .keys()
+    let school: Vec<String> = base
+        .paths()
         .filter(|p| base.is_file(p) && p.contains("v021d"))
-        .cloned()
+        .map(str::to_owned)
         .collect();
     for path in &school {
         if base.read(path)? != result.read(path)? {

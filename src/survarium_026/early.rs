@@ -1374,11 +1374,7 @@ mod tests {
         fs::create_dir_all(root.join("unused")).unwrap();
         fs::write(root.join("unused/file"), b"x").unwrap();
         let db_path = temp.path().join("donor.db");
-        resources_db::pack::assemble_to_file(
-            &resources_db::pack::build_src_tree(&root).unwrap(),
-            &db_path,
-        )
-        .unwrap();
+        crate::archive::write_folder(&root, &db_path).unwrap();
         let mut donor = ResourceDb::open(db_path).unwrap();
         let map = Map {
             id: 195,
@@ -1386,6 +1382,7 @@ mod tests {
             weather: "day".into(),
             environment_look: Default::default(),
             native_ambient_fill: false,
+            ..Default::default()
         };
         let project = project(
             old,
@@ -1454,11 +1451,7 @@ mod tests {
         fs::create_dir_all(root.join("unused")).unwrap();
         fs::write(root.join("unused/file"), b"x").unwrap();
         let db_path = temp.path().join("donor.db");
-        resources_db::pack::assemble_to_file(
-            &resources_db::pack::build_src_tree(&root).unwrap(),
-            &db_path,
-        )
-        .unwrap();
+        crate::archive::write_folder(&root, &db_path).unwrap();
         let mut donor = ResourceDb::open(db_path).unwrap();
         let map = Map {
             id: 194,
@@ -1466,6 +1459,7 @@ mod tests {
             weather: "day".into(),
             environment_look: Default::default(),
             native_ambient_fill: false,
+            ..Default::default()
         };
         let project = project(
             old,
@@ -1977,6 +1971,7 @@ mod tests {
             weather: "day".into(),
             environment_look: Default::default(),
             native_ambient_fill: false,
+            ..Default::default()
         };
         assert_eq!(
             chemical.output_project(SourceBuild::V011e),
@@ -1993,6 +1988,7 @@ mod tests {
             weather: "evening".into(),
             environment_look: Default::default(),
             native_ambient_fill: false,
+            ..Default::default()
         };
         assert_eq!(
             map.output_project(SourceBuild::V010b),

@@ -3,7 +3,6 @@ use std::path::PathBuf;
 
 use anyhow::{Context, Result};
 use clap::{Parser, Subcommand};
-use resources_db::NodeKind;
 use vostok_resource_porter::armor;
 use vostok_resource_porter::config_patch;
 use vostok_resource_porter::dependency;
@@ -208,8 +207,12 @@ enum Command {
     Scan {
         #[arg(long)]
         donor_db: PathBuf,
+        #[arg(long = "donor-patch")]
+        donor_patches: Vec<PathBuf>,
         #[arg(long)]
         target_db: PathBuf,
+        #[arg(long = "target-patch")]
+        target_patches: Vec<PathBuf>,
         #[arg(long = "root", required = true)]
         roots: Vec<String>,
         #[arg(long)]
@@ -258,7 +261,8 @@ enum Command {
         #[arg(long)]
         preserve_lobby: bool,
     },
-    /// Add reviewed retail Survarium maps to 0.26g using native shaders.
+    /// Add reviewed retail Survarium maps to 0.26g using native shaders, with
+    /// optional original fog compatibility for 0.21d maps.
     #[command(name = "build-survarium-maps-026", alias = "build-survarium021-maps")]
     BuildSurvarium021Maps {
         #[arg(long)]
@@ -269,6 +273,11 @@ enum Command {
         server_donor_db: Option<PathBuf>,
         #[arg(long)]
         target_db: PathBuf,
+        /// A `resources.db.patch_<n>` players have over the target
+        /// (repeatable): the weather shaders are converted over the bytes
+        /// the game loads.
+        #[arg(long = "shader-base-patch")]
+        shader_base_patches: Vec<PathBuf>,
         #[arg(long)]
         output: PathBuf,
     },
@@ -298,6 +307,53 @@ enum Command {
     SplitFingerprint {
         #[arg(long)]
         split: PathBuf,
+    },
+    /// Add Team Deathmatch (mode 4) variants of a 0.21 maps pack's battery
+    /// maps to the pack, in place: the battery project without the battery
+    /// game (as 0.26g's own TDM projects are), the native TDM options with
+    /// the port's substitutions, their maps_dict ids.
+    #[command(name = "add-021d-deathmatch")]
+    Add021dDeathmatch {
+        /// The pack folder (pack.json, files/), changed in place.
+        #[arg(long)]
+        pack: PathBuf,
+        /// The stock 0.26g resources.db (the native TDM projects and options).
+        #[arg(long)]
+        target_db: PathBuf,
+        /// `<level>:<weather>:<maps_dict id>` (repeatable), e.g. level_03:day:152.
+        #[arg(long = "variant", required = true)]
+        variants: Vec<vostok_resource_porter::deathmatch_021d::Variant>,
+        /// The pack's new version.
+        #[arg(long)]
+        version: String,
+    },
+    /// Another weather of a shipped 0.21 map as a content pack: the shipped
+    /// day projects with the donor weather's environment, weather objects and
+    /// lighting, its 0.21 conversions (weather_021d.rs).
+    #[command(name = "build-021d-weather")]
+    Build021dWeather {
+        #[arg(long)]
+        manifest: PathBuf,
+        #[arg(long)]
+        donor_db: PathBuf,
+        /// The stock 0.26g resources.db.
+        #[arg(long)]
+        target_db: PathBuf,
+        /// A patch the packs are composed over (repeatable; release/content.tsv's base rows).
+        #[arg(long = "base-patch")]
+        base_patches: Vec<PathBuf>,
+        /// Every patch players have (repeatable).
+        #[arg(long = "live-patch", required = true)]
+        live_patches: Vec<PathBuf>,
+        /// A new folder for the importer's bundle and the checks.
+        #[arg(long)]
+        work: PathBuf,
+        /// The new pack folder.
+        #[arg(long)]
+        output: PathBuf,
+        /// Day projects/options rebuilt from the content source manifest.
+        #[arg(long)]
+        project_source: Option<PathBuf>,
     },
     /// Give native 0.26g School an overcast environment and map-wide volume fog.
     BuildSurvarium026Fog {
@@ -756,14 +812,13 @@ enum Command {
         #[arg(long)]
         db: PathBuf,
     },
-    /// Merge a bundle into a target archive and verify every emitted resource.
+    /// Write a whole target archive with a bundle over it (for a build that
+    /// mounts no patches) and verify every emitted resource.
     Apply {
         #[arg(long)]
         base_db: PathBuf,
         #[arg(long)]
         bundle: PathBuf,
-        #[arg(long)]
-        work_dir: PathBuf,
         #[arg(long)]
         output_db: PathBuf,
         #[arg(long)]
@@ -787,6 +842,110 @@ enum Command {
         base_db: PathBuf,
         #[arg(long)]
         overlay: PathBuf,
+    },
+    /// Content packs: check, make a patch, compose, verify and convert legacy bundles.
+    Pack {
+        #[command(subcommand)]
+        command: PackCommand,
+    },
+}
+
+#[derive(Subcommand)]
+enum PackCommand {
+    /// Validate pack manifests, files and cross-pack conflicts; with
+    /// --base-db also every base precondition (drift, ids, cells).
+    Check {
+        #[arg(long = "pack", required = true)]
+        packs: Vec<PathBuf>,
+        #[arg(long)]
+        base_db: Option<PathBuf>,
+        /// An earlier `resources.db.patch_<n>` over the base (repeatable).
+        #[arg(long = "base-patch", requires = "base_db")]
+        base_patches: Vec<PathBuf>,
+    },
+    /// Make a patch for 0.26g: compose the packs (in the given order) and
+    /// the replacements over the stock database and its earlier patches, and
+    /// write into --out-dir every file that is new or differs from that base;
+    /// with --archive also pack it, `resources.db.patch_<n>`. Writes
+    /// `<out-dir>.json`, the patch's record.
+    Patch {
+        /// The stock resources.db.
+        #[arg(long)]
+        base_db: PathBuf,
+        /// An earlier `resources.db.patch_<n>` over it (repeatable; the game
+        /// mounts them in ascending n, a later one's file wins).
+        #[arg(long = "base-patch")]
+        base_patches: Vec<PathBuf>,
+        #[arg(long = "pack")]
+        packs: Vec<PathBuf>,
+        /// `ARCHIVE_PATH=FILE`: the bytes players have now for a base file
+        /// (e.g. the server's own menus); the packs' edits apply on top.
+        #[arg(long = "replace")]
+        replace: Vec<String>,
+        #[arg(long)]
+        out_dir: PathBuf,
+        /// Pack the folder into this `resources.db.patch_<n>`.
+        #[arg(long)]
+        archive: Option<PathBuf>,
+        #[arg(long)]
+        force: bool,
+    },
+    /// Resolve packs (in the given order) into one overlay and write a whole
+    /// database with it (local runs; players take `pack patch`).
+    Compose {
+        #[arg(long)]
+        base_db: PathBuf,
+        #[arg(long = "pack", required = true)]
+        packs: Vec<PathBuf>,
+        #[arg(long)]
+        work_dir: PathBuf,
+        #[arg(long)]
+        output_db: PathBuf,
+        /// Write the effective server-relevant resources and content.json here.
+        #[arg(long)]
+        server_export: Option<PathBuf>,
+        #[arg(long)]
+        force: bool,
+    },
+    /// List every project's environment probe cubemap the files lack (the
+    /// database with its patches over it, as the game mounts them).
+    Probes {
+        #[arg(long)]
+        db: PathBuf,
+        /// A `resources.db.patch_<n>` over it (repeatable).
+        #[arg(long = "patch")]
+        patches: Vec<PathBuf>,
+    },
+    /// Confirm a database carries every operation of the given packs.
+    Verify {
+        #[arg(long)]
+        db: PathBuf,
+        /// A `resources.db.patch_<n>` over it (repeatable).
+        #[arg(long = "patch")]
+        patches: Vec<PathBuf>,
+        #[arg(long = "pack", required = true)]
+        packs: Vec<PathBuf>,
+    },
+    /// Convert a legacy whole-file bundle into a pack against --base-db.
+    FromBundle {
+        /// The base the pack will be composed onto.
+        #[arg(long)]
+        base_db: PathBuf,
+        /// A `resources.db.patch_<n>` over it (repeatable), as players have it.
+        #[arg(long = "base-patch")]
+        base_patches: Vec<PathBuf>,
+        /// The database the bundle was built on; drops inherited entries
+        /// and carries reused files the base lacks.
+        #[arg(long)]
+        build_base_db: Option<PathBuf>,
+        #[arg(long)]
+        bundle: PathBuf,
+        #[arg(long)]
+        output: PathBuf,
+        #[arg(long)]
+        id: String,
+        #[arg(long)]
+        version: String,
     },
 }
 
@@ -839,16 +998,13 @@ fn main() -> Result<()> {
     match Cli::parse().command {
         Command::Inventory { db } => {
             let archive = ResourceDb::open(db)?;
-            let mut files = 0_u64;
-            let mut stored_bytes = 0_u64;
-            for entry in archive.entries().values() {
-                if matches!(entry.kind, NodeKind::File { .. }) {
-                    files += 1;
-                    stored_bytes += u64::from(entry.size_in_db);
-                }
-            }
-            println!("files={files}");
-            println!("unique_paths={}", archive.entries().len());
+            let stored_bytes: u64 = archive
+                .paths()
+                .filter_map(|path| archive.entry(path))
+                .map(|(_, entry)| u64::from(entry.size))
+                .sum();
+            println!("files={}", archive.file_count());
+            println!("unique_paths={}", archive.paths().count());
             println!("stored_bytes={stored_bytes}");
         }
         Command::List { db, prefix } => {
@@ -859,16 +1015,18 @@ fn main() -> Result<()> {
         }
         Command::Stat { db, path } => {
             let archive = ResourceDb::open(db)?;
-            let entry = archive
-                .entries()
-                .get(&path)
-                .ok_or_else(|| anyhow::anyhow!("resource does not exist: {path}"))?;
             println!("path={path}");
-            println!("kind={:?}", entry.kind);
-            println!("size_in_db={}", entry.size_in_db);
-            println!("uncompressed_size={}", entry.uncompressed_size);
-            println!("pos_in_db={}", entry.pos_in_db);
-            println!("inline_buffer_offset={:?}", entry.inline_buffer_offset);
+            if archive.is_empty_folder(&path) {
+                println!("kind=empty_folder");
+            } else {
+                let (_, entry) = archive
+                    .entry(&path)
+                    .ok_or_else(|| anyhow::anyhow!("resource does not exist: {path}"))?;
+                println!("kind=file");
+                println!("size={}", entry.size);
+                println!("offset={}", entry.offset);
+                println!("crc32={:08x}", entry.hash);
+            }
         }
         Command::DumpConfig { file, leaves } => {
             let config = BinaryConfig::parse(&std::fs::read(file)?)?;
@@ -1068,12 +1226,22 @@ fn main() -> Result<()> {
         }
         Command::Scan {
             donor_db,
+            donor_patches,
             target_db,
+            target_patches,
             roots,
             output,
         } => {
-            let mut donor = ResourceDb::open(donor_db)?;
-            let mut target = ResourceDb::open(target_db)?;
+            // Without patches a database opens as itself (a `.split` list too).
+            let open = |db: PathBuf, patches: Vec<PathBuf>| {
+                if patches.is_empty() {
+                    ResourceDb::open(db)
+                } else {
+                    ResourceDb::open_layers(&[vec![db], patches].concat())
+                }
+            };
+            let mut donor = open(donor_db, donor_patches)?;
+            let mut target = open(target_db, target_patches)?;
             let plan = dependency::scan(&mut donor, &mut target, roots)?;
             let json = serde_json::to_string_pretty(&plan)?;
             if let Some(output) = output {
@@ -1147,12 +1315,14 @@ fn main() -> Result<()> {
             donor_db,
             server_donor_db,
             target_db,
+            shader_base_patches,
             output,
         } => {
             let record = vostok_resource_porter::survarium_026::build(
                 &manifest,
                 &donor_db,
                 &target_db,
+                &shader_base_patches,
                 &output,
                 server_donor_db.as_deref(),
             )?;
@@ -1184,6 +1354,61 @@ fn main() -> Result<()> {
         }
         Command::SplitFingerprint { split } => {
             println!("{}", vostok_resource_porter::archive::split_fingerprint(&split)?);
+        }
+        Command::Add021dDeathmatch {
+            pack,
+            target_db,
+            variants,
+            version,
+        } => {
+            for s in vostok_resource_porter::deathmatch_021d::add(
+                &pack, &target_db, &variants, &version,
+            )? {
+                println!(
+                    "map {}: {} ({} respawn points), {}; removed server groups {:?}, {} visuals, {} collision objects, {} effect zones, zones {:?}",
+                    s.id,
+                    s.project,
+                    s.respawn_points,
+                    s.options,
+                    s.removed_server_groups,
+                    s.removed_visuals,
+                    s.removed_collision_objects,
+                    s.removed_effect_zones,
+                    s.removed_zones
+                );
+                for change in &s.options_changes {
+                    println!("  options {change}");
+                }
+            }
+        }
+        Command::Build021dWeather {
+            manifest,
+            donor_db,
+            target_db,
+            base_patches,
+            live_patches,
+            work,
+            output,
+            project_source,
+        } => {
+            anyhow::ensure!(
+                !work.exists(),
+                "{}: exists; give a new folder",
+                work.display()
+            );
+            vostok_resource_porter::weather_021d::build(
+                &manifest,
+                &vostok_resource_porter::weather_021d::Inputs {
+                    donor_db: &donor_db,
+                    target_db: &target_db,
+                    base_patches: &base_patches,
+                    live_patches: &live_patches,
+                    work: &work,
+                    output: &output,
+                    project_source: project_source.as_deref(),
+                },
+            )?;
+            println!("pack={}", output.display());
         }
         Command::BuildSurvarium026Fog { target_db, output } => {
             vostok_resource_porter::survarium_026::build_native_fog(&target_db, &output)?;
@@ -2321,11 +2546,10 @@ fn main() -> Result<()> {
         Command::Apply {
             base_db,
             bundle,
-            work_dir,
             output_db,
             force,
         } => {
-            let sha = weapon::apply_bundle(&base_db, &bundle, &work_dir, &output_db, force)?;
+            let sha = weapon::apply_bundle(&base_db, &bundle, &output_db, force)?;
             println!("output={}", output_db.display());
             println!("sha256={sha}");
         }
@@ -2343,6 +2567,179 @@ fn main() -> Result<()> {
             )?;
             println!("validated_models={}", report.models);
             println!("validated_overlay_configs={}", report.overlay_configs);
+        }
+        Command::Pack { command } => run_pack_command(command)?,
+    }
+    Ok(())
+}
+
+fn run_pack_command(command: PackCommand) -> Result<()> {
+    use vostok_resource_porter::content_pack;
+    match command {
+        PackCommand::Check {
+            packs,
+            base_db,
+            base_patches,
+        } => {
+            let report = content_pack::check(&packs, base_db.as_deref(), &base_patches)?;
+            for note in &report.notes {
+                println!("note: {note}");
+            }
+            println!("packs={}", report.packs);
+            println!("operations={}", report.operations);
+            if base_db.is_some() {
+                println!("effective_files={}", report.effective_files);
+            }
+            println!("ok");
+        }
+        PackCommand::Compose {
+            base_db,
+            packs,
+            work_dir,
+            output_db,
+            server_export,
+            force,
+        } => {
+            let record = content_pack::compose(&content_pack::ComposeOptions {
+                base_db: &base_db,
+                packs: &packs,
+                work_dir: &work_dir,
+                output_db: &output_db,
+                server_export: server_export.as_deref(),
+                force,
+            })?;
+            for note in &record.notes {
+                println!("note: {note}");
+            }
+            for pack in &record.packs {
+                println!("pack={} version={}", pack.id, pack.version);
+            }
+            println!("added_files={}", record.added_files.len());
+            println!("replaced_files={}", record.replaced_files.len());
+            println!("edited_files={}", record.edited_files.len());
+            println!(
+                "install_record={}",
+                content_pack::install_record_path(&output_db).display()
+            );
+            if let Some(export) = &server_export {
+                println!("server_export={}", export.display());
+            }
+            println!("output={}", output_db.display());
+            println!("sha256={}", record.output_db.sha256);
+        }
+        PackCommand::Patch {
+            base_db,
+            base_patches,
+            packs,
+            replace,
+            out_dir,
+            archive,
+            force,
+        } => {
+            let replace = replace
+                .iter()
+                .map(|item| {
+                    let (path, file) = item
+                        .split_once('=')
+                        .with_context(|| format!("--replace {item}: ARCHIVE_PATH=FILE"))?;
+                    Ok((path.to_owned(), PathBuf::from(file)))
+                })
+                .collect::<Result<Vec<_>>>()?;
+            let record = content_pack::patch::patch(&content_pack::patch::PatchOptions {
+                base_db: &base_db,
+                base_patches: &base_patches,
+                packs: &packs,
+                replace: &replace,
+                out_dir: &out_dir,
+                archive: archive.as_deref(),
+                force,
+            })?;
+            for note in &record.notes {
+                println!("note: {note}");
+            }
+            for pack in &record.packs {
+                println!("pack={} version={}", pack.id, pack.version);
+            }
+            for file in &record.files {
+                println!(
+                    "{}\t{}\t{}\t{}",
+                    file.path, file.size, file.sha256, file.kind
+                );
+            }
+            for path in &record.unchanged {
+                println!("unchanged={path}");
+            }
+            println!("files={}", record.files.len());
+            println!("out_dir={}", out_dir.display());
+            println!(
+                "record={}",
+                content_pack::patch::record_path(&out_dir).display()
+            );
+            if let Some(archive) = &record.archive {
+                println!(
+                    "archive={} size={} sha256={}",
+                    archive.path, archive.size, archive.sha256
+                );
+            }
+        }
+        PackCommand::Probes { db, patches } => {
+            let mut layers = vec![db.clone()];
+            layers.extend(patches.iter().cloned());
+            let mut layered = ResourceDb::open_layers(&layers)?;
+            let missing = content_pack::probes::missing_in_db(&mut layered)?;
+            for m in &missing {
+                println!(
+                    "{}\tclient_objects[{}]\t{}\t{}\t{}\t{}",
+                    m.project,
+                    m.index,
+                    m.name,
+                    m.field,
+                    m.texture,
+                    m.missing.join(" ")
+                );
+            }
+            println!("missing_probe_references={}", missing.len());
+        }
+        PackCommand::Verify { db, patches, packs } => {
+            let operations = content_pack::verify(&db, &patches, &packs)?;
+            println!("verified_operations={operations}");
+            println!("verified={}", db.display());
+        }
+        PackCommand::FromBundle {
+            base_db,
+            base_patches,
+            build_base_db,
+            bundle,
+            output,
+            id,
+            version,
+        } => {
+            let manifest = content_pack::from_bundle::from_bundle(
+                &content_pack::from_bundle::FromBundleOptions {
+                    base_db: &base_db,
+                    base_patches: &base_patches,
+                    build_base_db: build_base_db.as_deref(),
+                    bundle: &bundle,
+                    output: &output,
+                    id: &id,
+                    version: &version,
+                },
+            )?;
+            for note in &manifest.notes {
+                println!("note: {note}");
+            }
+            let mut counts = std::collections::BTreeMap::<String, usize>::new();
+            for operation in &manifest.operations {
+                let kind = serde_json::to_value(operation)?["op"]
+                    .as_str()
+                    .unwrap_or("?")
+                    .to_owned();
+                *counts.entry(kind).or_default() += 1;
+            }
+            for (kind, count) in counts {
+                println!("{kind}={count}");
+            }
+            println!("pack={}", output.display());
         }
     }
     Ok(())

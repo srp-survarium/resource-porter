@@ -59,7 +59,7 @@ fn main() {
     let mut textures = BTreeSet::new();
     for m in &materials { if let Ok(b) = db.read(&format!("material_instances/{m}.material")) { tex_fields(&BinaryConfig::parse(&b).unwrap().root, &mut textures); } }
     let mut tex_bytes = 0usize; let mut tex_found = 0;
-    for t in &textures { let p = format!("textures/{t}.dds"); if db.is_file(&p) { tex_bytes += db.entries()[&p].size_in_db as usize; tex_found += 1; } }
+    for t in &textures { let p = format!("textures/{t}.dds"); if db.is_file(&p) { tex_bytes += db.entry(&p).map_or(0, |(_, entry)| entry.size) as usize; tex_found += 1; } }
     let level_dir = project.trim_end_matches("/client_project").rsplit_once('/').unwrap().0.to_owned();
     let mut veg_instances = 0usize;
     for f in &veg_files {

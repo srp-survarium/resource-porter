@@ -1,0 +1,70 @@
+{
+  "name": "vostok-021d TDM ammo resupply (native level_03 day_4's crates at its spots)",
+  "map_id": 152,
+  "template_project": "projects/level_03/day_4/client_project",
+  "template_sha256": "90b29b6315e8727460909c17635c3e53416f100cfee4ae7dc9a1518fa329bc54",
+  "groups": [
+    {
+      "name": "team 0 ammo crate where native level_03 day_4 has it, native rotation, 2 cm higher onto 0.21d's floor",
+      "client_objects": [
+        "logic/vip/team1/resupply/resupply_zone",
+        "logic/vip/team1/resupply/resupply_collision",
+        "logic/vip/team1/resupply/ammo_decal"
+      ],
+      "models": [
+        "item/quest/container_closed"
+      ],
+      "anchor": [
+        -50.242,
+        0.484,
+        -73.745
+      ],
+      "radius": 1.5,
+      "team": 0,
+      "rename": {
+        "logic/vip/team1/": "logic/fill/team1/"
+      },
+      "to": {
+        "position": [
+          -50.242,
+          0.504,
+          -73.745
+        ],
+        "yaw": 0.0,
+        "pitch": 0.0,
+        "roll": 0.0
+      }
+    },
+    {
+      "name": "team 1 ammo crate where native level_03 day_4 has it, native rotation, 4 cm higher onto 0.21d's floor",
+      "client_objects": [
+        "logic/vip/team2/resupply/resupply_zone",
+        "logic/vip/team2/resupply/resupply_collision",
+        "logic/vip/team2/resupply/ammo_decal"
+      ],
+      "models": [
+        "item/quest/container_closed"
+      ],
+      "anchor": [
+        41.558,
+        0.409,
+        15.49
+      ],
+      "radius": 1.5,
+      "team": 1,
+      "rename": {
+        "logic/vip/team2/": "logic/fill/team2/"
+      },
+      "to": {
+        "position": [
+          41.558,
+          0.449,
+          15.49
+        ],
+        "yaw": 0.0,
+        "pitch": 0.0,
+        "roll": 0.0
+      }
+    }
+  ]
+}

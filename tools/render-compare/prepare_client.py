@@ -9,6 +9,7 @@ from pathlib import Path
 import struct
 
 PINNED = {
+    '021d': 'def82eeaed9d544b2e1c1e0ec971f7359c24a942dd52ace6b45e6d82e7c34a0a',
     '020e': 'ceee6e16b01e25bc8228c4335224eb78dd470f84672c94272907c68567347a87',
     '026g': '6a35b09ed3f9e48b18e19cdd4bf8ba8a5518eceeb75bba9049ad80150658e4cf',
     '010b': 'f7459d65611d20fcafc8b1db5e3fa3aae1013c22238c779787a79e70e4fd50f7',
@@ -71,6 +72,28 @@ def prepare(source, output, build, hook=True):
             if data[at:at+len(expected)] != expected:
                 raise ValueError(f'020e reference UI callback changed: {rva:x}')
             data[at:at+3] = b'\xc2' + struct.pack('<H', popped)
+    if build == '021d':
+        # PDB + original disassembly: keep full-resolution mip availability on Wine.
+        patches = [(0xb9310, 'bf00000010', 'bf00000040'),
+                   (0xb932e, 'bf00000010', 'bf00000040'),
+                   (0xb9371, '68000100006808927f00e868910000', '8bc733d2eb0d909090909090909090')]
+        # The direct spectator path has no lobby movie. Skip UI-only callbacks,
+        # preserving each verified callee stack cleanup (8, 4 and 4 bytes).
+        patches += [(0x153895, '558bec81ec84040000', 'c20800909090909090'),
+                    (0x1623e0, '558bec83e4f8', 'c20400909090'),
+                    (0x16252f, '558bec81ec38020000', 'c20400909090909090')]
+        # The unused retail direct-spectator path resets stats before its UDP
+        # connection exists. stats() returns null (crash at VA 0x1a418e).
+        # Skip only that statistics reset; packet creation/connect follows intact.
+        patches.append((0x191321,
+            'e8388d09008bf0e8042e000085f674078bfee894670700b8ffff00008986246e06008986286e060081c6086e0600e8ef3ee7ff',
+            'eb31' + '90' * 49))
+        for rva, before, after in patches:
+            at = offset(rva)
+            before, after = bytes.fromhex(before), bytes.fromhex(after)
+            if len(before) != len(after) or data[at:at+len(before)] != before:
+                raise ValueError(f'021d compatibility bytes changed at {rva:x}')
+            data[at:at+len(before)] = after
     if not hook:
         with output.open('xb') as stream: stream.write(data)
         return hashlib.sha256(data).hexdigest()

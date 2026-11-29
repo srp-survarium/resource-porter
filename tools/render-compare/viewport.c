@@ -21,6 +21,8 @@ static BOOL CALLBACK resize(HWND window, LPARAM unused) {
         const char *name=strrchr(path,'\\');
         if (_stricmp(name ? name+1 : path,executable)) return TRUE;
     }
+    ShowWindow(window, SW_RESTORE);
+    SetForegroundWindow(window);
     RECT outer={0,0,1280,720};
     AdjustWindowRectEx(&outer,GetWindowLongA(window,GWL_STYLE),FALSE,GetWindowLongA(window,GWL_EXSTYLE));
     if (!SetWindowPos(window,NULL,0,0,outer.right-outer.left,outer.bottom-outer.top,SWP_NOMOVE|SWP_NOZORDER|SWP_NOACTIVATE)) return TRUE;

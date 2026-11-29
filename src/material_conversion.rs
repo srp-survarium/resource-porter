@@ -1607,11 +1607,7 @@ mod tests {
             }
         }
         let archive = temp.path().join("materials.db");
-        resources_db::pack::assemble_to_file(
-            &resources_db::pack::build_src_tree(&input).unwrap(),
-            &archive,
-        )
-        .unwrap();
+        crate::archive::write_folder(&input, &archive).unwrap();
         let db = ResourceDb::open(archive).unwrap();
         (temp, db)
     }
@@ -1722,11 +1718,7 @@ mod tests {
             }
         }
         let archive = temp.path().join("materials.db");
-        resources_db::pack::assemble_to_file(
-            &resources_db::pack::build_src_tree(&input).unwrap(),
-            &archive,
-        )
-        .unwrap();
+        crate::archive::write_folder(&input, &archive).unwrap();
         let mut db = ResourceDb::open(archive).unwrap();
         let catalog = MaterialCatalog::load(&mut db).unwrap();
         let converted = catalog
@@ -1786,11 +1778,7 @@ mod tests {
             }
         }
         let archive = temp.path().join("materials.db");
-        resources_db::pack::assemble_to_file(
-            &resources_db::pack::build_src_tree(&input).unwrap(),
-            &archive,
-        )
-        .unwrap();
+        crate::archive::write_folder(&input, &archive).unwrap();
         let mut db = ResourceDb::open(archive).unwrap();
         let catalog = MaterialCatalog::load(&mut db).unwrap();
         // Same-named native successors are explicit templates (0.20e path).
@@ -1839,11 +1827,7 @@ mod tests {
             std::fs::write(shaders.join(key.into_iter().collect::<String>()), b"DXBC").unwrap();
         }
         let archive = temp.path().join("materials.db");
-        resources_db::pack::assemble_to_file(
-            &resources_db::pack::build_src_tree(&input).unwrap(),
-            &archive,
-        )
-        .unwrap();
+        crate::archive::write_folder(&input, &archive).unwrap();
         let mut db = ResourceDb::open(archive).unwrap();
         let catalog = MaterialCatalog::load(&mut db).unwrap();
         let converted = catalog.convert(template, &donor, Some(template), &db, &db).unwrap();
@@ -1951,11 +1935,7 @@ mod tests {
             std::fs::write(shaders.join(key.into_iter().collect::<String>()), b"DXBC").unwrap();
         }
         let archive = temp.path().join("materials.db");
-        resources_db::pack::assemble_to_file(
-            &resources_db::pack::build_src_tree(&input).unwrap(),
-            &archive,
-        )
-        .unwrap();
+        crate::archive::write_folder(&input, &archive).unwrap();
         let mut db = ResourceDb::open(archive).unwrap();
         let mut catalog = MaterialCatalog::load(&mut db).unwrap();
         let proven = BTreeMap::from([("use_troughness".to_owned(), 0)]);
@@ -2027,11 +2007,7 @@ mod tests {
         std::fs::write(input.join(flat_closer), &different_features).unwrap();
         std::fs::write(input.join(flat_matching), &donor).unwrap();
         let archive = temp.path().join("materials.db");
-        resources_db::pack::assemble_to_file(
-            &resources_db::pack::build_src_tree(&input).unwrap(),
-            &archive,
-        )
-        .unwrap();
+        crate::archive::write_folder(&input, &archive).unwrap();
         let mut db = ResourceDb::open(archive).unwrap();
         let catalog = MaterialCatalog::load(&mut db).unwrap();
         let path = "material_instances/props/light/lamp_greenhouse_clone.material";

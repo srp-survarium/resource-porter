@@ -24,8 +24,8 @@ fn main() {
         };
         for p in paths {
             if p != path && !seen.insert(p.clone()) { continue; }
-            let v = donor.volume_of(&p).unwrap();
-            let size = donor.entries()[&p].size_in_db as u64;
+            let (v, entry) = donor.entry(&p).unwrap();
+            let size = entry.size as u64;
             let f = files.entry(v).or_default(); f.0 += 1; f.1 += size;
             let leaf = p.ends_with(".dds") || p.ends_with(".ogg") || p.ends_with("converted_model") || p.ends_with("/vertices") || p.ends_with("/indices") || p.ends_with("/face_data") || p.ends_with(".veg") || p.ends_with(".rms");
             if leaf { continue; }
@@ -40,7 +40,7 @@ fn main() {
             }
         }
     }
-    for (v, (n, b)) in &files { println!("files\t{:?}\t{n}\t{b}", donor.volumes()[*v]); }
-    for (v, (n, b)) in &need { println!("NEED\t{:?}\t{n} unread configs\t{b}", donor.volumes()[*v]); }
+    for (v, (n, b)) in &files { println!("files\t{:?}\t{n}\t{b}", donor.archives()[*v]); }
+    for (v, (n, b)) in &need { println!("NEED\t{:?}\t{n} unread configs\t{b}", donor.archives()[*v]); }
     println!("unresolved roots/paths {}", unresolved.len());
 }

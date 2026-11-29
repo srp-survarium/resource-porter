@@ -16,21 +16,25 @@ pub struct ModelValidationReport {
 /// Validate the model directories visible after an additive overlay, before
 /// writing an archive.
 pub fn validate_effective_overlay(base_db: &Path, overlay: &Path) -> Result<ModelValidationReport> {
-    let mut base = ResourceDb::open(base_db)?;
+    validate_overlay_on(&mut ResourceDb::open(base_db)?, overlay)
+}
+
+/// [`validate_effective_overlay`] over an open base (the stock archive and
+/// its patches, for a patch).
+pub fn validate_overlay_on(base: &mut ResourceDb, overlay: &Path) -> Result<ModelValidationReport> {
     let overlay_files = collect_overlay_files(overlay)?;
-    validate_namespace_compatibility(&base, overlay_files.keys())?;
+    validate_namespace_compatibility(base, overlay_files.keys())?;
 
     let mut paths: BTreeSet<String> = base
-        .entries()
-        .keys()
+        .paths()
         .filter(|path| base.is_file(path))
-        .cloned()
+        .map(str::to_owned)
         .collect();
     paths.extend(overlay_files.keys().cloned());
-    let native = has_native_project_schema(&mut base)?;
+    let native = has_native_project_schema(base)?;
     let changed: BTreeSet<String> = overlay_files.keys().cloned().collect();
     validate_resource_pairs(&paths, native.then_some(&changed))?;
-    let mut report = validate_paths(&mut base, &overlay_files, &paths)?;
+    let mut report = validate_paths(base, &overlay_files, &paths)?;
     report.overlay_configs = validate_overlay_configs(&overlay_files)?;
     validate_overlay_collision_chunks(&overlay_files)?;
     Ok(report)
@@ -39,10 +43,9 @@ pub fn validate_effective_overlay(base_db: &Path, overlay: &Path) -> Result<Mode
 pub fn validate_database(db_path: &Path) -> Result<ModelValidationReport> {
     let mut db = ResourceDb::open(db_path)?;
     let paths: BTreeSet<String> = db
-        .entries()
-        .keys()
+        .paths()
         .filter(|path| db.is_file(path))
-        .cloned()
+        .map(str::to_owned)
         .collect();
     validate_resource_pairs(&paths, None)?;
     validate_paths(&mut db, &BTreeMap::new(), &paths)
@@ -212,18 +215,37 @@ fn normalize_lod_hierarchy(settings: &mut BinaryConfig, actual: &BTreeSet<String
     Ok(())
 }
 
+/// Whether an untouched model's settings name any of `materials`.
+fn uses_material(base: &mut ResourceDb, model: &str, materials: &BTreeSet<String>) -> Result<bool> {
+    if materials.is_empty() {
+        return Ok(false);
+    }
+    let settings_path = format!("{model}/settings");
+    if !base.is_file(&settings_path) {
+        // Validated below, and refused there for its missing settings.
+        return Ok(true);
+    }
+    let settings = BinaryConfig::parse(&base.read(&settings_path)?)
+        .with_context(|| format!("parsing model settings {settings_path}"))?;
+    let Some(ConfigValue::Named(surfaces)) = settings.root.named("material_settings") else {
+        return Ok(false);
+    };
+    Ok(surfaces.iter().any(|surface| {
+        matches!(surface.value.named("material_name"), Some(ConfigValue::String(name)) if materials.contains(name))
+    }))
+}
+
 fn validate_paths(
     base: &mut ResourceDb,
     overlay_files: &BTreeMap<String, PathBuf>,
     paths: &BTreeSet<String>,
 ) -> Result<ModelValidationReport> {
     let native = has_native_project_schema(base)?;
-    // Replacing stock materials can affect models outside the overlay. In that
-    // case retain the conservative full model validation rather than exempting
-    // their users as untouched native stock.
+    // Replacing a material the base has can affect models outside the
+    // overlay: every model whose settings use one is validated as if changed.
     let replaced_materials: BTreeSet<String> = overlay_files
         .keys()
-        .filter(|path| path.starts_with("material_instances/") && base.is_file(path))
+        .filter(|path| base.is_file(path))
         .filter_map(|path| {
             path.strip_prefix("material_instances/")?
                 .strip_suffix(".material")
@@ -249,7 +271,7 @@ fn validate_paths(
             && !overlay_files
                 .keys()
                 .any(|path| path.starts_with(&format!("{model}/")))
-            && !uses_any_material(base, model, &replaced_materials)?
+            && !uses_material(base, model, &replaced_materials)?
         {
             continue;
         }
@@ -312,28 +334,6 @@ fn validate_paths(
         models: validated_models,
         overlay_configs: 0,
     })
-}
-
-/// Whether an untouched model's effective settings bind a replaced material.
-/// Such users keep the conservative full validation; other native models'
-/// historical omissions are not attributed to a material-only overlay.
-fn uses_any_material(base: &mut ResourceDb, model: &str, materials: &BTreeSet<String>) -> Result<bool> {
-    if materials.is_empty() {
-        return Ok(false);
-    }
-    let settings_path = format!("{model}/settings");
-    if !base.is_file(&settings_path) {
-        return Ok(true);
-    }
-    let settings = BinaryConfig::parse(&base.read(&settings_path)?)
-        .with_context(|| format!("parsing model settings {settings_path}"))?;
-    let Some(ConfigValue::Named(entries)) = settings.root.named("material_settings") else {
-        return Ok(true);
-    };
-    Ok(entries.iter().any(|entry| {
-        matches!(entry.value.named("material_name"),
-            Some(ConfigValue::String(name)) if materials.contains(name))
-    }))
 }
 
 fn validate_surface_material_vertex_contracts(
@@ -686,6 +686,52 @@ fn validate_namespace_compatibility<'a>(
 mod tests {
     use super::*;
     use crate::binary_config::NamedValue;
+
+    /// Replacing a material an earlier patch shipped (the Duty set's matte
+    /// finish) brings the models that use it into validation, not every
+    /// untouched stock model with its historical omissions.
+    #[test]
+    fn a_replaced_material_brings_only_its_users_into_validation() {
+        let temp = tempfile::TempDir::new().unwrap();
+        let tree = temp.path().join("tree");
+        let settings = |material: &str| {
+            let named = |name: &str, value| NamedValue {
+                name: name.into(),
+                value,
+            };
+            BinaryConfig {
+                root: ConfigValue::Named(vec![named(
+                    "material_settings",
+                    ConfigValue::Named(vec![named(
+                        "body",
+                        ConfigValue::Named(vec![named(
+                            "material_name",
+                            ConfigValue::String(material.into()),
+                        )]),
+                    )]),
+                )]),
+            }
+            .to_bytes()
+            .unwrap()
+        };
+        for (model, material) in [
+            ("models/a.model", "level/a"),
+            ("models/b.model", "ported/b"),
+        ] {
+            let path = tree.join(model).join("settings");
+            fs::create_dir_all(path.parent().unwrap()).unwrap();
+            fs::write(path, settings(material)).unwrap();
+        }
+        let db_path = temp.path().join("base.db");
+        crate::archive::write_folder(&tree, &db_path).unwrap();
+        let mut db = ResourceDb::open(&db_path).unwrap();
+        let replaced = BTreeSet::from(["ported/b".to_owned()]);
+        assert!(!uses_material(&mut db, "models/a.model", &replaced).unwrap());
+        assert!(uses_material(&mut db, "models/b.model", &replaced).unwrap());
+        assert!(!uses_material(&mut db, "models/b.model", &BTreeSet::new()).unwrap());
+        // A model without settings is validated, and refused there.
+        assert!(uses_material(&mut db, "models/c.model", &replaced).unwrap());
+    }
 
     #[test]
     fn recognizes_direct_render_surfaces_only() {

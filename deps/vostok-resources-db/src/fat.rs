@@ -261,6 +261,8 @@ pub struct FileEntry {
     pub pos_in_db: u64,
     /// For inline files: offset of the payload inside the FAT buffer.
     pub inline_buffer_offset: Option<u64>,
+    /// The table's CRC-32 of the stored bytes (0 for nodes that are not files).
+    pub hash: u32,
 }
 
 pub struct Archive {
@@ -430,6 +432,7 @@ impl Archive {
                         uncompressed_size: 0,
                         pos_in_db: 0,
                         inline_buffer_offset: None,
+                        hash: 0,
                     });
                 } else {
                     self.walk_folder_children(base_node_off, &path, out);
@@ -460,6 +463,7 @@ impl Archive {
                         uncompressed_size: 0,
                         pos_in_db: 0,
                         inline_buffer_offset: None,
+                        hash: 0,
                     });
                 }
             }
@@ -473,6 +477,7 @@ impl Archive {
                     uncompressed_size: 0,
                     pos_in_db: 0,
                     inline_buffer_offset: None,
+                    hash: 0,
                 });
             }
         }
@@ -508,6 +513,7 @@ impl Archive {
             uncompressed_size,
             pos_in_db: afnb.pos_in_db,
             inline_buffer_offset,
+            hash: afnb.hash,
         }
     }
 }

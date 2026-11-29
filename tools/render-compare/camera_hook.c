@@ -51,6 +51,8 @@ static void error(const char *message) {
     LeaveCriticalSection(&lock);
 }
 
+#include "fog_audit.c"
+
 static void matrices(const Camera *c, float *view, float *projection) {
     float x = c->forward[0], y = c->forward[1], z = c->forward[2];
     float n = sqrtf(x*x + y*y + z*z);
@@ -76,7 +78,7 @@ static void matrices(const Camera *c, float *view, float *projection) {
 // The verified retail implementations receive camera_director in EDX.
 // Override before base_game_scene copies the matrices and queues rendering.
 void __cdecl override_camera(uint32_t *saved) {
-    void *director = (void *)(uintptr_t)saved[!strcmp(build,"020e") ? 7 : 5];
+    void *director = (void *)(uintptr_t)saved[(!strcmp(build,"020e") || !strcmp(build,"021d")) ? 7 : 5];
     EnterCriticalSection(&lock);
     {   // Every director, before the latched-director check: native projection offsets and opt-in dejitter.
         float *native_projection=(float *)((char *)director+0x44);
@@ -152,6 +154,7 @@ static int install_camera(void) {
     else if (!strcmp(build, "011a")) rva = 0x5c6050;
     else if (!strcmp(build, "011e")) rva = 0x5c42c0;
     else if (!strcmp(build, "026g")) rva = 0x22ddd0;
+    else if (!strcmp(build, "021d")) rva = 0x16e5c2;
     else if (!strcmp(build, "020e")) {
         rva = 0x16312c;
         unsigned char *base = (unsigned char *)GetModuleHandleW(NULL);
@@ -167,8 +170,8 @@ static int install_camera(void) {
     unsigned char *entry = (unsigned char *)GetModuleHandleW(NULL) + rva;
     const unsigned char standard[8] = {0x83,0xec,0x40,0x53,0x8b,0x5c,0x24,0x48};
     const unsigned char v020e[6] = {0x55,0x8b,0xec,0x83,0xec,0x48};
-    const unsigned char *expected = !strcmp(build,"020e") ? v020e : standard;
-    size_t length = !strcmp(build,"020e") ? sizeof(v020e) : sizeof(standard);
+    const unsigned char *expected = (!strcmp(build,"020e") || !strcmp(build,"021d")) ? v020e : standard;
+    size_t length = (!strcmp(build,"020e") || !strcmp(build,"021d")) ? sizeof(v020e) : sizeof(standard);
     if (memcmp(entry, expected, length)) {
         error("camera hook bytes do not match the pinned executable"); return 0;
     }
@@ -291,6 +294,7 @@ static int install_present(void) {
     if (ok) { vtable[8]=(void *)present; VirtualProtect(&vtable[8],sizeof(void *),protection,&protection); }
     // Original 0.11e references are screenshot-only: no shader observers or replacements.
     if (ok && strcmp(build,"011e")) ok=install_shader_capture(device,context);
+    if (ok) ok=install_fog_audit(device,context);
     ID3D11DeviceContext_Release(context);
     ID3D11Device_Release(device);
     IDXGISwapChain_Release(swapchain);

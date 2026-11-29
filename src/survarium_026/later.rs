@@ -6817,6 +6817,7 @@ pub fn build(
                     weather: "day".into(),
                     environment_look: Default::default(),
                     native_ambient_fill: false,
+                    ..Default::default()
                 })
                 .collect(),
             Port::Lobby(_) => Vec::new(),
@@ -6830,6 +6831,9 @@ pub fn build(
         converted_geometry,
         compatibility_notes: notes,
         vegetation_instances,
+        native_finish_materials: BTreeSet::new(),
+        native_textures: BTreeMap::new(),
+        native_materials: BTreeSet::new(),
     };
     shared.check(&output.join("overlay"), &record.files)?;
     // The packs this one requires (`shared_textures`), for its pack.json.

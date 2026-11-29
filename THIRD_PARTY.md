@@ -2,14 +2,20 @@
 
 ## Archive reader and writer
 
-`deps/vostok-resources-db` is included as source so a fresh clone can build
-without unpublished submodule commits. Its upstream is
-[srp-survarium/vostok-resources-db](https://github.com/srp-survarium/vostok-resources-db).
-The imported revision is `104ef7b46437aee95a4b85611fd424e3f73c6c32`,
-which includes the local packer and overlay support used by this project.
-The source authors are sheepfleece / sushi-shi. The included copy is licensed
-under GPL-3.0-or-later with this repository; its original documentation is
-preserved in the dependency directory.
+The archive code is the `resources-db` crate of
+[srp-survarium/skhid-srp](https://github.com/srp-survarium/skhid-srp)
+(`srp-026g/crates/resources-db`), a git dependency pinned to a commit in
+`Cargo.toml`. It began as srp-survarium/vostok-resources-db (archived), whose
+copy this repository used to carry under `deps/`. The source authors are
+sheepfleece / sushi-shi; it is licensed under GPL-3.0-or-later.
+
+That copy, `deps/vostok-resources-db` (upstream revision
+`104ef7b46437aee95a4b85611fd424e3f73c6c32`, with a file's table checksum kept
+in `FileEntry::hash`), stays as the `vostok-resources-db` dependency for what
+skhid-srp's reader does not read: 0.69d's split volume sets, whose erased and
+inlined nodes it refuses (`archive::ResourceDb::open_split`), and the tools
+written on its packer. It is licensed under GPL-3.0-or-later with this
+repository.
 
 Rust dependencies fetched from crates.io retain their respective licenses.
 The root `Cargo.lock` records the versions used to build the porter.

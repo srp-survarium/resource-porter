@@ -1,5 +1,5 @@
 // Print node-kind statistics of resource databases.
-use resources_db::{Archive, NodeKind};
+use vostok_resources_db::{Archive, NodeKind};
 use std::collections::BTreeMap;
 fn main() {
     for path in std::env::args().skip(1) {
