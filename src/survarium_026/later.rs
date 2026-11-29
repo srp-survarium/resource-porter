@@ -6604,6 +6604,47 @@ fn rewrite_scene(
 mod tests {
     use super::*;
 
+    #[test]
+    fn a_face_data_counts_its_faces_by_shading_group() {
+        let names = b"\x02\x00walker_col_s\0walker_col_walk_s\0";
+        let mut bytes = Vec::new();
+        bytes.extend(0x1bu32.to_le_bytes());
+        bytes.extend((names.len() as u32).to_le_bytes());
+        bytes.extend(names);
+        bytes.extend(0x1cu32.to_le_bytes());
+        bytes.extend(8u32.to_le_bytes());
+        for face in [0u16, 1, 0, 0] {
+            bytes.extend(face.to_le_bytes());
+        }
+        let counts = faces_by_group(&bytes);
+        assert_eq!(counts["walker_col_s"], 3);
+        assert_eq!(counts["walker_col_walk_s"], 1);
+    }
+
+    #[test]
+    fn a_donor_material_that_walks_otherwise_stops_the_build_and_a_mapped_one_is_noted() {
+        let names = |v: &[(&str, i32)]| v.iter().map(|(n, b)| (n.to_string(), *b)).collect::<BTreeMap<_, _>>();
+        let mut walker = WalkerBehaviours {
+            donor: names(&[("ground_not_walkable", 0), ("ground", 0)]),
+            target: names(&[("ground_not_walkable", 2), ("ground", 0)]),
+            pairs: BTreeMap::new(),
+            differing: BTreeMap::new(),
+        };
+        let kept = ("ground_not_walkable".to_string(), "ground_not_walkable".to_string());
+        walker.pairs.insert(kept.clone(), (1, 2300, 0));
+        walker.differing.insert(kept, "models/level/02/school_parts/school_p_02/school_p_02_indoor_5.model".into());
+        let error = walker.notes(&BTreeMap::new()).unwrap_err().to_string();
+        assert!(error.contains("ground_not_walkable (ground by slope in the donor) as ground_not_walkable (never ground in 0.26g)"), "{error}");
+
+        walker.differing.clear();
+        walker.pairs.clear();
+        walker.pairs.insert(("ground_not_walkable".into(), "ground".into()), (3, 2897, 0));
+        let mapping = BTreeMap::from([("ground_not_walkable".to_string(), "ground".to_string())]);
+        let notes = walker.notes(&mapping).unwrap();
+        assert_eq!(notes.len(), 1);
+        assert!(notes[0].contains("is ground (ground by slope), 0.26g's ground_not_walkable being never ground"), "{}", notes[0]);
+    }
+
     fn static_mesh(basis: [u32; 3], stride: usize, extra: &[(u32, Vec<u8>)]) -> Vec<u8> {
         let mut b = Vec::new();
         b.extend(3u32.to_le_bytes());
