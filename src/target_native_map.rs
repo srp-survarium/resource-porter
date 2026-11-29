@@ -2026,6 +2026,37 @@ pub(crate) fn load_game_materials(target: &mut ResourceDb) -> Result<BTreeMap<St
     Ok(result)
 }
 
+/// `physic.walker_behaviour` of every game material of a build, by name: how
+/// the character controller takes a face of it (0 ground up to its slope
+/// limit, 1 always ground, 2 never ground; 0 when the material sets none).
+/// Builds give one name different behaviours: 0.69d's `ground_not_walkable`
+/// is ground by slope (its "never" is `ground_not_walkable_new`), 0.26g's is
+/// never ground.
+pub(crate) fn load_walker_behaviours(db: &mut ResourceDb) -> Result<BTreeMap<String, i32>> {
+    let config = BinaryConfig::parse(&db.read("game_materials/game.materials")?)
+        .context("parsing game-material dictionary")?;
+    let ConfigValue::Indexed(materials) = config
+        .root
+        .named("materials")
+        .context("game-material dictionary has no materials")?
+    else {
+        bail!("game-material materials is not indexed");
+    };
+    let mut result = BTreeMap::new();
+    for material in materials {
+        let Some(ConfigValue::String(name)) = material.named("name") else {
+            bail!("game material without a string name");
+        };
+        let behaviour = match material.named("physic").and_then(|p| p.named("walker_behaviour")) {
+            None => 0,
+            Some(ConfigValue::Integer(v)) => *v,
+            Some(other) => bail!("game material {name}: walker_behaviour is not an integer: {other:?}"),
+        };
+        result.insert(name.clone(), behaviour);
+    }
+    Ok(result)
+}
+
 fn preflight_collision_material_bindings(
     models: &BTreeMap<String, ModelRequest>,
     manifest: &TargetNativeMapManifest,

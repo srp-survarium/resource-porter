@@ -261,12 +261,16 @@ enum Command {
         #[arg(long)]
         preserve_lobby: bool,
     },
-    /// Add retail 0.21d maps to 0.26g, with optional original fog compatibility.
+    /// Add reviewed retail Survarium maps to 0.26g using native shaders, with
+    /// optional original fog compatibility for 0.21d maps.
+    #[command(name = "build-survarium-maps-026", alias = "build-survarium021-maps")]
     BuildSurvarium021Maps {
         #[arg(long)]
         manifest: PathBuf,
         #[arg(long)]
         donor_db: PathBuf,
+        #[arg(long)]
+        server_donor_db: Option<PathBuf>,
         #[arg(long)]
         target_db: PathBuf,
         /// A `resources.db.patch_<n>` players have over the target
@@ -276,6 +280,33 @@ enum Command {
         shader_base_patches: Vec<PathBuf>,
         #[arg(long)]
         output: PathBuf,
+    },
+    /// Bring a 0.69d map, or a 0.69d or 0.46c2 lobby scene, down to 0.26g
+    /// (donor: a `.split` volume list; the manifest's `map` or `lobby` says which).
+    #[command(name = "build-survarium-069d-map", visible_alias = "build-survarium-later-scene")]
+    BuildSurvarium069dMap {
+        #[arg(long)]
+        manifest: PathBuf,
+        #[arg(long)]
+        donor_db: PathBuf,
+        #[arg(long)]
+        target_db: PathBuf,
+        /// A published resources.db patch mounted over the target for the
+        /// manifest's `modes` (repeatable, in the manifest's order).
+        #[arg(long = "published-patch")]
+        published_patches: Vec<PathBuf>,
+        /// A built 0.69d pack listed before this map (repeatable, in skhid-srp's
+        /// release/content.tsv order): a texture it ships with the same bytes and options is
+        /// drawn from it, and the bundle's shared-packs.json says the map requires it.
+        #[arg(long = "shared-pack")]
+        shared_packs: Vec<PathBuf>,
+        #[arg(long)]
+        output: PathBuf,
+    },
+    /// Print the fingerprint of a `.split` volume list.
+    SplitFingerprint {
+        #[arg(long)]
+        split: PathBuf,
     },
     /// Add Team Deathmatch (mode 4) variants of a 0.21 maps pack's battery
     /// maps to the pack, in place: the battery project without the battery
@@ -1201,8 +1232,16 @@ fn main() -> Result<()> {
             roots,
             output,
         } => {
-            let mut donor = ResourceDb::open_layers(&[vec![donor_db], donor_patches].concat())?;
-            let mut target = ResourceDb::open_layers(&[vec![target_db], target_patches].concat())?;
+            // Without patches a database opens as itself (a `.split` list too).
+            let open = |db: PathBuf, patches: Vec<PathBuf>| {
+                if patches.is_empty() {
+                    ResourceDb::open(db)
+                } else {
+                    ResourceDb::open_layers(&[vec![db], patches].concat())
+                }
+            };
+            let mut donor = open(donor_db, donor_patches)?;
+            let mut target = open(target_db, target_patches)?;
             let plan = dependency::scan(&mut donor, &mut target, roots)?;
             let json = serde_json::to_string_pretty(&plan)?;
             if let Some(output) = output {
@@ -1274,6 +1313,7 @@ fn main() -> Result<()> {
         Command::BuildSurvarium021Maps {
             manifest,
             donor_db,
+            server_donor_db,
             target_db,
             shader_base_patches,
             output,
@@ -1284,6 +1324,7 @@ fn main() -> Result<()> {
                 &target_db,
                 &shader_base_patches,
                 &output,
+                server_donor_db.as_deref(),
             )?;
             println!(
                 "maps={} files={} materials={}",
@@ -1292,6 +1333,27 @@ fn main() -> Result<()> {
                 record.converted_materials.len()
             );
             println!("bundle={}", output.display());
+        }
+        Command::BuildSurvarium069dMap {
+            manifest,
+            donor_db,
+            target_db,
+            published_patches,
+            shared_packs,
+            output,
+        } => {
+            let record = vostok_resource_porter::survarium_026::later::build(
+                &manifest, &donor_db, &target_db, &published_patches, &shared_packs, &output,
+            )?;
+            println!(
+                "files={} materials={}",
+                record.files.len(),
+                record.converted_materials.len()
+            );
+            println!("bundle={}", output.display());
+        }
+        Command::SplitFingerprint { split } => {
+            println!("{}", vostok_resource_porter::archive::split_fingerprint(&split)?);
         }
         Command::Add021dDeathmatch {
             pack,

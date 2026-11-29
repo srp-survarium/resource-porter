@@ -22,7 +22,8 @@ Converted bundles and client binaries are not included.
 ## Build
 
 The archive reader and writer are skhid-srp's `resources-db` crate
-(`srp-026g/crates/resources-db`), a git dependency that cargo fetches. Clone
+(`srp-026g/crates/resources-db`), a git dependency that cargo fetches; 0.69d's
+split volume sets are read through the vendored `deps/vostok-resources-db`. Clone
 the repository, then build with a stable Rust toolchain and a C linker
 installed:
 

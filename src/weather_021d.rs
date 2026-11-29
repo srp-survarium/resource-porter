@@ -816,6 +816,7 @@ pub fn build(manifest_path: &Path, inputs: &Inputs<'_>) -> Result<Summary> {
         inputs.target_db,
         inputs.base_patches,
         &bundle_root,
+        None,
     )
     .context("importing the donor weathers")?;
     let bundle = Bundle {

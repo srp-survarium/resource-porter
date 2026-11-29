@@ -4,34 +4,145 @@
 //! over it as the 0.26g game mounts them (a later archive's file wins), read
 //! by path; and a whole archive written again with some files changed
 //! ([`write_over`]), for builds that mount no patches.
+//!
+//! A split set (0.69d's `resources.00.db` .. `resources.75.db`, named by a
+//! `.split` list) is read through the vendored reader of
+//! `deps/vostok-resources-db`: its volumes have erased and inlined nodes,
+//! which skhid-srp's reader refuses, and a volume may be only its FAT head.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs::{self, File};
 use std::io::{BufReader, BufWriter, Write};
 use std::path::{Component, Path, PathBuf};
 
-use anyhow::{Context, Result, bail};
+use anyhow::{Context, Result, bail, ensure};
 use resources_db::overlay::Overlay;
 use resources_db::write::{Stored, write_to};
 use resources_db::{Archive, Entry};
+use sha2::{Digest, Sha256};
+use vostok_resources_db::{FileEntry, NodeKind};
 
-/// One archive, or several laid over one another.
+/// One archive, several laid over one another, or the ordered volumes of a
+/// split build (0.69d ships `resources.00.db` .. `resources.75.db`).
+///
+/// A split set is named by a `.split` text file listing its volumes in mount
+/// order, one path per line (relative paths resolve against the file). Later
+/// volumes override earlier ones, and an erased node in a later volume removes
+/// the path. A listed volume may be only its FAT head (header and node
+/// buffer): it still indexes and fingerprints, and reading a payload from it
+/// fails with a request to extract the full volume.
 pub struct ResourceDb {
-    layers: Overlay<BufReader<File>>,
+    layers: Layers,
     /// The archives, bottom first.
     names: Vec<PathBuf>,
-    /// Every file seen and every empty folder, by path.
+    /// Every file seen and every empty folder, by path (for a split set,
+    /// every node its volumes leave, as the vendored reader lists them).
     paths: BTreeSet<String>,
     empty_folders: BTreeSet<String>,
+}
+
+enum Layers {
+    /// skhid-srp's reader.
+    Overlay(Overlay<BufReader<File>>),
+    /// The vendored reader, for split sets.
+    Split(Split),
+}
+
+struct Split {
+    archives: Vec<vostok_resources_db::Archive>,
+    entries: BTreeMap<String, FileEntry>,
+    /// The volume each path is from.
+    owner: BTreeMap<String, usize>,
 }
 
 fn error(cause: resources_db::Error) -> anyhow::Error {
     anyhow::anyhow!("{cause}")
 }
 
+pub const SPLIT_EXTENSION: &str = "split";
+
+/// Mount one volume's nodes over the earlier ones. The engine resolves the
+/// last occurrence of a path; in a split set an erased node removes the path
+/// and, when it names a folder (0.69d erases whole `.model` folders before
+/// re-exporting them), everything below it.
+fn mount_volume(
+    entries: &mut BTreeMap<String, FileEntry>,
+    owner: &mut BTreeMap<String, usize>,
+    index: usize,
+    nodes: impl IntoIterator<Item = FileEntry>,
+    split: bool,
+) -> Result<()> {
+    for entry in nodes {
+        let key = String::from_utf8(entry.path.clone()).with_context(|| "resource path is not valid UTF-8")?;
+        if matches!(entry.kind, NodeKind::Erased) && split {
+            let below = format!("{key}/");
+            let gone: Vec<String> = entries
+                .range(below.clone()..)
+                .take_while(|(path, _)| path.starts_with(&below))
+                .map(|(path, _)| path.clone())
+                .chain(std::iter::once(key))
+                .collect();
+            for path in gone {
+                entries.remove(&path);
+                owner.remove(&path);
+            }
+            continue;
+        }
+        entries.insert(key.clone(), entry);
+        owner.insert(key, index);
+    }
+    Ok(())
+}
+
+/// Volume paths of a `.split` file, in mount order.
+pub fn split_volumes(path: &Path) -> Result<Vec<PathBuf>> {
+    let text = fs::read_to_string(path)
+        .with_context(|| format!("reading split database list {}", path.display()))?;
+    let base = path.parent().unwrap_or(Path::new("."));
+    let volumes: Vec<PathBuf> = text
+        .lines()
+        .map(str::trim)
+        .filter(|line| !line.is_empty() && !line.starts_with('#'))
+        .map(|line| base.join(line))
+        .collect();
+    ensure!(!volumes.is_empty(), "split database list names no volumes");
+    Ok(volumes)
+}
+
+/// Fingerprint of a split set: SHA-256 over every volume's FAT head (header
+/// and node buffer) in order. The heads pin each payload's position, size and
+/// stored hash, and do not depend on where the volumes are kept.
+pub fn split_fingerprint(path: &Path) -> Result<String> {
+    let mut hash = Sha256::new();
+    for volume in split_volumes(path)? {
+        let bytes = fat_head(&volume)?;
+        hash.update(Sha256::digest(&bytes));
+    }
+    Ok(format!("{:x}", hash.finalize()))
+}
+
+fn fat_head(volume: &Path) -> Result<Vec<u8>> {
+    use std::io::Read;
+    let mut file = fs::File::open(volume)
+        .with_context(|| format!("opening database volume {}", volume.display()))?;
+    let mut header = [0_u8; 24];
+    file.read_exact(&mut header)?;
+    let size = u32::from_le_bytes(header[20..24].try_into().unwrap()) as usize;
+    let mut bytes = header.to_vec();
+    bytes.resize(24 + size, 0);
+    file.read_exact(&mut bytes[24..])
+        .with_context(|| format!("reading FAT of {}", volume.display()))?;
+    Ok(bytes)
+}
+
 impl ResourceDb {
+    /// One archive, or a split set by its `.split` list.
     pub fn open(path: impl AsRef<Path>) -> Result<Self> {
-        Self::open_layers(&[path.as_ref().to_path_buf()])
+        let path = path.as_ref();
+        if path.extension().is_some_and(|e| e == SPLIT_EXTENSION) {
+            return Self::open_split(&split_volumes(path)?);
+        }
+        Self::open_layers(&[path.to_path_buf()])
     }
 
     /// `paths` over one another, the first at the bottom: for each path the
@@ -69,14 +180,45 @@ impl ResourceDb {
             .collect();
         paths_seen.extend(empty_folders.iter().cloned());
         Ok(Self {
-            layers,
+            layers: Layers::Overlay(layers),
             names: paths.to_vec(),
             paths: paths_seen,
             empty_folders,
         })
     }
 
-    /// The archives, bottom first.
+    /// The volumes of a split set in mount order, through the vendored reader
+    /// (erased nodes remove a path and what is below it when there are
+    /// several volumes).
+    pub fn open_split(volumes: &[PathBuf]) -> Result<Self> {
+        let mut archives = Vec::new();
+        let mut entries = BTreeMap::new();
+        let mut owner = BTreeMap::new();
+        for (index, path) in volumes.iter().enumerate() {
+            let archive = vostok_resources_db::Archive::open(path)
+                .with_context(|| format!("opening resource database {}", path.display()))?;
+            mount_volume(&mut entries, &mut owner, index, archive.list(), volumes.len() > 1)?;
+            archives.push(archive);
+        }
+        let paths = entries.keys().cloned().collect();
+        let empty_folders = entries
+            .iter()
+            .filter(|(_, entry)| matches!(entry.kind, NodeKind::Folder))
+            .map(|(path, _)| path.clone())
+            .collect();
+        Ok(Self {
+            layers: Layers::Split(Split {
+                archives,
+                entries,
+                owner,
+            }),
+            names: volumes.to_vec(),
+            paths,
+            empty_folders,
+        })
+    }
+
+    /// The archives (a split set's volumes), bottom first.
     pub fn archives(&self) -> &[PathBuf] {
         &self.names
     }
@@ -88,14 +230,36 @@ impl ResourceDb {
 
     /// How many files are seen.
     pub fn file_count(&self) -> usize {
-        self.layers.len()
+        match &self.layers {
+            Layers::Overlay(layers) => layers.len(),
+            Layers::Split(split) => split
+                .entries
+                .values()
+                .filter(|entry| matches!(entry.kind, NodeKind::File { .. }))
+                .count(),
+        }
     }
 
-    /// The file seen at `path`: the index of its archive and its entry there.
+    /// The file seen at `path`: the index of its archive and its entry there
+    /// (a split set's file: its stored bytes and their offset, and the
+    /// table's checksum).
     pub fn entry(&self, path: &str) -> Option<(usize, Entry)> {
-        self.layers
-            .entry(path)
-            .map(|(index, entry)| (index, *entry))
+        match &self.layers {
+            Layers::Overlay(layers) => layers.entry(path).map(|(index, entry)| (index, *entry)),
+            Layers::Split(split) => {
+                let entry = split.entries.get(path)?;
+                matches!(entry.kind, NodeKind::File { .. }).then(|| {
+                    (
+                        split.owner[path],
+                        Entry {
+                            offset: entry.pos_in_db,
+                            size: entry.size_in_db,
+                            hash: entry.hash,
+                        },
+                    )
+                })
+            }
+        }
     }
 
     /// A file or an empty folder at `path`.
@@ -104,7 +268,13 @@ impl ResourceDb {
     }
 
     pub fn is_file(&self, path: &str) -> bool {
-        self.layers.entry(path).is_some()
+        match &self.layers {
+            Layers::Overlay(layers) => layers.entry(path).is_some(),
+            Layers::Split(split) => split
+                .entries
+                .get(path)
+                .is_some_and(|entry| matches!(entry.kind, NodeKind::File { .. })),
+        }
     }
 
     pub fn is_empty_folder(&self, path: &str) -> bool {
@@ -127,11 +297,36 @@ impl ResourceDb {
         if self.empty_folders.contains(path) {
             bail!("resource is not a regular file: {path}");
         }
-        self.layers
-            .read(path)
-            .map_err(error)
-            .with_context(|| format!("reading resource {path}"))?
-            .with_context(|| format!("resource does not exist: {path}"))
+        match &mut self.layers {
+            Layers::Overlay(layers) => layers
+                .read(path)
+                .map_err(error)
+                .with_context(|| format!("reading resource {path}"))?
+                .with_context(|| format!("resource does not exist: {path}")),
+            Layers::Split(split) => {
+                let entry = split
+                    .entries
+                    .get(path)
+                    .with_context(|| format!("resource does not exist: {path}"))?
+                    .clone();
+                if !matches!(entry.kind, NodeKind::File { .. }) {
+                    bail!("resource is not a regular file: {path}");
+                }
+                let volume = split.owner[path];
+                let end = entry.pos_in_db + u64::from(entry.size_in_db);
+                if entry.inline_buffer_offset.is_none() && self.names.len() > 1 {
+                    let length = fs::metadata(&self.names[volume])?.len();
+                    ensure!(
+                        end <= length,
+                        "{path} lives in {}, which is only a FAT head here; extract that volume",
+                        self.names[volume].display()
+                    );
+                }
+                split.archives[volume]
+                    .read_file(&entry)
+                    .with_context(|| format!("reading resource {path}"))
+            }
+        }
     }
 
     pub fn extract_file(&mut self, path: &str, root: &Path) -> Result<PathBuf> {
@@ -146,9 +341,9 @@ impl ResourceDb {
 
     pub fn extract_prefix(&mut self, prefix: &str, root: &Path) -> Result<Vec<PathBuf>> {
         let paths: Vec<String> = self
-            .layers
-            .files_under(prefix)
-            .map(|(path, _, _)| path.to_owned())
+            .paths_with_prefix(prefix)
+            .filter(|path| self.is_file(path))
+            .map(ToOwned::to_owned)
             .collect();
         if paths.is_empty() {
             bail!("resource prefix matched no files: {prefix}");
@@ -165,9 +360,9 @@ impl ResourceDb {
                 .with_context(|| format!("creating resource directory {folder}"))?;
         }
         let paths: Vec<String> = self
-            .layers
-            .files_under("")
-            .map(|(path, _, _)| path.to_owned())
+            .paths()
+            .filter(|path| self.is_file(path))
+            .map(ToOwned::to_owned)
             .collect();
         for path in &paths {
             self.extract_file(path, root)?;
@@ -213,13 +408,16 @@ pub fn write_over(
     files: &BTreeMap<String, NewFile>,
     output: &Path,
 ) -> Result<WriteStats> {
+    let Layers::Overlay(layers) = &base.layers else {
+        bail!("a split set is not written again");
+    };
     let mut stats = WriteStats::default();
     let mut table = BTreeMap::new();
-    for (path, _, entry) in base.layers.files_under("") {
+    for (path, _, entry) in layers.files_under("") {
         if files.contains_key(path) {
             continue;
         }
-        let (layer, _) = base.layers.entry(path).expect("a file seen");
+        let (layer, _) = layers.entry(path).expect("a file seen");
         table.insert(
             path.to_owned(),
             Stored {
@@ -424,6 +622,69 @@ mod tests {
         let path = dir.join(name);
         write_patch(&files, &path).unwrap();
         path
+    }
+
+    fn volume(dir: &Path, name: &str, files: &[(&str, &[u8])]) -> PathBuf {
+        let tree = dir.join(format!("{name}-tree"));
+        for (path, bytes) in files {
+            let file = tree.join(path);
+            fs::create_dir_all(file.parent().unwrap()).unwrap();
+            fs::write(file, bytes).unwrap();
+        }
+        let db = dir.join(format!("{name}.db"));
+        write_folder(&tree, &db).unwrap();
+        db
+    }
+
+    #[test]
+    fn later_split_volumes_override_earlier_ones_and_heads_only_index() {
+        let dir = tempfile::tempdir().unwrap();
+        let first = volume(dir.path(), "a", &[("models/x/settings", b"old"), ("textures/t.dds", b"tex")]);
+        let second = volume(dir.path(), "b", &[("models/x/settings", b"new"), ("projects/p/client_project", b"proj")]);
+        fs::write(dir.path().join("set.split"), "# mount order\na.db\nb.db\n").unwrap();
+        let split = dir.path().join("set.split");
+        let volume_of = |db: &ResourceDb, path: &str| db.entry(path).map(|(volume, _)| volume);
+        let mut db = ResourceDb::open(&split).unwrap();
+        assert_eq!(db.read("models/x/settings").unwrap(), b"new");
+        assert_eq!(volume_of(&db, "models/x/settings"), Some(1));
+        assert_eq!(db.read("textures/t.dds").unwrap(), b"tex");
+        assert_eq!(volume_of(&db, "textures/t.dds"), Some(0));
+        assert_eq!(db.entry("textures/t.dds").unwrap().1.hash, resources_db::crc32(b"tex"));
+        let fingerprint = split_fingerprint(&split).unwrap();
+        // A volume cut down to its FAT head still indexes and fingerprints
+        // the same, and reading a payload from it asks for the full volume.
+        let bytes = fs::read(&first).unwrap();
+        let head = 24 + u32::from_le_bytes(bytes[20..24].try_into().unwrap()) as usize;
+        fs::write(&first, &bytes[..head]).unwrap();
+        assert_eq!(split_fingerprint(&split).unwrap(), fingerprint);
+        let mut db = ResourceDb::open(&split).unwrap();
+        assert!(db.contains("textures/t.dds"));
+        let error = db.read("textures/t.dds").unwrap_err().to_string();
+        assert!(error.contains("only a FAT head"), "{error}");
+        assert_eq!(db.read("models/x/settings").unwrap(), b"new");
+        let _ = second;
+    }
+
+    fn node(path: &str, kind: NodeKind) -> FileEntry {
+        FileEntry { path: path.as_bytes().to_vec(), kind, size_in_db: 1, uncompressed_size: 1, pos_in_db: 0, inline_buffer_offset: None, hash: 0 }
+    }
+
+    #[test]
+    fn an_erased_folder_removes_its_subtree_and_a_later_volume_can_re_add_it() {
+        let file = || NodeKind::File { compressed: false, inlined: false };
+        let (mut entries, mut owner) = (BTreeMap::new(), BTreeMap::new());
+        mount_volume(&mut entries, &mut owner, 0, [
+            node("models/a.model/render/old/converted_model", file()),
+            node("models/a.model/settings", file()),
+            node("models/a.modelx/settings", file()),
+            node("textures/t.dds", file()),
+        ], true).unwrap();
+        mount_volume(&mut entries, &mut owner, 1, [node("models/a.model", NodeKind::Erased), node("textures/t.dds", NodeKind::Erased)], true).unwrap();
+        mount_volume(&mut entries, &mut owner, 2, [node("models/a.model/settings", file())], true).unwrap();
+        let paths: Vec<&str> = entries.keys().map(String::as_str).collect();
+        assert_eq!(paths, ["models/a.model/settings", "models/a.modelx/settings"], "stale surface and erased file gone, sibling prefix kept");
+        assert_eq!(owner["models/a.model/settings"], 2);
+        assert_eq!(owner["models/a.modelx/settings"], 0);
     }
 
     #[test]

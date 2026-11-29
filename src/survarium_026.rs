@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
-//! Add retail 0.21d maps to 0.26g, with opt-in legacy fog compatibility.
+//! Add older retail maps to 0.26g without replacing its maps or shaders,
+//! with opt-in legacy fog compatibility for 0.21d maps.
 pub mod fill;
 
 use crate::manifest::BuiltFile;
@@ -14,8 +15,64 @@ use std::{
     path::{Path, PathBuf},
 };
 
+mod early;
+pub mod later;
+pub mod lighting;
+mod shared_textures;
+pub mod surface;
+pub mod tone;
+pub use early::{collector_visual, repair_chemical_collector_zone};
+
 const DICTIONARY: &str = "gameplay/db_static_dictionaries";
-const NAMESPACE: &str = "ported/v021d";
+#[derive(Clone, Copy, Debug, Default, Deserialize, Serialize, PartialEq, Eq)]
+pub enum SourceBuild {
+    #[serde(rename = "0.10b")]
+    V010b,
+    #[serde(rename = "0.11a")]
+    V011a,
+    #[serde(rename = "0.11e")]
+    V011e,
+    #[serde(rename = "0.20e")]
+    V020e,
+    #[default]
+    #[serde(rename = "0.21d")]
+    V021d,
+    /// 0.46c2 (2016), split into 36 volumes: the 16-byte configs of 0.69d
+    /// with the 0.26 vertex basis and material vocabulary; see `later`.
+    #[serde(rename = "0.46c2")]
+    V046c2,
+    /// 0.69d0 (2022), split into 76 volumes; see `later`.
+    #[serde(rename = "0.69d")]
+    V069d,
+}
+
+impl SourceBuild {
+    pub(crate) fn prefix(self) -> &'static str {
+        match self {
+            Self::V010b => "v010b",
+            Self::V011a => "v011a",
+            Self::V011e => "v011e",
+            Self::V020e => "v020e",
+            Self::V021d => "v021d",
+            Self::V046c2 => "v046c2",
+            Self::V069d => "v069d",
+        }
+    }
+    pub(crate) fn label(self) -> &'static str {
+        match self {
+            Self::V010b => "0.10b-802",
+            Self::V011a => "0.11a-816",
+            Self::V011e => "0.11e-884",
+            Self::V020e => "0.20e-1916",
+            Self::V021d => "0.21d-2010",
+            Self::V046c2 => "0.46c2",
+            Self::V069d => "0.69d0",
+        }
+    }
+    fn early(self) -> bool {
+        matches!(self, Self::V010b | Self::V011a | Self::V011e)
+    }
+}
 
 /// The weather-shader marker of a map with the 0.21 conversions:
 /// `MARKER_BASE - id` (maps_dict id), written in its environment's
@@ -34,8 +91,12 @@ pub fn map_marker(id: u16) -> f32 {
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Manifest {
+    #[serde(default)]
+    pub source_build: SourceBuild,
     pub donor_sha256: String,
     pub target_sha256: String,
+    #[serde(default)]
+    pub server_project_fallback: Option<ServerProjectFallback>,
     pub maps: Vec<Map>,
     #[serde(default)]
     pub reference_replacements: BTreeMap<String, String>,
@@ -47,6 +108,26 @@ pub struct Manifest {
     pub lod0_promotions: BTreeSet<String>,
     #[serde(default)]
     pub missing_collision_resources: BTreeSet<String>,
+    /// Surfaces audited to use repeating UVs; integer island offsets preserve sampling.
+    #[serde(default)]
+    pub wrapped_uv_surfaces: BTreeSet<String>,
+    /// Donor collision directories replaced by the developers' re-authored
+    /// collision of the same model in the target build, pinned by both
+    /// primitive payload hashes. Used only for audited authored defects.
+    #[serde(default)]
+    pub collision_successors: BTreeMap<String, CollisionSuccessor>,
+    /// Reviewed game-material bindings: model settings path -> surface -> material.
+    #[serde(default)]
+    pub game_material_overrides: BTreeMap<String, BTreeMap<String, String>>,
+    /// Audited replacements of individual collision primitives, keyed by the
+    /// donor collision directory and pinned by its primitive payload hash.
+    #[serde(default)]
+    pub collision_primitive_overrides: BTreeMap<String, PrimitiveOverrides>,
+    /// Donor material switch restorations observed loading at runtime, for
+    /// cases where the static variant proof is too conservative. Each entry
+    /// is pinned to the shipped shader catalogue the loads were observed with.
+    #[serde(default)]
+    pub runtime_proven_switches: BTreeMap<String, RuntimeProvenSwitches>,
     /// Donor models imported (with their dependencies, under the namespace)
     /// though no map places them: the state a game swaps an imported model
     /// into (Skhid's breakable lamps put `alarm_broken` where `alarm_red` was).
@@ -63,10 +144,69 @@ pub struct Manifest {
 
 #[derive(Clone, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
+pub struct RuntimeProvenSwitches {
+    pub shader_catalog_sha256: String,
+    pub switches: BTreeMap<String, i64>,
+    /// Sessions or captures that loaded the restored material without a
+    /// missing-shader error.
+    pub evidence: Vec<String>,
+}
+
+#[derive(Clone, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct PrimitiveOverrides {
+    pub donor_primitives_sha256: String,
+    pub reason: String,
+    pub primitives: Vec<PrimitiveOverride>,
+}
+
+#[derive(Clone, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct PrimitiveOverride {
+    pub index: usize,
+    pub from: PrimitiveTransform,
+    pub to: PrimitiveTransform,
+}
+
+#[derive(Clone, Copy, Deserialize, Serialize, PartialEq)]
+#[serde(deny_unknown_fields)]
+pub struct PrimitiveTransform {
+    pub position: [f32; 3],
+    pub rotation: [f32; 3],
+    pub scale: [f32; 3],
+}
+
+#[derive(Clone, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct CollisionSuccessor {
+    pub donor_primitives_sha256: String,
+    pub target_primitives_sha256: String,
+    pub reason: String,
+}
+
+#[derive(Clone, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct ServerProjectFallback {
+    pub source_build: SourceBuild,
+    pub donor_sha256: String,
+    /// Only these missing server projects may be read, each pinned by payload hash.
+    pub projects: BTreeMap<String, String>,
+}
+
+#[derive(Clone, Default, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
 pub struct Map {
     pub id: u16,
     pub level: String,
     pub weather: String,
+    /// Look-defining environment choices for early donors. Bug fixes apply
+    /// to every look; only the choices listed on `EnvironmentLook` differ.
+    #[serde(default, skip_serializing_if = "EnvironmentLook::is_source")]
+    pub environment_look: EnvironmentLook,
+    /// Optional, not source-faithful: add the native map's ambient emitters
+    /// (object_sound) that the early scene lacks. 0.11e Chemical has one.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub native_ambient_fill: bool,
     /// Take the lighting objects (environment probes, ambient lights, lights)
     /// from the native 0.26 project of the same level and weather instead of
     /// the donor's. For levels that 0.26 itself ships, whose probes were
@@ -149,18 +289,54 @@ impl MapName {
     }
 }
 
+/// Named environment looks. `source` follows the donor; the legacy look
+/// reproduces the earlier 0.10b-atmosphere candidate (snapshot
+/// survarium-look-variants/2026-10-15-legacy-010b-atmosphere): Rayleigh haze
+/// starts at the native template's near distance. Its LUT, geometry fog,
+/// tone curve and god-ray choices live in the matching preset variant.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Deserialize, Serialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum EnvironmentLook {
+    #[default]
+    Source,
+    Legacy010bAtmosphere,
+}
+impl EnvironmentLook {
+    fn is_source(&self) -> bool {
+        *self == Self::Source
+    }
+}
+
 impl Map {
-    fn donor_project(&self) -> String {
-        format!("projects/{}/{}/client_project", self.level, self.weather)
+    fn donor_project(&self, source: SourceBuild) -> String {
+        if source.early() {
+            let suffix = match self.weather.as_str() {
+                "day" => "",
+                "evening" => "_evn",
+                "rain" => "_rain",
+                _ => unreachable!(),
+            };
+            format!("projects/{}{suffix}/client_project", self.level)
+        } else {
+            format!("projects/{}/{}/client_project", self.level, self.weather)
+        }
     }
     fn target_project(&self) -> String {
         format!("projects/{}/{}_2/client_project", self.level, self.weather)
     }
-    fn project_name(&self) -> String {
-        format!("v021d_{}/{}_2", self.level, self.weather)
+    fn project_name(&self, source: SourceBuild) -> String {
+        let root = if source.early() {
+            self.donor_project(source)
+                .trim_start_matches("projects/")
+                .trim_end_matches("/client_project")
+                .to_owned()
+        } else {
+            self.level.clone()
+        };
+        format!("{}_{root}/{}_2", source.prefix(), self.weather)
     }
-    fn output_project(&self) -> String {
-        format!("projects/{}/client_project", self.project_name())
+    fn output_project(&self, source: SourceBuild) -> String {
+        format!("projects/{}/client_project", self.project_name(source))
     }
     fn mode(&self) -> String {
         format!(
@@ -182,6 +358,7 @@ pub struct Record {
     pub donor_build: String,
     pub target_build: String,
     pub target_db_sha256: String,
+    pub server_project_fallback: Option<ServerProjectFallback>,
     pub maps: Vec<Map>,
     pub files: Vec<BuiltFile>,
     pub converted_materials: BTreeMap<String, String>,
@@ -189,6 +366,9 @@ pub struct Record {
     pub repaired_model_settings: BTreeSet<String>,
     pub adapted_particles: BTreeSet<String>,
     pub collision_repairs: BTreeMap<String, String>,
+    pub converted_geometry: BTreeSet<String>,
+    pub compatibility_notes: Vec<String>,
+    pub vegetation_instances: BTreeMap<String, usize>,
     /// Converted materials that took the finish of the 0.26g material of the
     /// same path ([`crate::material_finish::adopt_native_finish`]).
     pub native_finish_materials: BTreeSet<String>,
@@ -200,6 +380,17 @@ pub struct Record {
 }
 
 pub fn check_hash(path: &Path, expected: &str) -> Result<()> {
+    if path
+        .extension()
+        .is_some_and(|e| e == crate::archive::SPLIT_EXTENSION)
+    {
+        ensure!(
+            crate::archive::split_fingerprint(path)? == expected,
+            "split database fingerprint mismatch: {}",
+            path.display()
+        );
+        return Ok(());
+    }
     let mut file = fs::File::open(path)?;
     let mut hash = Sha256::new();
     let mut bytes = vec![0; 1024 * 1024];
@@ -238,6 +429,119 @@ fn array(c: &ConfigValue) -> Result<&[ConfigValue]> {
 }
 
 /// Fill new fields, preserving the donor's authored values and array members.
+/// Reviewed manifest bindings (any surface) win. Early builds also have a
+/// single `foliage` game material; 0.20e and 0.26 split it into
+/// deciduous/coniferous with different hit pairs, so unreviewed foliage takes
+/// the target build's own class for the same model surface, else the
+/// coniferous fallback is recorded for review. Reviewed bindings also carry
+/// footstep fixes: 0.26 adds sprint/crouch actor pairs that early builds lack
+/// (0.11e pairs only `actor`/`actor_local`), and some native classes such as
+/// `mud` leave `actor_local_sprint` empty.
+fn classify_early_game_materials(
+    path: &str,
+    settings: &ConfigValue,
+    target: &mut ResourceDb,
+    reviewed: Option<&BTreeMap<String, String>>,
+    notes: &mut Vec<String>,
+) -> Result<BTreeMap<String, String>> {
+    let Some(ConfigValue::Named(entries)) = settings.named("game_material_settings") else {
+        return Ok(BTreeMap::new());
+    };
+    let native = if target.is_file(path) {
+        Some(cfg(target, path)?)
+    } else {
+        None
+    };
+    let mut bindings = BTreeMap::new();
+    for entry in entries {
+        if let Some(name) = reviewed.and_then(|r| r.get(&entry.name)) {
+            bindings.insert(entry.name.clone(), name.clone());
+            continue;
+        }
+        if string(&entry.value, "game_material_name") != Some("foliage") {
+            continue;
+        }
+        let successor = native
+            .as_ref()
+            .and_then(|n| n.named("game_material_settings"))
+            .and_then(|g| g.named(&entry.name))
+            .and_then(|e| string(e, "game_material_name"))
+            .filter(|name| name.starts_with("foliage_"));
+        match successor {
+            Some(name) => {
+                bindings.insert(entry.name.clone(), name.to_owned());
+            }
+            None => notes.push(format!(
+                "{path}: {} foliage has no reviewed or target class; coniferous fallback",
+                entry.name
+            )),
+        }
+    }
+    if let Some(reviewed) = reviewed {
+        for surface in reviewed.keys() {
+            ensure!(
+                bindings.contains_key(surface),
+                "{path}: reviewed game material for missing surface {surface}"
+            );
+        }
+    }
+    Ok(bindings)
+}
+
+/// Replace audited primitives of one donor collision payload. The payload
+/// hash and every replaced primitive's exact type and transform are checked,
+/// so a changed donor stops the build instead of moving other geometry.
+fn apply_primitive_overrides(
+    root: &mut ConfigValue,
+    original: &[u8],
+    overrides: &PrimitiveOverrides,
+) -> Result<()> {
+    ensure!(
+        format!("{:x}", Sha256::digest(original)) == overrides.donor_primitives_sha256,
+        "donor collision primitives changed"
+    );
+    let Some(ConfigValue::Indexed(primitives)) = root.named_mut("primitives") else {
+        bail!("collision has no primitive array");
+    };
+    let mut seen = BTreeSet::new();
+    for o in &overrides.primitives {
+        ensure!(seen.insert(o.index), "primitive {} overridden twice", o.index);
+        let primitive = primitives
+            .get_mut(o.index)
+            .with_context(|| format!("no primitive {}", o.index))?;
+        let field = |p: &ConfigValue, name: &str| match p.named(name) {
+            Some(ConfigValue::Float3(v)) => Ok(*v),
+            _ => bail!("primitive {} lacks {name}", o.index),
+        };
+        let current = PrimitiveTransform {
+            position: field(primitive, "position")?,
+            rotation: field(primitive, "rotation")?,
+            scale: field(primitive, "scale")?,
+        };
+        ensure!(
+            current == o.from,
+            "primitive {} does not match its audited source",
+            o.index
+        );
+        for (name, value) in [
+            ("position", o.to.position),
+            ("rotation", o.to.rotation),
+            ("scale", o.to.scale),
+        ] {
+            ensure!(value.iter().all(|v| v.is_finite()), "non-finite override");
+            primitive.set_path(name, ConfigValue::Float3(value))?;
+        }
+    }
+    Ok(())
+}
+
+/// Respawn-point gameplay rules introduced after the early/0.20e builds.
+const RESPAWN_RULES: [&str; 3] = [
+    "invulnerability_time",
+    "ally_check_radius",
+    "enemy_check_radius",
+];
+
 fn fill_missing(value: &mut ConfigValue, template: &ConfigValue) {
     if let (ConfigValue::Named(dst), ConfigValue::Named(src)) = (value, template) {
         for field in src {
@@ -268,7 +572,58 @@ fn fill_missing_empty_groups(value: &mut ConfigValue, template: &ConfigValue) {
     }
 }
 
-fn adapt_objects(objects: &mut ConfigValue, templates: &[ConfigValue]) -> Result<()> {
+pub fn battery_collision_offset(options: &ConfigValue) -> Result<[f32; 3]> {
+    let collision = array(
+        options
+            .named("collision_geometries")
+            .context("battery collisions")?,
+    )?
+    .first()
+    .context("battery collision missing")?;
+    match collision.named("position") {
+        Some(ConfigValue::Float3(position)) if position.iter().all(|v| v.is_finite()) => {
+            Ok(*position)
+        }
+        _ => bail!("invalid battery collision offset"),
+    }
+}
+
+pub fn battery_body_transform(object: &ConfigValue, offset: [f32; 3]) -> Result<ConfigValue> {
+    let Some(ConfigValue::Float3(position)) = object.named("position") else {
+        bail!("battery spawn has no position");
+    };
+    let Some(ConfigValue::Float3(rotation)) = object.named("rotation") else {
+        bail!("battery spawn has no rotation");
+    };
+    ensure!(
+        position
+            .iter()
+            .chain(rotation)
+            .chain(&offset)
+            .all(|v| v.is_finite()),
+        "invalid battery spawn transform"
+    );
+    let basis = crate::skeleton_animation::euler_to_basis(*rotation);
+    let body_position = std::array::from_fn(|axis| {
+        position[axis] + (0..3).map(|i| offset[i] * basis[i][axis]).sum::<f32>()
+    });
+    Ok(ConfigValue::Named(vec![
+        NamedValue {
+            name: "position".into(),
+            value: ConfigValue::Float3(body_position),
+        },
+        NamedValue {
+            name: "rotation".into(),
+            value: ConfigValue::Float3(*rotation),
+        },
+    ]))
+}
+
+fn adapt_objects(
+    objects: &mut ConfigValue,
+    templates: &[ConfigValue],
+    battery_offset: [f32; 3],
+) -> Result<()> {
     let ConfigValue::Indexed(objects) = objects else {
         return Ok(());
     };
@@ -276,6 +631,18 @@ fn adapt_objects(objects: &mut ConfigValue, templates: &[ConfigValue]) -> Result
         let kind = string(object, "game_object_type")
             .context("object has no type")?
             .to_owned();
+        if kind == "lpv_occluder" {
+            // Native 2777 load (0x290f80) only calls load_transform (0x2a61f0).
+            // No retail map supplies a template; retain the complete donor box.
+            for field in ["position", "rotation", "scale"] {
+                ensure!(
+                    matches!(object.named(field), Some(ConfigValue::Float3(v)) if v.iter().all(|x| x.is_finite())),
+                    "invalid LPV occluder {field}"
+                );
+            }
+            object.set_path("is_temporary", ConfigValue::Boolean(false))?;
+            continue;
+        }
         let template = templates
             .iter()
             .find(|p| {
@@ -288,24 +655,58 @@ fn adapt_objects(objects: &mut ConfigValue, templates: &[ConfigValue]) -> Result
                     .find(|p| string(p, "game_object_type") == Some(&kind))
             })
             .with_context(|| format!("no 0.26 object template for {kind}"))?;
-        // A new nested world-space transform must come from this spawn, never
-        // from an unrelated point in the template map.
+        // Native spawned_item is a body-centre transform; the authored parent
+        // is the mesh origin. Existing native transforms are already converted.
         if kind == "victory_item_spawner" && object.named("spawned_item").is_none() {
-            let fields = ["position", "rotation"]
-                .into_iter()
-                .map(|name| {
-                    Ok(NamedValue {
-                        name: name.into(),
-                        value: object
-                            .named(name)
-                            .with_context(|| format!("spawn has no {name}"))?
-                            .clone(),
-                    })
-                })
-                .collect::<Result<Vec<_>>>()?;
-            object.set_path("spawned_item", ConfigValue::Named(fields))?;
+            object.set_path(
+                "spawned_item",
+                battery_body_transform(object, battery_offset)?,
+            )?;
         }
-        fill_missing(object, template);
+        // A new local transform belongs to this light, never to a different
+        // lamp chosen as the native schema template.
+        if kind == "light" && object.named("offset").is_none() {
+            object.set_path(
+                "offset",
+                ConfigValue::Named(
+                    [
+                        ("position", [0.0; 3]),
+                        ("rotation", [0.0; 3]),
+                        ("scale", [1.0; 3]),
+                    ]
+                    .into_iter()
+                    .map(|(name, value)| NamedValue {
+                        name: name.into(),
+                        value: ConfigValue::Float3(value),
+                    })
+                    .collect(),
+                ),
+            )?;
+        }
+        // Native anomaly loaders retain compatibility defaults for absent
+        // fields. A different map's template supplies gameplay values and
+        // object links, not schema: keep the donor object intact instead.
+        if !matches!(
+            kind.as_str(),
+            "generic_anomaly_core" | "damage_zone" | "artefact_container"
+        ) {
+            // Respawn rules the source never had stay at the native loader's
+            // absent-key defaults (0x2F4400: protection 0, ally/enemy check
+            // radius 0 = no check) instead of another map's 6 s / 0.8 / 1.2.
+            let absent: Vec<&str> = if kind == "respawn_point" {
+                RESPAWN_RULES
+                    .iter()
+                    .copied()
+                    .filter(|field| object.named(field).is_none())
+                    .collect()
+            } else {
+                Vec::new()
+            };
+            fill_missing(object, template);
+            if let ConfigValue::Named(fields) = object {
+                fields.retain(|f| !absent.contains(&f.name.as_str()));
+            }
+        }
         object.set_path("is_temporary", ConfigValue::Boolean(false))?;
         if kind == "environment_probe" {
             if let Some(ConfigValue::Named(textures)) = object.named_mut("textures") {
@@ -331,6 +732,54 @@ fn adapt_objects(objects: &mut ConfigValue, templates: &[ConfigValue]) -> Result
     Ok(())
 }
 
+fn preserve_020_cloud_lighting(project: &mut ConfigValue) -> Result<usize> {
+    let Some(ConfigValue::Indexed(objects)) = project.named_mut("client_objects") else {
+        bail!("source project lacks client objects");
+    };
+    let mut changed = 0;
+    for object in objects {
+        if string(object, "game_object_type") != Some("environment") {
+            continue;
+        }
+        let properties = object
+            .named_mut("properties")
+            .context("environment lacks properties")?;
+        // 020's constructor defaults this absent switch to false. The native
+        // template enables its expanded cloud-lighting implementation.
+        if properties.named("use_sky_clouds_lighting").is_none() {
+            properties.set_path("use_sky_clouds_lighting", ConfigValue::Boolean(false))?;
+            changed += 1;
+        }
+    }
+    Ok(changed)
+}
+
+fn preserve_020_mie_falloff(project: &mut ConfigValue) -> Result<usize> {
+    let Some(ConfigValue::Indexed(objects)) = project.named_mut("client_objects") else {
+        bail!("source project lacks client objects");
+    };
+    let mut changed = 0;
+    for object in objects {
+        if string(object, "game_object_type") != Some("environment") {
+            continue;
+        }
+        let properties = object
+            .named_mut("properties")
+            .context("environment lacks properties")?;
+        if properties.named("mie_fog_sun_color_falloff").is_none() {
+            // 020's angular sun/fog exponent was renamed in 026. Its source
+            // constructor defaults to 1; do not inherit another map's value.
+            let value = properties
+                .named("mie_fog_falloff")
+                .cloned()
+                .unwrap_or(ConfigValue::Float(1.0));
+            properties.set_path("mie_fog_sun_color_falloff", value)?;
+            changed += 1;
+        }
+    }
+    Ok(changed)
+}
+
 /// Lighting object types replaced by `Map::native_lighting`.
 pub(crate) const LIGHTING_OBJECT_TYPES: [&str; 3] = ["environment_probe", "ambient_light", "light"];
 
@@ -343,7 +792,8 @@ pub fn original_lighting_objects(donor: &ConfigValue, native: &ConfigValue) -> R
     let mut lighting = ConfigValue::Indexed(objects.iter().filter(|object| {
         string(object, "game_object_type").is_some_and(|kind| LIGHTING_OBJECT_TYPES.contains(&kind))
     }).cloned().collect());
-    adapt_objects(&mut lighting, templates)?;
+    // Lighting objects hold no battery spawns: no battery offset applies.
+    adapt_objects(&mut lighting, templates, [0.0; 3])?;
     Ok(lighting)
 }
 
@@ -437,6 +887,7 @@ fn adapt_project(
     target: &ConfigValue,
     map: &Map,
     all_templates: &[ConfigValue],
+    battery_offset: [f32; 3],
 ) -> Result<ConfigValue> {
     let mut templates = array(
         target
@@ -452,16 +903,16 @@ fn adapt_project(
     templates.extend_from_slice(all_templates);
     let donor_objects = donor
         .named_mut("client_objects")
-        .context("0.21 project lacks client_objects")?;
-    adapt_objects(donor_objects, &templates)?;
+        .context("source project lacks client_objects")?;
+    adapt_objects(donor_objects, &templates, battery_offset)?;
     let ConfigValue::Named(groups) = donor
         .named_mut("server_objects")
-        .context("0.21 project lacks server_objects")?
+        .context("source project lacks server_objects")?
     else {
         bail!("invalid server_objects")
     };
     for group in groups {
-        adapt_objects(&mut group.value, &templates)?;
+        adapt_objects(&mut group.value, &templates, battery_offset)?;
     }
     // Add root-level fields only. Recursing across heterogeneous object arrays
     // would incorrectly copy another map's objects and transforms.
@@ -493,9 +944,75 @@ fn adapt_project(
             }
         }
     }
+    validate_anomalies(&donor)?;
     apply_environment_overrides(&mut donor, &map.environment_overrides)?;
     validate_gameplay(&donor)?;
     Ok(donor)
+}
+
+/// Anomaly links are scene object names, not resource dependencies.
+fn validate_anomalies(project: &ConfigValue) -> Result<()> {
+    let objects = array(
+        project
+            .named("client_objects")
+            .context("missing client objects")?,
+    )?;
+    let by_name: BTreeMap<_, _> = objects
+        .iter()
+        .filter_map(|o| Some((string(o, "full_name")?, string(o, "game_object_type")?)))
+        .collect();
+    let require = |name: &str, kind: &str| -> Result<()> {
+        ensure!(
+            by_name.get(name) == Some(&kind),
+            "missing {kind} anomaly link {name}"
+        );
+        Ok(())
+    };
+    for object in objects {
+        let kind = string(object, "game_object_type");
+        if kind == Some("generic_anomaly_core") {
+            for state in array(object.named("states").context("anomaly has no states")?)? {
+                for group in array(
+                    state
+                        .named("groups")
+                        .context("anomaly state has no groups")?,
+                )? {
+                    for zone in array(group.named("zones").context("anomaly group has no zones")?)?
+                    {
+                        let ConfigValue::String(name) = zone else {
+                            bail!("invalid anomaly zone link")
+                        };
+                        require(name, "damage_zone")?;
+                    }
+                }
+            }
+            if object.named("artefacts_enabled") == Some(&ConfigValue::Boolean(true)) {
+                for container in array(
+                    object
+                        .named("artefact_containers")
+                        .context("enabled anomaly has no containers")?,
+                )? {
+                    let ConfigValue::String(name) = container else {
+                        bail!("invalid artefact container link")
+                    };
+                    require(name, "artefact_container")?;
+                }
+            }
+        }
+        if matches!(kind, Some("damage_zone" | "artefact_container")) {
+            for geometry in array(
+                object
+                    .named("collision_geometries")
+                    .context("anomaly object has no collision zones")?,
+            )? {
+                require(
+                    string(geometry, "name").context("unnamed anomaly collision zone")?,
+                    "collision_geometry",
+                )?;
+            }
+        }
+    }
+    Ok(())
 }
 
 fn apply_environment_overrides(
@@ -721,31 +1238,97 @@ fn validate_gameplay(project: &ConfigValue) -> Result<()> {
     check(groups, &names)
 }
 
-fn relocate_path(path: &str) -> String {
+/// Replace audited donor collision with the target build's re-authored
+/// collision of the same model. Both primitive payloads are hash-pinned, the
+/// donor directory must actually be imported, and every target file in the
+/// directory (including meshes the donor lacks) is relocated beside the
+/// donor model, so instance transforms and material bindings stay unchanged.
+fn emit_collision_successors(
+    successors: &BTreeMap<String, CollisionSuccessor>,
+    donor_files: &BTreeSet<String>,
+    donor: &mut ResourceDb,
+    target: &mut ResourceDb,
+    source: SourceBuild,
+    output: &Path,
+    files: &mut Vec<BuiltFile>,
+    repairs: &mut BTreeMap<String, String>,
+) -> Result<Vec<String>> {
+    let mut dirs = Vec::new();
+    for (dir, pin) in successors {
+        ensure!(
+            dir.starts_with("models/")
+                && (dir.ends_with(".model/collision") || dir.ends_with(".model/walker_collision")),
+            "collision successor must name a model collision directory: {dir}"
+        );
+        let primitives = format!("{dir}/exported_primitives");
+        ensure!(
+            donor_files.contains(&primitives),
+            "collision successor is not imported from the donor: {dir}"
+        );
+        let digest = |bytes: &[u8]| format!("{:x}", Sha256::digest(bytes));
+        ensure!(
+            digest(&donor.read(&primitives)?) == pin.donor_primitives_sha256,
+            "donor collision changed: {dir}"
+        );
+        ensure!(
+            digest(&target.read(&primitives)?) == pin.target_primitives_sha256,
+            "target successor collision changed: {dir}"
+        );
+        let prefix = format!("{dir}/");
+        let paths: Vec<String> = target
+            .paths_with_prefix(&prefix)
+            .filter(|p| target.is_file(p))
+            .map(str::to_owned)
+            .collect();
+        for path in paths {
+            let dest = relocate_path(&path, source);
+            ensure!(
+                !target.contains(&dest),
+                "would overwrite native resource {dest}"
+            );
+            let bytes = target.read(&path)?;
+            emit(output, &dest, &bytes, "0.26g-successor-collision", files)?;
+        }
+        repairs.insert(
+            dir.clone(),
+            format!("target-build successor collision: {}", pin.reason),
+        );
+        dirs.push(dir.clone());
+    }
+    Ok(dirs)
+}
+
+fn relocate_path(path: &str, source: SourceBuild) -> String {
+    let namespace = format!("ported/{}", source.prefix());
     for family in ["sounds/single/", "sounds/collections/", "sounds/composite/"] {
         if let Some(tail) = path.strip_prefix(family) {
-            return format!("{family}{NAMESPACE}/{tail}");
+            if source.early() && family == "sounds/single/" {
+                if let Some(stem) = tail.strip_suffix(".single_sound_options") {
+                    return format!("{family}{namespace}/{stem}.raw_options");
+                }
+            }
+            return format!("{family}{namespace}/{tail}");
         }
     }
     let (family, tail) = path.split_once('/').expect("resource has a family");
     if family == "projects" {
-        format!("projects/v021d_{tail}")
+        format!("projects/{}_{tail}", source.prefix())
     } else {
-        format!("{family}/{NAMESPACE}/{tail}")
+        format!("{family}/{namespace}/{tail}")
     }
 }
 
-fn replacements(paths: &BTreeSet<String>) -> BTreeMap<String, String> {
+fn replacements(paths: &BTreeSet<String>, source: SourceBuild) -> BTreeMap<String, String> {
     let mut result = BTreeMap::new();
     for path in paths {
-        let dest = relocate_path(path);
+        let dest = relocate_path(path, source);
         result.insert(path.clone(), dest.clone());
         result.insert(format!("resources/{path}"), format!("resources/{dest}"));
         for marker in [".model/", ".skinned_model/"] {
             if let Some((model, _)) = path.split_once(marker) {
                 let model_ext = &marker[..marker.len() - 1];
                 let full = format!("{model}{model_ext}");
-                let relocated = relocate_path(&full);
+                let relocated = relocate_path(&full, source);
                 result.insert(full.clone(), relocated.clone());
                 result.insert(
                     format!("resources/{full}"),
@@ -766,13 +1349,17 @@ fn replacements(paths: &BTreeSet<String>) -> BTreeMap<String, String> {
             ("particles/", ".particle"),
             ("particles/", ".binary_particle"),
             ("sounds/single/", ".raw_options"),
+            ("sounds/single/", ".single_sound_options"),
             ("sounds/collections/", ".sound_collection"),
             ("sounds/composite/", ".composite_sound"),
         ] {
             if path.starts_with(family) && path.ends_with(ext) {
                 result.insert(
                     path.trim_start_matches(family).trim_end_matches(ext).into(),
-                    dest.trim_start_matches(family).trim_end_matches(ext).into(),
+                    dest.trim_start_matches(family)
+                        .trim_end_matches(ext)
+                        .trim_end_matches(".raw_options")
+                        .into(),
                 );
             }
         }
@@ -805,6 +1392,7 @@ fn rewrite_inner(
                     "material" => &[("material_instances/", ".material")],
                     "sound" => &[
                         ("sounds/single/", ".raw_options"),
+                        ("sounds/single/", ".single_sound_options"),
                         ("sounds/collections/", ".sound_collection"),
                         ("sounds/composite/", ".composite_sound"),
                     ],
@@ -814,11 +1402,15 @@ fn rewrite_inner(
                     if let Some(dest) =
                         substitutions.get(&format!("{prefix}{normalized}{extension}"))
                     {
-                        *s = dest
-                            .strip_prefix(prefix)
-                            .unwrap()
+                        let short = dest.strip_prefix(prefix).unwrap();
+                        *s = short
                             .strip_suffix(extension)
-                            .unwrap()
+                            .or_else(|| {
+                                (*extension == ".single_sound_options")
+                                    .then(|| short.strip_suffix(".raw_options"))
+                                    .flatten()
+                            })
+                            .expect("relocated resource extension")
                             .into();
                         return;
                     }
@@ -1110,6 +1702,42 @@ fn adapt_collisions(
     Ok(())
 }
 
+/// Early sound files whose donor stem has a native-format `.raw_options`.
+/// The 0.11e loader reads only spl_preset/spl_value; 0.26 re-mixed many of the
+/// same-named sounds (different spl_value plus volume_k), so resolving the
+/// shared native options changes their level. Import the donor stem whole.
+/// Stems with only a legacy `.single_sound_options` (0.10b/0.11a) are left to
+/// the dependency scanner.
+fn early_sound_with_raw_options(donor: &ResourceDb, path: &str) -> bool {
+    let Some(tail) = path.strip_prefix("sounds/single/") else {
+        return false;
+    };
+    let stem = [".raw_options", ".high.ogg", ".high.rms"]
+        .iter()
+        .find_map(|ext| tail.strip_suffix(ext));
+    stem.is_some_and(|stem| donor.is_file(&format!("sounds/single/{stem}.raw_options")))
+}
+
+/// The options of a texture whose donor payload is BC2. The converter
+/// re-encodes BC2 as BC3, so the declared format must say DXT5 (0.11e's own
+/// remains textures declare DXT1a over DXT3 data). Returns the rewritten
+/// options, or None when the format already matches or the texture is not BC2.
+fn options_for_reencoded_bc2(options: &[u8], donor_dds: &[u8]) -> Result<Option<Vec<u8>>> {
+    if donor_dds.get(84..88) != Some(b"DXT3".as_slice()) {
+        return Ok(None);
+    }
+    let mut config = BinaryConfig::parse(options).context("decoding texture options")?;
+    if config.root.named("options").and_then(|o| o.named("format"))
+        == Some(&ConfigValue::String("DXT5".into()))
+    {
+        return Ok(None);
+    }
+    config
+        .root
+        .set_path("options.format", ConfigValue::String("DXT5".into()))?;
+    Ok(Some(config.to_bytes()?))
+}
+
 fn is_material(path: &str) -> bool {
     path.starts_with("material_instances/") && path.ends_with(".material")
 }
@@ -1124,6 +1752,8 @@ struct ConvertedMaterial {
     /// The native maps it binds ([`crate::material_finish::adopt_native_finish`]).
     native_maps: BTreeSet<String>,
     native_finish: bool,
+    /// The catalogue's notes on the material switches it restored or bound.
+    switch_notes: Vec<String>,
 }
 
 fn visibility_selector(name: &str) -> bool {
@@ -1203,9 +1833,11 @@ fn convert_material(
     // has every donor render stage that carries visibility. Chemical Plant's
     // green_smoke is a forward particle in 0.21 and a lit one in 0.26: on that
     // template the donor's stage and its visibility would be gone. Such a
-    // material is converted like one the target does not have.
+    // material is converted like one the target does not have. An early
+    // donor's material never takes the target's of the same path.
     let donor_root = BinaryConfig::parse(bytes)?.root;
-    let native = target.is_file(path)
+    let native = !m.source_build.early()
+        && target.is_file(path)
         && has_visibility_stages(&donor_root, &cfg(target, path)?);
     let explicit = m
         .material_templates
@@ -1239,6 +1871,7 @@ fn convert_material(
         template_path: converted.template_path,
         native_maps,
         native_finish: native,
+        switch_notes: converted.switch_notes,
     })
 }
 
@@ -1341,6 +1974,30 @@ fn is_config_resource(path: &str) -> bool {
     ]
     .iter()
     .any(|ext| path.ends_with(ext))
+}
+
+/// A 4x4 single-mip DXT5 texture that is zero in every channel, followed by
+/// the archive's trailing sRGB byte (0: linear).
+fn null_texture_dds() -> Vec<u8> {
+    let mut dds = Vec::with_capacity(128 + 16 + 1);
+    dds.extend_from_slice(b"DDS ");
+    let mut header = [0u32; 31];
+    header[0] = 124; // dwSize
+    header[1] = 0x1 | 0x2 | 0x4 | 0x1000 | 0x80000; // CAPS|HEIGHT|WIDTH|PIXELFORMAT|LINEARSIZE
+    header[2] = 4; // height
+    header[3] = 4; // width
+    header[4] = 16; // linear size
+    header[6] = 1; // mip count
+    header[18] = 32; // pixel format size
+    header[19] = 0x4; // DDPF_FOURCC
+    header[20] = u32::from_le_bytes(*b"DXT5");
+    header[26] = 0x1000; // DDSCAPS_TEXTURE
+    for word in header {
+        dds.extend_from_slice(&word.to_le_bytes());
+    }
+    dds.extend_from_slice(&[0u8; 16]);
+    dds.push(0);
+    dds
 }
 
 fn emit(
@@ -1513,11 +2170,20 @@ pub fn build(
     target_path: &Path,
     shader_patches: &[PathBuf],
     output: &Path,
+    server_donor_path: Option<&Path>,
 ) -> Result<Record> {
     let m: Manifest = serde_json::from_reader(fs::File::open(manifest_path)?)?;
     eprintln!("Checking donor and target fingerprints...");
     check_hash(donor_path, &m.donor_sha256)?;
     check_hash(target_path, &m.target_sha256)?;
+    let mut server_donor = match (&m.server_project_fallback, server_donor_path) {
+        (None, None) => None,
+        (Some(fallback), Some(path)) => {
+            check_hash(path, &fallback.donor_sha256)?;
+            Some(ResourceDb::open(path)?)
+        }
+        _ => bail!("server fallback manifest and --server-donor-db must be supplied together"),
+    };
     ensure!(!m.maps.is_empty(), "no maps requested");
     let mut ids = BTreeSet::new();
     let mut projects = BTreeSet::new();
@@ -1550,12 +2216,14 @@ pub fn build(
             "unsupported weather"
         );
         ensure!(
-            ids.insert(map.id) && projects.insert(map.donor_project()),
+            ids.insert(map.id) && projects.insert(map.donor_project(m.source_build)),
             "duplicate map ID or project"
         );
     }
     let mut donor = ResourceDb::open(donor_path)?;
     let mut target = ResourceDb::open(target_path)?;
+    let battery_offset =
+        battery_collision_offset(&cfg(&mut target, "gameplay/victory_items/default.options")?)?;
     // The dependency scan's roots: the maps' projects and every file of the
     // extra models.
     let mut roots = projects.clone();
@@ -1606,7 +2274,7 @@ pub fn build(
             ensure!(
                 !native_map_ids.contains(&i32::from(map_id)),
                 "map number {map_id} of {} is a native map's",
-                map.donor_project()
+                map.donor_project(m.source_build)
             );
             let level = *map_ids.entry(map_id).or_insert(&map.level);
             ensure!(
@@ -1672,8 +2340,23 @@ pub fn build(
         }
         target_projects.insert(map.target_project(), project);
     }
+    if m.source_build.early() || m.source_build == SourceBuild::V020e {
+        // Factory no longer authors some old scene types (fog volumes and
+        // wire sets). Rudnya supplies schemas, never its placed objects.
+        let fallback = cfg(&mut target, "projects/level_01/day_2/client_project")?;
+        templates.extend(
+            array(
+                fallback
+                    .named("client_objects")
+                    .context("fallback objects")?,
+            )?
+            .iter()
+            .cloned(),
+        );
+    }
     let mut overrides = BTreeMap::new();
     let mut collision_repairs = BTreeMap::new();
+    let mut compatibility_notes = Vec::new();
     let mut fog_profiles = Vec::new();
     let mut sky_markers = Vec::new();
     let mut cloud_markers = Vec::new();
@@ -1686,17 +2369,67 @@ pub fn build(
     let mut sun_lighting_markers = Vec::new();
     let mut tonemap_markers = Vec::new();
     for map in &m.maps {
-        let mut source = cfg(&mut donor, &map.donor_project())?;
+        let raw = cfg(&mut donor, &map.donor_project(m.source_build))?;
+        let mut raw = if m.source_build.early() {
+            let server_path = map
+                .donor_project(m.source_build)
+                .replace("client_project", "server_project");
+            let server = if donor.is_file(&server_path) {
+                cfg(&mut donor, &server_path)?
+            } else {
+                let fallback = m
+                    .server_project_fallback
+                    .as_ref()
+                    .context("missing source server project; no fallback declared")?;
+                let expected = fallback
+                    .projects
+                    .get(&server_path)
+                    .context("missing server project is not allowlisted")?;
+                let bytes = server_donor.as_mut().unwrap().read(&server_path)?;
+                ensure!(
+                    format!("{:x}", Sha256::digest(&bytes)) == *expected,
+                    "fallback server payload hash mismatch"
+                );
+                let server = BinaryConfig::parse(&bytes)?.root;
+                early::validate_server_fallback(&raw, &server)?;
+                compatibility_notes.push(format!("{server_path}: absent from {}; gameplay uses pinned {} server project {expected}; respawns, collectors and zones exactly match the primary client", m.source_build.label(), fallback.source_build.label()));
+                server
+            };
+            early::project(
+                raw,
+                &mut donor,
+                server,
+                &target_projects[&map.target_project()],
+                map,
+                m.source_build,
+                &mut compatibility_notes,
+            )?
+        } else {
+            raw
+        };
+        if m.source_build == SourceBuild::V020e {
+            let count = preserve_020_cloud_lighting(&mut raw)?;
+            compatibility_notes.push(format!(
+                "{}: restored source-default cloud lighting off in {count} environments with no authored switch",
+                map.donor_project(m.source_build)
+            ));
+            let count = preserve_020_mie_falloff(&mut raw)?;
+            compatibility_notes.push(format!(
+                "{}: mapped source Mie angular falloff to its native field in {count} environments",
+                map.donor_project(m.source_build)
+            ));
+        }
         if map.legacy_clouds_021 {
-            prepare_legacy_clouds(&mut source, map)?;
+            prepare_legacy_clouds(&mut raw, map)?;
         }
         let mut project = adapt_project(
-            source,
+            raw,
             &target_projects[&map.target_project()],
             map,
             &templates,
+            battery_offset,
         )
-        .with_context(|| format!("adapting {}", map.donor_project()))?;
+        .with_context(|| format!("adapting {}", map.donor_project(m.source_build)))?;
         if map.legacy_fog_021 {
             let profile = mark_legacy_fog(&mut project, map)?;
             if map.legacy_rain_albedo_021 {
@@ -1731,12 +2464,12 @@ pub fn build(
         if map.native_lighting {
             let native = &target_projects[&map.target_project()];
             let offset = layout_offset(&project, native)
-                .with_context(|| format!("native lighting layout for {}", map.donor_project()))?;
+                .with_context(|| format!("native lighting layout for {}", map.donor_project(m.source_build)))?;
             let (removed, added) = adopt_native_lighting(&mut project, native, offset)
-                .with_context(|| format!("native lighting for {}", map.donor_project()))?;
+                .with_context(|| format!("native lighting for {}", map.donor_project(m.source_build)))?;
             eprintln!(
                 "{}: {removed} donor lighting objects (probes, ambient lights, lights) replaced by the {added} of native {} moved by {offset:?}; the donor probes were baked and tuned for 0.21 (diffuse multipliers up to 7.5; 0.26 has no sun light object)",
-                map.donor_project(),
+                map.donor_project(m.source_build),
                 map.target_project()
             );
         }
@@ -1744,12 +2477,12 @@ pub fn build(
             &mut project,
             &donor,
             &m.missing_collision_resources,
-            &map.donor_project(),
+            &map.donor_project(m.source_build),
             &mut collision_repairs,
         )?;
         rewrite(&mut project, &m.reference_replacements);
         overrides.insert(
-            map.donor_project(),
+            map.donor_project(m.source_build),
             BinaryConfig { root: project }.to_bytes()?,
         );
     }
@@ -1894,6 +2627,9 @@ pub fn build(
             donor.is_file(p)
                 && (p.starts_with("textures/")
                     || p.starts_with("material_instances/")
+                    || (m.source_build == SourceBuild::V020e
+                        && (p.starts_with("particles/") || p.starts_with("sounds/")))
+                    || (m.source_build.early() && early_sound_with_raw_options(&donor, p))
                     || p.ends_with(".veg"))
         })
         .map(str::to_owned)
@@ -1919,7 +2655,13 @@ pub fn build(
     );
     // Convert the materials first: a material that takes the native finish
     // binds native maps, which must resolve to the target's textures.
-    let catalog = crate::material_conversion::MaterialCatalog::load(&mut target)?;
+    let mut catalog = crate::material_conversion::MaterialCatalog::load(&mut target)?;
+    catalog.set_runtime_proven_switches(m.runtime_proven_switches.iter().map(|(material, entry)| {
+        (material.as_str(), entry.shader_catalog_sha256.as_str(), &entry.switches)
+    }))?;
+    let null_texture = format!("ported/{}/srp/null", m.source_build.prefix());
+    catalog.set_null_texture(Some(null_texture.clone()));
+    let mut null_texture_used = false;
     let mut scan_overrides = overrides.clone();
     let mut converted_roots = BTreeMap::new();
     let mut native_bound = BTreeSet::new();
@@ -2051,9 +2793,12 @@ pub fn build(
             );
         }
     }
-    let mut substitutions = replacements(&plan.donor_files);
+    let mut substitutions = replacements(&plan.donor_files, m.source_build);
     for map in &m.maps {
-        substitutions.insert(map.donor_project(), map.output_project());
+        substitutions.insert(
+            map.donor_project(m.source_build),
+            map.output_project(m.source_build),
+        );
     }
     // Grass loading prepends the project resource directory to filenames.
     // The namespace preserves each project's directory layout, so relative
@@ -2066,7 +2811,7 @@ pub fn build(
     // Missing render/collision assets must fail even when generic string
     // scanning mistakes a scene label for a non-resource identifier.
     for map in &m.maps {
-        let project = BinaryConfig::parse(&overrides[&map.donor_project()])?;
+        let project = BinaryConfig::parse(&overrides[&map.donor_project(m.source_build)])?;
         for group in ["render_visuals", "collision_objects"] {
             for object in array(
                 project
@@ -2095,10 +2840,18 @@ pub fn build(
             }
         }
     }
+    let game_materials = crate::target_native_map::load_game_materials(&mut target)?;
+    let material_names = BTreeMap::from([
+        ("foliage".into(), "foliage_coniferous".into()),
+        ("wood_tin".into(), "wood_thin".into()),
+    ]);
     let particle_defaults = particle_defaults(&mut target)?;
     let mut adapted_particles = BTreeSet::new();
     crate::weapon::prepare_empty_output(output)?;
     let mut files = Vec::new();
+    let mut converted_geometry = BTreeSet::new();
+    let mut overlay_lods: BTreeMap<String, BTreeMap<String, f32>> = BTreeMap::new();
+    let mut vegetation_instances = BTreeMap::new();
     if converted_roots.get("material_instances/terrain_tiled/dirt_vc.material")
         .and_then(|m| m.root.named("material"))
         .and_then(|m| m.named("g_stage"))
@@ -2158,17 +2911,117 @@ pub fn build(
     }
     let mut converted_materials = BTreeMap::new();
     let mut repaired_model_settings = BTreeSet::new();
+    for path in &m.wrapped_uv_surfaces {
+        ensure!(
+            m.source_build.early()
+                && path.ends_with("/converted_model")
+                && plan.donor_files.contains(path),
+            "wrapped UV surface must name a selected early geometry resource: {path}"
+        );
+    }
+    for dir in m.collision_primitive_overrides.keys() {
+        ensure!(
+            plan.donor_files.contains(&format!("{dir}/exported_primitives")),
+            "primitive override names a collision the maps do not import: {dir}"
+        );
+    }
+    let successor_dirs = emit_collision_successors(
+        &m.collision_successors,
+        &plan.donor_files,
+        &mut donor,
+        &mut target,
+        m.source_build,
+        output,
+        &mut files,
+        &mut collision_repairs,
+    )?;
     for path in &plan.donor_files {
+        if successor_dirs
+            .iter()
+            .any(|dir| path.starts_with(&format!("{dir}/")))
+        {
+            continue;
+        }
         let mut bytes = if let Some(b) = overrides.get(path) {
             b.clone()
         } else {
             donor.read(path)?
         };
+        if m.source_build.early() && path.ends_with("/converted_model") {
+            bytes = early::geometry(&bytes, m.wrapped_uv_surfaces.contains(path))
+                .with_context(|| format!("converting early geometry {path}"))?;
+            if m.wrapped_uv_surfaces.contains(path) {
+                compatibility_notes.push(format!("{path}: integer UV island offsets removed before half packing; repeating material sampling preserved"));
+            }
+            converted_geometry.insert(path.clone());
+            if let Some((model, surface)) = path
+                .strip_suffix("/converted_model")
+                .and_then(|p| p.split_once(".model/render/"))
+            {
+                if !overlay_lods.contains_key(model) {
+                    let settings = format!("{model}.model/settings");
+                    let surfaces = if donor.is_file(&settings) {
+                        early::wall_overlay_lifts(&cfg(&mut donor, &settings)?)
+                            .with_context(|| format!("reading LOD surfaces of {settings}"))?
+                    } else {
+                        BTreeMap::new()
+                    };
+                    overlay_lods.insert(model.to_owned(), surfaces);
+                }
+                if let Some(&lift) = overlay_lods[model].get(surface) {
+                    let vertices = early::lift_along_normals(&mut bytes, lift)
+                        .with_context(|| format!("lifting wall overlay {path}"))?;
+                    compatibility_notes.push(format!("{path}: wall-overlay surface lifted {lift} m along its normals ({vertices} vertices; the authored moss sits up to 1.2 cm (LOD0) / 8.2 cm (LOD1) inside the wall and flickers in 0.26)"));
+                }
+            }
+        }
+        if let Some(stem) = path
+            .strip_prefix("textures/")
+            .and_then(|p| p.strip_suffix(".options"))
+        {
+            let dds = format!("textures/{stem}.dds");
+            if donor.is_file(&dds) {
+                if let Some(options) = options_for_reencoded_bc2(&bytes, &donor.read(&dds)?)
+                    .with_context(|| format!("rewriting texture options {path}"))?
+                {
+                    compatibility_notes.push(format!(
+                        "{path}: declared format set to DXT5 to match the BC2 payload re-encoded as BC3"
+                    ));
+                    bytes = options;
+                }
+            }
+        }
+        if path.starts_with("textures/") && path.ends_with(".dds") {
+            if let Some((bc3, report)) = crate::dds_bc3::bc2_to_bc3(&bytes)
+                .with_context(|| format!("re-encoding BC2 texture {path}"))?
+            {
+                bytes = bc3;
+                compatibility_notes.push(format!(
+                    "{path}: BC2 re-encoded as BC3 for the 0.26 texture streamer (colour blocks, mips and sRGB byte kept; {} blocks, max alpha error {:.1}/255, {} alpha-test threshold crossings)",
+                    report.blocks, report.max_alpha_error, report.threshold_crossings
+                ));
+            }
+        }
+        if path.ends_with(".veg") {
+            vegetation_instances.insert(
+                path.clone(),
+                early::vegetation_instances(&bytes)
+                    .with_context(|| format!("checking original vegetation {path}"))?,
+            );
+        }
+        if m.source_build.early() && path.ends_with(".single_sound_options") {
+            bytes = target.read("sounds/single/weather/wind/wind_day.raw_options")?;
+            compatibility_notes.push(format!("{path}: original audio retained with native wind ambience attenuation; legacy SPL curve not reproduced"));
+        }
         if is_material(path) {
             let converted = match converted_roots.remove(path) {
                 Some(converted) => converted,
                 None => convert_material(&m, &catalog, &donor, &mut target, path, &bytes)?,
             };
+            for note in &converted.switch_notes {
+                null_texture_used |= note.contains("bound to the all-zero texture");
+                compatibility_notes.push(format!("{path}: {note}"));
+            }
             bytes = BinaryConfig {
                 root: converted.root,
             }
@@ -2178,10 +3031,34 @@ pub fn build(
         if is_config_resource(path) {
             let mut c =
                 BinaryConfig::parse(&bytes).with_context(|| format!("decoding config {path}"))?;
+            if let Some(overrides) = path
+                .strip_suffix("/exported_primitives")
+                .and_then(|dir| m.collision_primitive_overrides.get(dir))
+            {
+                apply_primitive_overrides(&mut c.root, &bytes, overrides)
+                    .with_context(|| format!("overriding primitives of {path}"))?;
+                collision_repairs.insert(path.clone(), overrides.reason.clone());
+            }
             if path.ends_with(".particle") && adapt_particle(&mut c.root, &particle_defaults)? {
                 adapted_particles.insert(path.clone());
             }
             if let Some(model) = path.strip_suffix(".model/settings") {
+                if m.source_build.early() && c.root.named("game_material_settings").is_some() {
+                    let bindings = classify_early_game_materials(
+                        path,
+                        &c.root,
+                        &mut target,
+                        m.game_material_overrides.get(path),
+                        &mut compatibility_notes,
+                    )?;
+                    crate::target_native_map::remap_game_material_settings(
+                        &mut c.root,
+                        path,
+                        &game_materials,
+                        &material_names,
+                        Some(&bindings),
+                    )?;
+                }
                 let prefix = format!("{model}.model/render/");
                 let actual: BTreeSet<_> = plan
                     .donor_files
@@ -2244,18 +3121,80 @@ pub fn build(
             !target.contains(dest),
             "would overwrite native resource {dest}"
         );
-        emit(output, dest, &bytes, "0.21d+0.26g-adapter", &mut files)?;
+        let diffuse_probe = if m.source_build.early()
+            && path.contains("/environment_probes/")
+            && path.ends_with(".dds")
+            && !path.ends_with("_diffuse.dds")
+        {
+            Some(
+                early::diffuse_probe(&bytes)
+                    .with_context(|| format!("deriving diffuse probe {path}"))?,
+            )
+        } else {
+            None
+        };
+        emit(
+            output,
+            dest,
+            &bytes,
+            &format!("{}+0.26g-adapter", m.source_build.label()),
+            &mut files,
+        )?;
+        // A donor that ships its own RMS cache (0.11e) keeps it; only builds
+        // without one (0.10b/0.11a) get a cache generated from the audio.
+        if m.source_build.early()
+            && path.ends_with(".high.ogg")
+            && !plan
+                .donor_files
+                .contains(&(path.trim_end_matches(".ogg").to_owned() + ".rms"))
+        {
+            let rms =
+                early::sound_rms(&bytes).with_context(|| format!("generating RMS for {path}"))?;
+            emit(
+                output,
+                &(dest.trim_end_matches(".ogg").to_owned() + ".rms"),
+                &rms,
+                "original-audio-rms",
+                &mut files,
+            )?;
+        }
+        if let Some(diffuse) = diffuse_probe {
+            let diffuse_path = dest.trim_end_matches(".dds").to_owned() + "_diffuse.dds";
+            ensure!(
+                !target.contains(&diffuse_path),
+                "derived probe overwrites native resource"
+            );
+            emit(
+                output,
+                &diffuse_path,
+                &diffuse,
+                "early-probe-coarse-mips",
+                &mut files,
+            )?;
+            let options_path = path.trim_end_matches(".dds").to_owned() + ".options";
+            let options = donor.read(&options_path)?;
+            emit(
+                output,
+                &(dest.trim_end_matches(".dds").to_owned() + "_diffuse.options"),
+                &options,
+                "early-probe-options",
+                &mut files,
+            )?;
+            compatibility_notes.push(format!(
+                "{diffuse_path}: source HDR bytes retained; source 16x16 mip tail approximates diffuse irradiance"
+            ));
+        }
     }
     for map in &m.maps {
-        let mode_name = format!("v021d_{}", map.mode());
+        let mode_name = format!("{}_{}", m.source_build.prefix(), map.mode());
         let mut mode = cfg(&mut target, &format!("gameplay/game_modes/{}", map.mode()))?;
         mode.set_path(
             "mode.name",
-            ConfigValue::String(format!("v021d_{}_2", map.level)),
+            ConfigValue::String(format!("{}_{}_2", m.source_build.prefix(), map.level)),
         )?;
         mode.set_path(
             "mode.match_making_params.map_name",
-            ConfigValue::String(map.project_name()),
+            ConfigValue::String(map.project_name(m.source_build)),
         )?;
         if let Some(map_id) = map.map_id {
             mode.set_path(
@@ -2302,6 +3241,18 @@ pub fn build(
         "0.26g+additive-map-registration",
         &mut files,
     )?;
+    if null_texture_used {
+        let dds = format!("textures/{null_texture}.dds");
+        ensure!(!target.contains(&dds), "null texture overwrites native resource {dds}");
+        emit(output, &dds, &null_texture_dds(), "srp-null-texture", &mut files)?;
+        emit(
+            output,
+            &format!("textures/{null_texture}.options"),
+            &target.read("textures/editor/default_nmap.options")?,
+            "srp-null-texture (linear options of textures/editor/default_nmap)",
+            &mut files,
+        )?;
+    }
     if m.maps.iter().any(|map| map.name.is_some()) {
         for (language, root) in localizations {
             emit(
@@ -2315,10 +3266,11 @@ pub fn build(
     }
     let record = Record {
         format_version: 1,
-        asset_id: "retail-021d-maps-to-026g".into(),
-        donor_build: "0.21d-2010".into(),
+        asset_id: format!("retail-{}-maps-to-026g", m.source_build.prefix()),
+        donor_build: m.source_build.label().into(),
         target_build: "0.26g0-2777".into(),
         target_db_sha256: m.target_sha256,
+        server_project_fallback: m.server_project_fallback,
         maps: m.maps,
         files,
         converted_materials,
@@ -2326,6 +3278,9 @@ pub fn build(
         repaired_model_settings,
         adapted_particles,
         collision_repairs,
+        converted_geometry,
+        compatibility_notes,
+        vegetation_instances,
         native_finish_materials,
         native_textures,
         native_materials,
@@ -2501,7 +3456,12 @@ mod tests {
                 ConfigValue::String("fx/lights/oil_lamp".into()),
             ),
         ]);
-        rewrite_inner(&mut scene, &replacements(&paths), true, None);
+        rewrite_inner(
+            &mut scene,
+            &replacements(&paths, SourceBuild::V021d),
+            true,
+            None,
+        );
         assert_eq!(string(&scene, "lib_name"), Some("fx/lights/oil_lamp"));
         assert_eq!(
             string(scene.named("texture_diffuse").unwrap(), "value"),
@@ -2515,7 +3475,12 @@ mod tests {
             "particles/fx/lights/oil_lamp.particle".into(),
             "textures/fx/lights/oil_lamp.dds".into(),
         ]);
-        rewrite_inner(&mut scene, &replacements(&paths), true, None);
+        rewrite_inner(
+            &mut scene,
+            &replacements(&paths, SourceBuild::V021d),
+            true,
+            None,
+        );
         assert_eq!(
             string(&scene, "lib_name"),
             Some("ported/v021d/fx/lights/oil_lamp")
@@ -2542,7 +3507,7 @@ mod tests {
             let mut emitter = named(vec![("properties", named(vec![(
                 "Material", ConfigValue::String(before.into()),
             )]))]);
-            rewrite_inner(&mut emitter, &replacements(&paths), true, None);
+            rewrite_inner(&mut emitter, &replacements(&paths, SourceBuild::V021d), true, None);
             assert_eq!(string(emitter.named("properties").unwrap(), "Material"), Some(after));
         }
     }
@@ -2557,7 +3522,7 @@ mod tests {
             ("game_object_type", ConfigValue::String("environment_probe".into())),
             ("textures", named(vec![("day_4", ConfigValue::String("native/tdm".into()))])),
         ]);
-        adapt_objects(&mut donor, &[native]).unwrap();
+        adapt_objects(&mut donor, &[native], [0., 0.12, 0.]).unwrap();
         let textures = array(&donor).unwrap()[0].named("textures").unwrap();
         for key in ["day", "day_2", "day_3", "day_4", "day_5", "day_8"] {
             assert_eq!(textures.named(key), Some(&ConfigValue::String("donor/day".into())));
@@ -2772,6 +3737,23 @@ mod tests {
 
     #[test]
     fn imported_project_retains_hud_key_without_losing_resource_namespace() {
+        let occluder = named(vec![
+            (
+                "game_object_type",
+                ConfigValue::String("lpv_occluder".into()),
+            ),
+            ("position", ConfigValue::Float3([88.238, 6.05, 118.91])),
+            ("rotation", ConfigValue::Float3([0.; 3])),
+            ("scale", ConfigValue::Float3([39.459, 11.679, 21.743])),
+        ]);
+        let mut objects = ConfigValue::Indexed(vec![occluder.clone()]);
+        adapt_objects(&mut objects, &[], [0., 0.12, 0.]).unwrap();
+        for field in ["position", "rotation", "scale"] {
+            assert_eq!(
+                array(&objects).unwrap()[0].named(field),
+                occluder.named(field)
+            );
+        }
         let collectors = (0..2)
             .map(|team| {
                 named(vec![
@@ -2798,6 +3780,8 @@ mod tests {
             id: 165,
             level: "level_02".into(),
             weather: "rain".into(),
+            environment_look: Default::default(),
+            native_ambient_fill: false,
             native_lighting: false,
             environment_overrides: BTreeMap::new(),
             legacy_fog_021: false,
@@ -2814,13 +3798,180 @@ mod tests {
             map_id: None,
             name: None,
         };
-        let output = adapt_project(donor.clone(), &donor, &map, &[]).unwrap();
+        let output = adapt_project(donor.clone(), &donor, &map, &[], [0., 0.12, 0.]).unwrap();
         assert_eq!(string(&output, "project_name"), Some("level_02"));
         assert_eq!(
-            map.output_project(),
+            map.output_project(SourceBuild::V021d),
             "projects/v021d_level_02/rain_2/client_project"
         );
-        assert_eq!(map.project_name(), "v021d_level_02/rain_2");
+        assert_eq!(
+            map.project_name(SourceBuild::V021d),
+            "v021d_level_02/rain_2"
+        );
+    }
+    #[test]
+    fn objects_do_not_inherit_another_maps_gameplay_or_light_transform() {
+        for (old, explicit, expected) in [
+            (Some(2.0), None, 2.0),
+            (None, None, 1.0),
+            (Some(2.0), Some(3.0), 3.0),
+        ] {
+            let mut properties = named(vec![]);
+            for (key, value) in [
+                ("mie_fog_falloff", old),
+                ("mie_fog_sun_color_falloff", explicit),
+            ] {
+                if let Some(value) = value {
+                    properties.set_path(key, ConfigValue::Float(value)).unwrap();
+                }
+            }
+            let mut project = named(vec![(
+                "client_objects",
+                ConfigValue::Indexed(vec![named(vec![
+                    ("game_object_type", ConfigValue::String("environment".into())),
+                    ("properties", properties),
+                ])]),
+            )]);
+            assert_eq!(
+                preserve_020_mie_falloff(&mut project).unwrap(),
+                usize::from(explicit.is_none())
+            );
+            let env = &array(project.named("client_objects").unwrap()).unwrap()[0];
+            assert_eq!(
+                env.named("properties")
+                    .unwrap()
+                    .named("mie_fog_sun_color_falloff"),
+                Some(&ConfigValue::Float(expected))
+            );
+        }
+        for authored in [None, Some(false), Some(true)] {
+            let mut properties = named(vec![]);
+            if let Some(value) = authored {
+                properties
+                    .set_path("use_sky_clouds_lighting", ConfigValue::Boolean(value))
+                    .unwrap();
+            }
+            let mut project = named(vec![(
+                "client_objects",
+                ConfigValue::Indexed(vec![named(vec![
+                    ("game_object_type", ConfigValue::String("environment".into())),
+                    ("properties", properties),
+                ])]),
+            )]);
+            assert_eq!(
+                preserve_020_cloud_lighting(&mut project).unwrap(),
+                usize::from(authored.is_none())
+            );
+            let env = &array(project.named("client_objects").unwrap()).unwrap()[0];
+            assert_eq!(
+                env.named("properties")
+                    .unwrap()
+                    .named("use_sky_clouds_lighting"),
+                Some(&ConfigValue::Boolean(authored.unwrap_or(false)))
+            );
+        }
+        for kind in ["generic_anomaly_core", "damage_zone", "artefact_container"] {
+            let donor = named(vec![
+                ("game_object_type", ConfigValue::String(kind.into())),
+                ("lib_name", ConfigValue::String(kind.into())),
+                ("position", ConfigValue::Float3([1.0, 2.0, 3.0])),
+            ]);
+            let template = named(vec![
+                ("game_object_type", ConfigValue::String(kind.into())),
+                ("lib_name", ConfigValue::String(kind.into())),
+                ("position", ConfigValue::Float3([4.0, 5.0, 6.0])),
+                ("max_artefacts_count", ConfigValue::Integer(1)),
+                ("artefacts_first_spawn_time_sec", ConfigValue::Integer(60)),
+                ("artefacts_cooldown_time_sec", ConfigValue::Integer(30)),
+                (
+                    "artefact_containers",
+                    ConfigValue::Indexed(vec![ConfigValue::String("native/other-zone".into())]),
+                ),
+                (
+                    "idle_particle",
+                    ConfigValue::String("native/other-particle".into()),
+                ),
+            ]);
+            let mut expected = donor.clone();
+            expected
+                .set_path("is_temporary", ConfigValue::Boolean(false))
+                .unwrap();
+            let mut objects = ConfigValue::Indexed(vec![donor]);
+            adapt_objects(&mut objects, &[template], [0., 0.12, 0.]).unwrap();
+            assert_eq!(objects, ConfigValue::Indexed(vec![expected]));
+        }
+        // Respawn rules absent from the source keep the loader defaults; an
+        // authored (already converted) protection time is retained.
+        let spawn_template = named(vec![
+            ("game_object_type", ConfigValue::String("respawn_point".into())),
+            ("lib_name", ConfigValue::String("respawn_point".into())),
+            ("invulnerability_time", ConfigValue::Integer(6)),
+            ("ally_check_radius", ConfigValue::Float(0.8)),
+            ("enemy_check_radius", ConfigValue::Float(1.2)),
+            ("layer", ConfigValue::String("default".into())),
+        ]);
+        for authored in [None, Some(2)] {
+            let mut donor = named(vec![
+                ("game_object_type", ConfigValue::String("respawn_point".into())),
+                ("lib_name", ConfigValue::String("respawn_point".into())),
+                ("team", ConfigValue::Integer(1)),
+            ]);
+            if let Some(seconds) = authored {
+                donor
+                    .set_path("invulnerability_time", ConfigValue::Integer(seconds))
+                    .unwrap();
+            }
+            let mut objects = ConfigValue::Indexed(vec![donor]);
+            adapt_objects(&mut objects, &[spawn_template.clone()], [0., 0.12, 0.])
+                .unwrap();
+            let spawn = &array(&objects).unwrap()[0];
+            assert_eq!(spawn.named("ally_check_radius"), None);
+            assert_eq!(spawn.named("enemy_check_radius"), None);
+            assert_eq!(
+                spawn.named("invulnerability_time"),
+                authored.map(ConfigValue::Integer).as_ref()
+            );
+            assert_eq!(
+                spawn.named("layer"),
+                Some(&ConfigValue::String("default".into()))
+            );
+        }
+        let light = named(vec![
+            ("game_object_type", ConfigValue::String("light".into())),
+            ("lib_name", ConfigValue::String("spot_light".into())),
+            ("position", ConfigValue::Float3([3., 4., 5.])),
+        ]);
+        let mut template = light.clone();
+        template.set_path("offset", named(vec![])).unwrap();
+        template
+            .set_path(
+                "offset.position",
+                ConfigValue::Float3([0.01, -0.265, 0.002]),
+            )
+            .unwrap();
+        template
+            .set_path("offset.rotation", ConfigValue::Float3([0.; 3]))
+            .unwrap();
+        template
+            .set_path("offset.scale", ConfigValue::Float3([1.; 3]))
+            .unwrap();
+        for authored_offset in [None, Some([0., 0.5, 0.])] {
+            let mut donor = light.clone();
+            if let Some(value) = authored_offset {
+                donor.set_path("offset", named(vec![])).unwrap();
+                donor
+                    .set_path("offset.position", ConfigValue::Float3(value))
+                    .unwrap();
+            }
+            let mut objects = ConfigValue::Indexed(vec![donor]);
+            adapt_objects(&mut objects, &[template.clone()], [0., 0.12, 0.]).unwrap();
+            let result = &array(&objects).unwrap()[0];
+            assert_eq!(result.named("position"), light.named("position"));
+            assert_eq!(
+                result.named("offset").unwrap().named("position"),
+                Some(&ConfigValue::Float3(authored_offset.unwrap_or([0.; 3])))
+            );
+        }
     }
     #[test]
     fn new_particle_fields_do_not_replace_authored_properties() {
@@ -2847,6 +3998,200 @@ mod tests {
             Some(&ConfigValue::Boolean(false))
         );
         assert!(!adapt_particle(&mut node, &defaults).unwrap());
+    }
+
+    #[test]
+    fn early_foliage_takes_reviewed_or_successor_class() {
+        let settings = |surfaces: &[(&str, &str)]| {
+            named(vec![(
+                "game_material_settings",
+                ConfigValue::Named(
+                    surfaces
+                        .iter()
+                        .map(|(surface, material)| NamedValue {
+                            name: (*surface).into(),
+                            value: named(vec![
+                                (
+                                    "game_material_name",
+                                    ConfigValue::String((*material).into()),
+                                ),
+                                ("game_material_id", ConfigValue::Integer(1)),
+                            ]),
+                        })
+                        .collect(),
+                ),
+            )])
+        };
+        let temp = tempfile::TempDir::new().unwrap();
+        let root = temp.path().join("target");
+        let native = |path: &str, surfaces: &[(&str, &str)]| {
+            let file = root.join(path);
+            fs::create_dir_all(file.parent().unwrap()).unwrap();
+            let bytes = BinaryConfig {
+                root: settings(surfaces),
+            }
+            .to_bytes()
+            .unwrap();
+            fs::write(file, bytes).unwrap();
+        };
+        native("models/bush.model/settings", &[("leaves", "foliage_deciduous")]);
+        native("models/fir.model/settings", &[("leaves", "wood_tree")]);
+        let db = temp.path().join("target.db");
+        crate::archive::write_folder(&root, &db).unwrap();
+        let mut target = ResourceDb::open(db).unwrap();
+        let early = settings(&[("leaves", "foliage"), ("trunk", "wood_tree")]);
+        let mut notes = Vec::new();
+        // The target's own foliage class for the same model surface.
+        let mut classify = |path: &str, reviewed: Option<&BTreeMap<String, String>>| {
+            classify_early_game_materials(path, &early, &mut target, reviewed, &mut notes)
+        };
+        let bush = classify("models/bush.model/settings", None).unwrap();
+        assert_eq!(
+            bush,
+            BTreeMap::from([("leaves".into(), "foliage_deciduous".into())])
+        );
+        // A non-foliage successor binding is not a class: fallback, recorded.
+        assert!(classify("models/fir.model/settings", None).unwrap().is_empty());
+        // A reviewed binding wins; one for an absent surface is rejected.
+        let reviewed = BTreeMap::from([("leaves".into(), "foliage_coniferous".into())]);
+        let poplar = classify("models/poplar.model/settings", Some(&reviewed)).unwrap();
+        assert_eq!(poplar, reviewed);
+        let wrong = BTreeMap::from([("bark".into(), "foliage_deciduous".into())]);
+        assert!(classify("models/poplar.model/settings", Some(&wrong)).is_err());
+        // Reviewed bindings apply to any surface (e.g. a footstep class).
+        let walkable = BTreeMap::from([("trunk".into(), "grass".into())]);
+        assert_eq!(
+            classify("models/bush.model/settings", Some(&walkable)).unwrap(),
+            BTreeMap::from([
+                ("leaves".into(), "foliage_deciduous".into()),
+                ("trunk".into(), "grass".into()),
+            ])
+        );
+        drop(classify);
+        // The fir fallback, then the unreviewed surface of the rejected call.
+        assert_eq!(notes.len(), 2);
+    }
+
+    #[test]
+    fn primitive_override_moves_only_audited_boxes() {
+        let boxed = |z: f32| {
+            named(vec![
+                ("type", ConfigValue::Integer(1)),
+                ("position", ConfigValue::Float3([22.5, 37.7, z])),
+                ("rotation", ConfigValue::Float3([1.5707964, 0., 0.])),
+                ("scale", ConfigValue::Float3([26.3, 1.76, 37.6])),
+            ])
+        };
+        let root = named(vec![(
+            "primitives",
+            ConfigValue::Indexed(vec![boxed(10.), boxed(133.64)]),
+        )]);
+        let bytes = BinaryConfig { root: root.clone() }.to_bytes().unwrap();
+        let transform = |z: f32, thickness: f32| PrimitiveTransform {
+            position: [22.5, 37.7, z],
+            rotation: [1.5707964, 0., 0.],
+            scale: [26.3, thickness, 37.6],
+        };
+        let overrides = |hash: String, from_z: f32| PrimitiveOverrides {
+            donor_primitives_sha256: hash,
+            reason: "test".into(),
+            primitives: vec![PrimitiveOverride {
+                index: 1,
+                from: transform(from_z, 1.76),
+                to: transform(139.89, 1.57),
+            }],
+        };
+        let hash = format!("{:x}", Sha256::digest(&bytes));
+        let mut moved = root.clone();
+        apply_primitive_overrides(&mut moved, &bytes, &overrides(hash.clone(), 133.64))
+            .unwrap();
+        let primitives = array(moved.named("primitives").unwrap()).unwrap();
+        assert_eq!(primitives[0], boxed(10.));
+        assert_eq!(
+            primitives[1].named("position"),
+            Some(&ConfigValue::Float3([22.5, 37.7, 139.89]))
+        );
+        assert_eq!(
+            primitives[1].named("scale"),
+            Some(&ConfigValue::Float3([26.3, 1.57, 37.6]))
+        );
+        // A changed payload or a primitive that is not the audited one is rejected.
+        let other = format!("{:x}", Sha256::digest(b"other"));
+        let rejected = |o: PrimitiveOverrides| {
+            apply_primitive_overrides(&mut root.clone(), &bytes, &o).is_err()
+        };
+        assert!(rejected(overrides(other, 133.64)));
+        assert!(rejected(overrides(hash, 133.0)));
+    }
+
+    #[test]
+    fn collision_successor_replaces_only_a_pinned_imported_directory() {
+        let temp = tempfile::TempDir::new().unwrap();
+        let pack = |name: &str, files: &[(&str, &[u8])]| {
+            let root = temp.path().join(name);
+            for (path, bytes) in files {
+                let file = root.join(path);
+                fs::create_dir_all(file.parent().unwrap()).unwrap();
+                fs::write(file, bytes).unwrap();
+            }
+            let db = temp.path().join(format!("{name}.db"));
+            crate::archive::write_folder(&root, &db).unwrap();
+            ResourceDb::open(db).unwrap()
+        };
+        let dir = "models/boiler.model/walker_collision";
+        let primitives = format!("{dir}/exported_primitives");
+        let mut donor = pack("donor", &[(&primitives, b"lying drums")]);
+        let mut target = pack(
+            "target",
+            &[(&primitives, b"vertical tanks"), (&format!("{dir}/vertices"), b"mesh")],
+        );
+        let digest = |b: &[u8]| format!("{:x}", Sha256::digest(b));
+        let pin = |donor_hash: String| {
+            BTreeMap::from([(
+                dir.to_owned(),
+                CollisionSuccessor {
+                    donor_primitives_sha256: donor_hash,
+                    target_primitives_sha256: digest(b"vertical tanks"),
+                    reason: "test".into(),
+                },
+            )])
+        };
+        let imported = BTreeSet::from([primitives.clone()]);
+        let mut run = |successors: &BTreeMap<String, CollisionSuccessor>,
+                       imported: &BTreeSet<String>,
+                       out: &str| {
+            let output = temp.path().join(out);
+            let mut files = Vec::new();
+            let result = emit_collision_successors(
+                successors,
+                imported,
+                &mut donor,
+                &mut target,
+                SourceBuild::V011e,
+                &output,
+                &mut files,
+                &mut BTreeMap::new(),
+            );
+            (result, files, output)
+        };
+        let (dirs, files, output) = run(&pin(digest(b"lying drums")), &imported, "ok");
+        assert_eq!(dirs.unwrap(), vec![dir.to_owned()]);
+        let mut written: Vec<_> = files.iter().map(|f| f.path.clone()).collect();
+        written.sort();
+        assert_eq!(
+            written,
+            [
+                "models/ported/v011e/boiler.model/walker_collision/exported_primitives",
+                "models/ported/v011e/boiler.model/walker_collision/vertices"
+            ]
+        );
+        assert_eq!(
+            fs::read(output.join("overlay").join(&written[0])).unwrap(),
+            b"vertical tanks"
+        );
+        // A changed donor payload or a directory the map does not import is rejected.
+        assert!(run(&pin(digest(b"other")), &imported, "changed").0.is_err());
+        assert!(run(&pin(digest(b"lying drums")), &BTreeSet::new(), "unused").0.is_err());
     }
 
     #[test]
@@ -2967,6 +4312,70 @@ mod tests {
     }
 
     #[test]
+    fn early_sound_stems_with_raw_options_come_from_the_donor() {
+        let temp = tempfile::TempDir::new().unwrap();
+        let root = temp.path().join("input");
+        for file in [
+            "sounds/single/scapes/industrial_space.raw_options",
+            "sounds/single/scapes/industrial_space.high.ogg",
+            "sounds/single/scapes/industrial_space.high.rms",
+            "sounds/single/weather/rain/rain.single_sound_options",
+            "sounds/single/weather/rain/rain.high.ogg",
+        ] {
+            let path = root.join(file);
+            fs::create_dir_all(path.parent().unwrap()).unwrap();
+            fs::write(path, b"x").unwrap();
+        }
+        let dbpath = temp.path().join("donor.db");
+        crate::archive::write_folder(&root, &dbpath).unwrap();
+        let db = ResourceDb::open(dbpath).unwrap();
+        for ext in ["raw_options", "high.ogg", "high.rms"] {
+            assert!(early_sound_with_raw_options(
+                &db,
+                &format!("sounds/single/scapes/industrial_space.{ext}")
+            ));
+        }
+        // Legacy options keep the scanner's native-companion policy.
+        assert!(!early_sound_with_raw_options(
+            &db,
+            "sounds/single/weather/rain/rain.high.ogg"
+        ));
+        assert!(!early_sound_with_raw_options(
+            &db,
+            "sounds/single/weather/rain/rain.single_sound_options"
+        ));
+        assert!(!early_sound_with_raw_options(&db, "particles/x.particle"));
+    }
+
+    #[test]
+    fn options_of_a_reencoded_bc2_texture_declare_dxt5() {
+        let named = |name: &str, value| NamedValue { name: name.into(), value };
+        let options = |format: &str| {
+            BinaryConfig {
+                root: ConfigValue::Named(vec![named(
+                    "options",
+                    ConfigValue::Named(vec![
+                        named("srgb", ConfigValue::Integer(1)),
+                        named("format", ConfigValue::String(format.into())),
+                    ]),
+                )]),
+            }
+            .to_bytes()
+            .unwrap()
+        };
+        let mut dds = vec![0u8; 128];
+        dds[84..88].copy_from_slice(b"DXT3");
+        let fixed = options_for_reencoded_bc2(&options("DXT1a"), &dds).unwrap().unwrap();
+        let root = BinaryConfig::parse(&fixed).unwrap().root;
+        let options_node = root.named("options").unwrap();
+        assert_eq!(options_node.named("format"), Some(&ConfigValue::String("DXT5".into())));
+        assert_eq!(options_node.named("srgb"), Some(&ConfigValue::Integer(1)));
+        assert!(options_for_reencoded_bc2(&options("DXT5"), &dds).unwrap().is_none());
+        dds[84..88].copy_from_slice(b"DXT1");
+        assert!(options_for_reencoded_bc2(&options("DXT1a"), &dds).unwrap().is_none());
+    }
+
+    #[test]
     fn a_collision_folder_whose_files_share_another_kinds_bytes_is_kept() {
         // Retail 0.21d stores level/03/anomal_tree_01_'s walker_collision as
         // the same bytes as its collision (one copy, two nodes), and
@@ -3055,6 +4464,8 @@ mod tests {
             id: 166,
             level: "level_03".into(),
             weather: "day".into(),
+            environment_look: Default::default(),
+            native_ambient_fill: false,
             native_lighting: false,
             environment_overrides: BTreeMap::new(),
             legacy_fog_021: false,
@@ -3071,7 +4482,7 @@ mod tests {
             map_id: None,
             name: None,
         };
-        let converted = adapt_project(donor.clone(), &donor, &map, &[]).unwrap();
+        let converted = adapt_project(donor.clone(), &donor, &map, &[], [0., 0.12, 0.]).unwrap();
         let visual = &array(converted.named("render_visuals").unwrap()).unwrap()[0];
         assert_eq!(string(visual, "visual_name"), Some("level/03/ground"));
     }
@@ -3174,12 +4585,54 @@ mod tests {
             )
             .unwrap();
         let mut objects = ConfigValue::Indexed(vec![donor]);
-        adapt_objects(&mut objects, &[template]).unwrap();
+        adapt_objects(&mut objects, &[template.clone()], [0., 0.12, 0.]).unwrap();
         let o = &array(&objects).unwrap()[0];
         assert_eq!(
             o.named("spawned_item").unwrap().named("position"),
-            o.named("position")
+            Some(&ConfigValue::Float3([10., 2.12, 3.]))
         );
+        assert_eq!(
+            o.named("position"),
+            Some(&ConfigValue::Float3([10., 2., 3.]))
+        );
+        let once = objects.clone();
+        adapt_objects(&mut objects, &[template], [0., 0.12, 0.]).unwrap();
+        assert_eq!(
+            objects, once,
+            "existing body origins must not receive a second offset"
+        );
+        // Native authored examples cover tilted and nearly inverted Euler bases.
+        let fixture: serde_json::Value = serde_json::from_str(include_str!(
+            "../tools/day-map-objectives/native-battery-origin-contract-20261014.json"
+        ))
+        .unwrap();
+        let options = named(vec![(
+            "collision_geometries",
+            ConfigValue::Indexed(vec![named(vec![(
+                "position",
+                ConfigValue::Float3([0., 0.12, 0.]),
+            )])]),
+        )]);
+        let offset = battery_collision_offset(&options).unwrap();
+        for row in fixture["native_spawners"].as_array().unwrap() {
+            let xyz =
+                |v: &serde_json::Value| std::array::from_fn(|i| v[i].as_f64().unwrap() as f32);
+            let object = named(vec![
+                ("position", ConfigValue::Float3(xyz(&row["position"]))),
+                ("rotation", ConfigValue::Float3(xyz(&row["rotation"]))),
+            ]);
+            let result = battery_body_transform(&object, offset).unwrap();
+            let ConfigValue::Float3(actual) = result.named("position").unwrap() else {
+                panic!()
+            };
+            let expected: [f32; 3] = xyz(&row["spawned_item"]["position"]);
+            assert!(
+                actual
+                    .iter()
+                    .zip(expected)
+                    .all(|(a, b)| (a - b).abs() < 0.001)
+            );
+        }
     }
 
     #[test]
@@ -3230,7 +4683,7 @@ mod tests {
             "textures/a.dds".into(),
             "material_instances/a.material".into(),
         ]);
-        let swaps = replacements(&paths);
+        let swaps = replacements(&paths, SourceBuild::V021d);
         for (before, after) in [
             ("item/quest/container", "ported/v021d/item/quest/container"),
             (

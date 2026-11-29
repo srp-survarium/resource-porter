@@ -43,7 +43,7 @@ static int report_position=-1;
 static unsigned char *reference_ui_enabled;
 void *camera_trampoline;
 static HRESULT (STDMETHODCALLTYPE *original_present)(IDXGISwapChain *, UINT, UINT);
-
+static int install_shader_capture(ID3D11Device *device, ID3D11DeviceContext *context);
 
 static void error(const char *message) {
     EnterCriticalSection(&lock);
@@ -292,8 +292,9 @@ static int install_present(void) {
     DWORD protection;
     int ok=VirtualProtect(&vtable[8],sizeof(void *),PAGE_READWRITE,&protection);
     if (ok) { vtable[8]=(void *)present; VirtualProtect(&vtable[8],sizeof(void *),protection,&protection); }
+    // Original 0.11e references are screenshot-only: no shader observers or replacements.
+    if (ok && strcmp(build,"011e")) ok=install_shader_capture(device,context);
     if (ok) ok=install_fog_audit(device,context);
-
     ID3D11DeviceContext_Release(context);
     ID3D11Device_Release(device);
     IDXGISwapChain_Release(swapchain);
@@ -373,6 +374,15 @@ static void write_player_position(void) {
     MoveFileExA(temporary,path,MOVEFILE_REPLACE_EXISTING|MOVEFILE_WRITE_THROUGH);
 }
 
+#include "frame_state_diagnostic.c"
+#include "background_render.c"
+#include "probe_sort.c"
+#include "factory_rain_shadow.c"
+#include "factory_020e_ambient.c"
+#include "factory_020e_clouds.c"
+#include "factory_rain_casters.c"
+#include "factory_rain_cache.c"
+#include "factory_rain_selection.c"
 
 // Opt-in SRP_WINDOW_NOTE: append a short note (e.g. the active test variant)
 // to this process's top-level window titles.
@@ -392,21 +402,31 @@ static void update_window_note(void) {
 
 static DWORD WINAPI worker(void *unused) {
     (void)unused;
+    unsigned tick=0;
+    int frames=GetEnvironmentVariableA("SRP_CAPTURE_FRAME_STATE",NULL,0)!=0;
     for (;;) {
-        read_request(); write_status();
+        read_request(); capture_background_step(); write_status();
         { static unsigned note_tick; if (!(note_tick++%20)) update_window_note(); }
         { static unsigned position_tick; if (report_position==1 && !(position_tick++%10)) write_player_position(); }
+        if (frames && !(tick++%10)) { diagnostic_frame_state(); probe_sort_status(); }
         Sleep(100);
     }
     return 0;
 }
 
+#include "render_buffers.c"
+#include "shader_capture.c"
 
 __declspec(dllexport) void __cdecl SRPCaptureInitialize(void) {
     GetEnvironmentVariableA("SRP_CAPTURE_BUILD",build,sizeof(build));
     GetEnvironmentVariableA("SRP_CAPTURE_CONTROL",control,sizeof(control));
     snprintf(status_path,sizeof(status_path),"%s.status.json",control);
-    int ok=control[0] && install_camera() && install_present();
+    int ok;
+    if (!strcmp(build,"011e")) {
+        ok=control[0] && install_camera() && install_present();
+    } else {
+        ok=control[0] && configure_capture_background() && install_factory_020e_ambient() && install_factory_020e_clouds() && install_legacy_probe_sort() && install_factory_rain_shadow() && install_factory_rain_cache() && install_factory_rain_casters() && install_factory_rain_selection() && install_camera() && install_present() && install_post();
+    }
     write_status();
     if (!ok) ExitProcess(1);
     HANDLE thread=CreateThread(NULL,0,worker,NULL,0,NULL);
@@ -420,5 +440,6 @@ BOOL WINAPI DllMain(HINSTANCE instance,DWORD reason,void *reserved) {
         DisableThreadLibraryCalls(instance);
         InitializeCriticalSection(&lock);
     }
+    if (reason==DLL_PROCESS_DETACH) capture_background_restore();
     return TRUE;
 }

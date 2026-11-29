@@ -20,6 +20,14 @@ path = "src/main.rs"
 name = "vostok-sdk-backend"
 path = "src/bin/vostok-sdk-backend.rs"
 
+[[bin]]
+name = "combine-playable-maps"
+path = "tools/playable-map-pack/combine.rs"
+
+[[bin]]
+name = "compose-day-map-bundles"
+path = "tools/playable-map-pack/compose_day_maps.rs"
+
 [dependencies]
 anyhow = "1.0"
 clap = { version = "4.5", features = ["derive"] }
@@ -30,9 +38,13 @@ png = "0.17"
 # The archive code: skhid-srp's `srp-026g/crates/resources-db` (branch
 # release/resources-db-porter-needs, on top of release/scripts).
 resources-db = { git = "https://github.com/srp-survarium/skhid-srp", rev = "c81c234906dcfd94207f6a701c9421af969049a1" }
+# The vendored reader, for 0.69d's split volumes (erased and inlined nodes,
+# which skhid-srp's reader refuses) and the tools written on its packer.
+vostok-resources-db = { package = "resources-db", path = "deps/vostok-resources-db" }
 serde = { version = "1.0", features = ["derive"] }
 serde_json = "1.0"
 sha2 = "0.10"
+meshopt = "0.6.2"
 
 [dev-dependencies]
 tempfile = "3.20"
@@ -41,3 +53,7 @@ tempfile = "3.20"
 lto = "thin"
 opt-level = 3
 strip = true
+
+[[bin]]
+name = "repair-day-map-objectives"
+path = "tools/day-map-objectives/repair.rs"

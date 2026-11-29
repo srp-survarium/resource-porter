@@ -9,6 +9,14 @@ The archive code is the `resources-db` crate of
 copy this repository used to carry under `deps/`. The source authors are
 sheepfleece / sushi-shi; it is licensed under GPL-3.0-or-later.
 
+That copy, `deps/vostok-resources-db` (upstream revision
+`104ef7b46437aee95a4b85611fd424e3f73c6c32`, with a file's table checksum kept
+in `FileEntry::hash`), stays as the `vostok-resources-db` dependency for what
+skhid-srp's reader does not read: 0.69d's split volume sets, whose erased and
+inlined nodes it refuses (`archive::ResourceDb::open_split`), and the tools
+written on its packer. It is licensed under GPL-3.0-or-later with this
+repository.
+
 Rust dependencies fetched from crates.io retain their respective licenses.
 The root `Cargo.lock` records the versions used to build the porter.
 
