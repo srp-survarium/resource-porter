@@ -3213,43 +3213,24 @@ pub struct SceneReport {
     pub notes: Vec<String>,
 }
 
-/// 0.26g's ambient occlusion for a 0.69d map.
-///
-/// The two builds draw different programs. 0.69d's (`ssao_generate.ps`, then
-/// `ssao_blur.ps` and `ssao_apply.ps`) is a contact occlusion: 8 or 16 samples
-/// within about 0.3 x `ssao_radius` metres of the pixel, each counted by the
-/// angle to its normal less 0.25 (so a flat surface occludes nothing), raised
-/// to `ssao_intensity` (3 or 4) and faded out from 20 to 50 m. 0.26g's
-/// (`ssao_hemisphere_optimized.ps` at `r_ambient_occlusion_quality` 1,
-/// `ssao_hemisphere_stable_radius.ps` at 2 and 3) offsets its 32 samples in
-/// screen space (`ao_radius` x up to 0.054 of the screen: 0.108 x
-/// `ao_radius` x the depth in metres at a 90 degree field of view), tests them
-/// against the depth ratio, and raises the result to 2 (3 at 2 and 3) x
-/// `ao_saturation`. So it occludes every flat surface seen at a slant, in the
-/// pattern of its 4 x 4 rotation texture that its 3 x 3 filter leaves a third
-/// of (the stripes), and a ring round every object growing with the distance;
-/// no distance fades it. Neither field turns it into 0.69d's.
-///
-/// What a field can set is how much it darkens. The templates' (native
-/// levels' `ao_saturation` 1 to 1.29, `ao_radius` 1 to 1.5) darken a view five
-/// to nine times as much as 0.69d's program: over eight synthetic views (a
-/// room's floor, walls and a pillar from 0 to 12 m, level and 20 degrees down;
-/// both programs as disassembled, each with its filter) 0.69d leaves 0.991 of
-/// the ambient light (1 m, 4: Rudnya, Vostok, Cologne) and 0.984 (2 m, 3:
-/// School), School's template 1.2 and 1.5 0.918, Cologne's 1.29 and 1.25 0.923.
-/// At stock's lowest exponent, 1 (an integer in Rudnya's and Vostok's
-/// templates, which build-content's type check keeps one), the radius nearest
-/// 0.69d's output for both of its settings is 0.5: 0.988 (mean squared error
-/// 0.0029 and 0.0044, against 0.0054 and 0.0063 at stock's weakest radius, 1,
-/// and 0.015 for School's template). The stripes are the engine's at any
-/// strength; at this one their contrast on a slanted floor is a third of
-/// School's template's (0.009 against 0.026).
-struct AoFields {
-    saturation: f32,
-    radius: f32,
+/// A 0.69d map's ambient occlusion: 0.69d's own fields, for skhid-srp exe
+/// patch 240, which draws 0.69d's program (`ssao_generate.ps`: samples within
+/// a radius in metres, counted by their angle to the surface's normal less
+/// 0.25, faded out from 20 to 50 m) as `ssao_contact.ps` in 0.26g's SSAO pass,
+/// reading `ao_radius` as its radius in metres and `ao_saturation` x 4 as its
+/// exponent. 0.26g's own programs (screen-space offsets, a depth-ratio test, a
+/// 4 x 4 rotation tile that leaves an 8-pixel grid at quality 1) read the
+/// same two fields otherwise (skhid-srp renderer-026g.md 5.6); a map that
+/// wants them sets ao_radius below 0. The donor's ssao_radius (1 m; School 2)
+/// and ssao_intensity (4; School 3) as ao_radius and ao_saturation =
+/// intensity / 4 (1: an integer where the template has one, which
+/// build-content's type check keeps one; School 0.75).
+fn ao_fields(donor_environment: &ConfigValue) -> Result<(f32, f32)> {
+    let intensity = real(donor_environment, "ssao_intensity").context("the donor environment's ssao_intensity")?;
+    let radius = real(donor_environment, "ssao_radius").context("the donor environment's ssao_radius")?;
+    ensure!(intensity > 0.0 && radius > 0.0, "the donor's ssao_intensity {intensity} and ssao_radius {radius}");
+    Ok((intensity / 4.0, radius))
 }
-
-const AO_069D: AoFields = AoFields { saturation: 1.0, radius: 0.5 };
 
 /// A number in the template's encoding of the field: an integer stays an
 /// integer (skhid-srp's build-content keeps every key at its type), so a
@@ -3523,20 +3504,17 @@ pub fn convert_scene(
                 let template_rays = environment.named("properties").and_then(|p| real(p, "god_rays_intensity")).unwrap_or(0.0);
                 environment.set_path("properties.god_rays_intensity", ConfigValue::Float(0.0))?;
                 notes.push(format!("god rays: none (the template's god_rays_intensity was {template_rays}; 0.69d's light shafts, {}, have no 0.26 program)", real(donor_environment, "light_shaft_intensity").unwrap_or(0.0)));
-                // Ambient occlusion: 0.26g's program at the darkening 0.69d's
-                // draws (`AO_069D`), not the template's.
+                // Ambient occlusion: 0.69d's own fields, for exe patch 240's
+                // program (`ao_fields`), not the template's.
                 let template_ao = |field| environment.named("properties").and_then(|p| real(p, field)).unwrap_or(0.0);
                 let (template_saturation, template_radius) = (template_ao("ao_saturation"), template_ao("ao_radius"));
-                for (field, value) in [("ao_saturation", AO_069D.saturation), ("ao_radius", AO_069D.radius)] {
+                let (saturation, radius) = ao_fields(donor_environment)?;
+                for (field, value) in [("ao_saturation", saturation), ("ao_radius", radius)] {
                     let value = number_like(environment.named("properties").and_then(|p| p.named(field)), field, value)?;
                     environment.set_path(&format!("properties.{field}"), value)?;
                 }
                 notes.push(format!(
-                    "ambient occlusion: ao_saturation {}, ao_radius {} (the template's were {template_saturation} and {template_radius}; 0.69d's ssao_intensity {} and ssao_radius {} are its own program's, a contact occlusion that 0.26g cannot draw)",
-                    AO_069D.saturation,
-                    AO_069D.radius,
-                    real(donor_environment, "ssao_intensity").unwrap_or(0.0),
-                    real(donor_environment, "ssao_radius").unwrap_or(0.0)
+                    "ambient occlusion: ao_saturation {saturation}, ao_radius {radius}: 0.69d's ssao_intensity / 4 and ssao_radius, which skhid-srp exe patch 240 draws as 0.69d does (the template's were {template_saturation} and {template_radius})"
                 ));
                 notes.push(format!(
                     "tone: 0.69d's exposure range EV {} to {} as exposure profile marker {} (mie_fog_base_height), floor {:.6}, ceiling {:.6}, key {:.4} (resource-porter's lighting pack draws it: its exposure_profiles row); its {}curve {:?} as the scene's own colour grading texture; no blue shift",

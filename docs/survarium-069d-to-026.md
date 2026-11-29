@@ -710,26 +710,21 @@ it was on other maps". The ports had their templates' fields, native levels' own
   3 filter leaves a third of: the stripes; and it rings every object with a shadow that grows with
   the distance.
 
-No field makes one the other, so the rule sets how much 0.26g's darkens: as much as 0.69d's. Over
-eight synthetic views (a room's floor, walls and a pillar, 0 to 12 m, level and 20 degrees down;
-both programs from their disassembly, each with its filter) 0.69d leaves 0.991 of the ambient
-light (1 m, 4) and 0.984 (2 m, 3); School's template 0.918, Cologne's 0.923. At stock's lowest
-exponent, 1 (an integer in Rudnya's and Vostok's templates, which build-content keeps one), the
-radius nearest 0.69d for both of its settings is 0.5: 0.988, mean squared error 0.0029 and 0.0044
-(stock's weakest radius, 1: 0.0054 and 0.0063; School's template 0.015). Every 0.69d map takes
-`ao_saturation` 1, `ao_radius` 0.5 (`later.rs` `AO_069D`); the build's note gives the template's
-fields and the donor's. The pattern stays the engine's at any strength: at 0.5 its contrast on a
-slanted floor is a third of School's template's (0.009 against 0.026).
+No field of the environment makes 0.26g's program 0.69d's, and the grid is the program's at any
+strength: the owner chose an exe change (2026-11-29). skhid-srp exe patch 240 (`ao_contact`, pack
+`ao-contact`) draws 0.69d's program (`ssao_contact.ps`, the same rule over a 3 x 3 tile the stock
+filters cancel) in 0.26g's pass on every map whose `ao_radius` is 0 or more, reading `ao_radius` as
+the radius in metres and `ao_saturation` x 4 as the exponent. Every 0.69d map's environment takes
+0.69d's own: `ao_radius` its `ssao_radius` (1 m; School 2), `ao_saturation` its `ssao_intensity` / 4
+(1, an integer where the template has one; School 0.75) (`later.rs` `ao_fields`; the build's note gives
+the template's and the donor's). These fields need patch 240: 0.26g's own programs would read School's
+radius 2 as twice stock's widest screen kernel. (Until patch 240, #127's first version wrote
+`ao_saturation` 1, `ao_radius` 0.5, the weakest darkening 0.26g's program draws near 0.69d's; over eight
+synthetic views 0.69d leaves 0.991 and 0.984 of the ambient light, School's template 0.918.)
 
-In the game (headless captures, 1280 x 720, the owner's settings: AO quality 1, shadow quality 1,
-SSDO on; the AO's own darkening as the frame at quality 1 over the frame at quality 0): School's
-corridor (`in_corridor_0_wall`) 0.148 of the light with School's template, 0.039 with the rule
-(native School at the same spot: 0.082); the 8-pixel grid's share of the frame's detail 8.87/1000,
-3.78 with the rule, 3.07 without occlusion (native School 8.51). Quality 2 and 3 (the stable-radius
-program) draw no grid (2.99) and 0.081 of the light, 0.040 with the rule. The temporal filter does
-not change the grid (it is fixed to the screen). Grass is the exception: every blade has other
-blades at another depth within any screen offset, so Cologne's shed grass loses 31 % of its light to
-the occlusion with the template's fields and 27 % with the rule (green 41.5 -> 28.7, 30.2), at
-quality 1 and 3 alike; 0.26g's apply pass multiplies every pixel's ambient light, grass included,
-and since #115 took 0.26g's translucency off, grass in shade has only that light. No field changes
-it; only another program could.
+In the game (headless captures, AO quality 1, the darkening as the frame over the frame at quality 0,
+the grid as its share of the frame's detail per thousand; skhid-srp #2906 has the pictures): School's
+corridor with the template's fields 0.148 of the light and a grid of 8.87 (3.07 with the occlusion
+off; native School 0.082 and 8.51); with patch 240 native School 0.055 and 2.94. Grass: 0.69d writes a
+blade's own normal into its G-buffer (`g_stage_default.vs` with WORLD_POSITION) and its occlusion has
+no material mask, so 0.69d's blades occlude one another as patch 240's do.
