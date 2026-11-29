@@ -591,10 +591,28 @@ mod light_tests {
         // The lobby's workshop lamp: 11 lm, 1.8 m; 1114 cd/m^2 at 0.5 m, 279 at 1 m.
         let lamp = PointLight { luminous_power: 11.0, range: 1.8, diffuse_influence: 1.0, spot_penumbra: None };
         assert!((lamp.radiance(0.5) / 1114.6 - 1.0).abs() < 0.01 && (lamp.radiance(1.0) / 278.7 - 1.0).abs() < 0.01);
+        // 0.26 has no 1/d^2: the fit follows the donor in ratio by volume, so
+        // it is close from 0.4 of the range out (94 % of the volume) and falls
+        // short near the bulb.
         let (intensity, power) = lamp.native(LightScale(1.0));
         let native = |d: f32| intensity * (1.0 - (d / 1.8f32).powi(2)).max(0.0).powf(power);
-        for d in [0.5, 1.0, 1.4] {
-            assert!((native(d) / lamp.radiance(d)).ln().abs() < 0.5, "{d}: {} {}", native(d), lamp.radiance(d));
+        let error = |d: f32| (native(d) / lamp.radiance(d)).ln();
+        for d in [0.72, 1.0, 1.4, 1.62] {
+            assert!(error(d).abs() < 0.3, "{d}: {} {}", native(d), lamp.radiance(d));
+        }
+        assert!(error(0.5) < 0.0, "0.5: {} {}", native(0.5), lamp.radiance(0.5));
+        // And it is the closest: any other intensity or power is further off by volume.
+        let off = |k: f32, p: f32| {
+            (0..=64)
+                .map(|i| {
+                    let u = 0.1 + 0.8 * i as f32 / 64.0;
+                    u * u * ((k * (1.0 - u * u).powf(p)) / lamp.radiance(u * 1.8)).ln().powi(2)
+                })
+                .sum::<f32>()
+        };
+        let best = off(intensity, power);
+        for (k, p) in [(1.1, 0.0), (0.9, 0.0), (1.0, 0.1), (1.0, -0.1)] {
+            assert!(off(intensity * k, power + p) > best, "{k} {p}");
         }
         // A spot's power is not spread over its cone: four times a point's.
         let spot = PointLight { spot_penumbra: Some(2.269), ..lamp };
