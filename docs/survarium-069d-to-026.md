@@ -152,6 +152,13 @@ static values (normal 127, tangent/binormal 255) are written. Chunks 110 and
     wires may differ by a few vertices, so surfaces match exactly or by
     vertex count within 0.2% and bounds within 1 cm) draw the first copy,
     moved by the offset.
+  - A model one of whose surfaces sways in 0.26g stays instanced: `vertex_base.vs` draws
+    `wind_motion` 2, and 1 on a mesh without vertex colour, as an orbit of `|p| p.y wind
+    0.000356` about the model's origin with its phase from the instance's translation (1 with
+    vertex colour is the detail bending, which reads only the world position and the colour,
+    and merges). Merged into a cluster at the world origin, School's stock bushes and poplars
+    (`flora/bush_small`, `flora/poplar`: 22 models) swung about a metre every 250 ms, every
+    cluster in one phase.
   - **Material clusters** merge render instances into render-only models
     with one surface per material and LOD: first models alike (same LOD
     switching, same material set: copies of a model, or the native elka
@@ -358,6 +365,10 @@ the formulas come from both builds' shader disassembly):
   loader raises `sun_color` to 2.2 (0x34e447 of the 0.26g exe, through 0x1bfcb0), so the scene
   stores the colour to 1/2.2 (Rudnya's (1, 0.882, 0.753)). Written linear, the sun drew at
   (1, 0.544, 0.253) of its intensity in the game: 0.78 of its light and red.
+  Its direction is copied as it is (`sun_elevation` to `sun_angle`, `sun_azimuth` to
+  `sun_position_azimut`): both builds point the light along `(cos az cos el, -sin el, sin az
+  cos el)` (0.69d 0x20017EA30, its cos and sin Unicorn-run; 0.26g 0x34E020), and School's sky
+  is brightest at the same heading (205 degrees of the capture's yaw) in both.
 * Probes: all 69 donor volumes with their own cubemaps, each volume with its full
   rotation (the church's floor lights lie on their side, the bus stop's probe turns
   about every axis) and its diffuse light times its `multiplier` (0.69d's
@@ -429,10 +440,13 @@ the formulas come from both builds' shader disassembly):
   0.69d uses, a value it cannot carry stops the build), and the lighting pack's
   `ambient_light.ps` draws the term in a 0.69d scene (without the pack a sphere light so
   encoded draws nothing). The colour is packed with red
-  in the low byte (packed the other way a warm fill draws blue). Lights 0.69d fades out
-  (`fade_out_distance`) farther than every spawn is from them never show in play and are
-  left out (`ambient_light_chaes`, 430 m, over the power plant 456 m away: kept, it lit the
-  backdrop white into the haze). Height-based ambient (a multiply 0.69d has not) is off.
+  in the low byte (packed the other way a warm fill draws blue). 0.69d fades a light out
+  beyond its `fade_out_distance` from the camera; a light farther than that from where
+  players can be, the ground box around every respawn point of every mode, never shows in
+  play and is left out (`ambient_light_chaes`, 430 m, over the power plant 444 m out of
+  Rudnya's box: kept, it lit the backdrop white into the haze). Measured from the spawns
+  themselves, as until vostok-069d@7, the rule dropped room fills a player walks into 30 to
+  60 m from a base: Vostok's 12 hospital and window fills (its stairwell), School's gym fill. Height-based ambient (a multiply 0.69d has not) is off.
 * Materials, from the two builds' shading (`surface.rs`; `g_stage_default.ps`,
   `sun_lighting.ps` against `gbuffer_pass.ps`, `composition.ps` of shading quality 1 to 3):
   - Gloss. 0.69d's GGX alpha is `max((1 - s)^2, 0.001)` of its smoothness; 0.26's is
@@ -478,8 +492,13 @@ the formulas come from both builds' shader disassembly):
     moss, trash and brick patches other than 0.69d's (the lath under the wallpaper at a
     third of its tiling). The formula depends on the blend's technique and tiled-mask
     switch (linear; by the albedo's alpha; by a tiled mask), so a manifest names a template
-    per switch the category's own does not draw (`<category>_technique<n>[_tiled_mask]`:
-    Rudnya's technique 0, technique 1 without a mask, technique 2 with one, and the two-sided
+    per switch the category's own does not draw (`<category>_technique<n>[_tiled_mask][_normal]`;
+    `_normal` for a blend whose second layer has its own normal map, which 0.69d draws under
+    the second layer by the same weight as the albedo: drawn by a template without it, the
+    base's normal map lay under the second layer too, School's dirt and rubble showing its
+    wooden floors' boards and their sheen, 45 of its 87 blends; the build notes a blend whose
+    template draws none. Rudnya's:
+    technique 0, technique 1 without a mask, technique 2 with one, and the two-sided
     technique 0, each a native 0.26 blend of that switch with the category template's other
     switches, which stock 0.26 has for every combination). With one template a category,
     10 of Rudnya's 68 blends kept the template's numbers: the sheds' rusty roof sheets
@@ -523,9 +542,15 @@ the formulas come from both builds' shader disassembly):
   `1 - e^(-X)` until rudnya-069d@8, with key 0.2334, it put 0.69d's look on 0.74 of the
   light, every 0.69d scene shown as if lit at three quarters); and the scene's colour grading texture
   (`textures/<namespace>/color_grading/day`, 16^3) holds, for each colour 0.26's curve can
-  show, what 0.69d's grading and curve show for the light that gives it. A curve whose white clip
-  keeps it below 1 (`a == d`) has its white where it reaches 0.96 of its top (`TOP_SHARE`), and
-  above that white's key the key whose texture, looked up as the program looks it up, draws
+  show, what 0.69d's grading and curve show for the light that gives it. The key puts the light
+  0.69d shows as white at 0.98 of 0.26's curve; for a curve whose white clip keeps it below 1
+  (`a == d`, top `1 / b`: School's and Vostok's level, 0.668) the light where it reaches 0.96 of
+  its top (`TOP_SHARE`). Taken as the search limit 16 until school-069d@8, that key (0.1232)
+  put every light 0.69d shows darker than about a third of its display in the texture's first
+  interval (0.26's curve below 1/15 encoded), where the 16 texels draw a straight line from
+  black under 0.69d's toe: School's dark rooms showed at a fifth to a half of 0.69d's grey for
+  the same light (stairs 27.2 -> 5.6, corridor 22.8 -> 5.1; 25.3 and 19.9 with key 1.107).
+  Above that white's key it takes the key whose texture, looked up as the program looks it up, draws
   0.69d's grey nearest (`Tone::texture_error`; never below the white's, which keeps the
   highlights their places): 0.26g encodes its curve before the lookup without sRGB's linear
   segment (`pow(c, 1/2.4) * 1.055 - 0.055`, 0 below 0.0008), and the 16 texels draw a straight
@@ -630,7 +655,28 @@ Rules it added, which every 0.69d map now takes:
   School 1.301: 0.26 draws its sky that much darker) for the lighting pack's profile.
 * **0.26's own terrain effect.** 0.69d kept `g_stage_terrain` (0.26's four-layer splat) for
   ground it did not re-make (School's `terrain/02_base_test_ovrl`, Chemical Plant's
-  `04_base_final`): 0.26's material of the same name draws it.
+  `04_base_final`). The port draws it with 0.26's material of that name (its shipped
+  permutation) under the namespace, with 0.69d's maps and as 0.69d draws them
+  (`later.rs` `TerrainMap`, `surface.rs`). Both shaders weight the four layers by the mask and
+  lay the detail map over them with the overlay blend (`d < 0.5 ? 2db : 1 - 2(1-d)(1-b)`);
+  0.69d (`g_stage_terrain.ps`) samples its colour maps as sRGB (their options and trailing byte
+  say so), blends and overlays in linear light and encodes the result, 0.26
+  (`terrain_gbuffer_pass.ps`) samples them raw and overlays the encoded values. So:
+  * 0.69d's own files: School's 0.69d asphalt layer is another image (light concrete with
+    leaves, 2048, sRGB mean 147 against 0.26's cracked asphalt, 113) and its gravel
+    (`trash_dirt`) a brighter one (123 against 95); its grass, ground, mask and detail map are
+    0.26's images, which stay 0.26's files (`reuse_native_textures`). Until school-069d@9
+    the port drew 0.26's maps;
+  * the colour maps raw (`surface::raw_view`: trailing byte and `srgb` 0), as 0.26's effect
+    samples them (0.69d's sRGB view would hand it linear values to overlay);
+  * the detail map re-expressed for 0.26's overlay (`surface::linear_overlay_detail`): each
+    0.69d detail texel becomes the raw texel whose overlay in encoded values is closest, in
+    least squares over the layers' own texels, to 0.69d's linear overlay. School's mid-grey
+    detail (sRGB 97, linear 0.12) keeps 0.52 of the encoded layer in 0.69d and kept 0.76 in
+    the port: it is now 65 (64, 97, 128, 192 become 42, 65, 86, 142). The ground was 1.45
+    times too bright in albedo before the tone curve;
+  * not reproduced: the blend of two layers where the mask mixes them is still in encoded
+    values (0.69d's in linear), a difference at layer edges only.
 * **Stages 0.69d cannot make.** A stage whose effect samples a texture 0.69d does not ship is
   left out, as 0.69d leaves it out ("effect creation failed"): the stalactite anomaly's moss
   names 0.26's `_spec` map for its g_stage.
