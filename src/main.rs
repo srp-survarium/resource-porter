@@ -286,6 +286,11 @@ enum Command {
         /// manifest's `modes` (repeatable, in the manifest's order).
         #[arg(long = "published-patch")]
         published_patches: Vec<PathBuf>,
+        /// A built 0.69d pack listed before this map (repeatable, in skhid-srp's
+        /// release/content.tsv order): a texture it ships with the same bytes and options is
+        /// drawn from it, and the bundle's shared-packs.json says the map requires it.
+        #[arg(long = "shared-pack")]
+        shared_packs: Vec<PathBuf>,
         #[arg(long)]
         output: PathBuf,
     },
@@ -1164,10 +1169,11 @@ fn main() -> Result<()> {
             donor_db,
             target_db,
             published_patches,
+            shared_packs,
             output,
         } => {
             let record = vostok_resource_porter::survarium_026::later::build(
-                &manifest, &donor_db, &target_db, &published_patches, &output,
+                &manifest, &donor_db, &target_db, &published_patches, &shared_packs, &output,
             )?;
             println!(
                 "files={} materials={}",
