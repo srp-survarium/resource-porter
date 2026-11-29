@@ -227,7 +227,10 @@ fixed-camera shots: `validation/gallery/index.html` in the package.
 
 The 0.69d "ladders" (`generic/silo/*ladder*`, `props/ladder/*`) are stairs:
 their walker collision rises at 10-36 degrees (with instance scale), well
-inside the 0.26 controller's 60 degree limit and 0.6 m step. They walk the
+inside the 0.26 controller's 55 degree limit and 0.8 m step (both builds'
+`startup.cfg`: `cc_max_slope_angle_cos 0.57358`, `cc_step_height 0.80`; the
+0.26g exe's own defaults, which that file replaces at every start, are 50
+degrees and 0.6 m). They walk the
 same in 0.26 and need no ramp. 0.26 has no climbing state (0.69d has none
 either: no ladder object type, every "ladder" model carries its own walker
 ramp). The watchtowers' walker collision is a stair to their platforms
@@ -236,6 +239,44 @@ steep_walker.rs` lists every narrow walker face steeper than 55 degrees that
 rises over 2 m; in the TDM scene these are tree trunks, fence posts,
 pylon and antenna legs (3 420 faces, none on a ladder model), not climb
 routes, so no ramp or plank was added.
+
+## Walker behaviour (game materials)
+
+The controller takes a walker face by its game material's
+`physic.walker_behaviour`, cooked into the face (0.26g's step-down callback
+0x84420: 0 ground up to the slope limit, 1 always ground with an upright
+normal, 2 never ground, only a slide). The two builds' `game.materials` give
+three names other behaviours:
+
+| material | 0.69d | 0.26g | mapped to |
+| --- | --- | --- | --- |
+| `ground_not_walkable` (65) | 0 by slope | 2 never | `ground` (0) |
+| `wood_tree_no_walk` (70) | 2 never | 0 by slope | `ground_not_walkable` (2) |
+| `mud_walkable` (61) | 0 by slope | 1 always | `mud` (0) |
+
+0.69d's "never" is `ground_not_walkable_new` (84, already mapped to
+`ground_not_walkable`); its `ground_not_walkable` is the walker meshes'
+plain floor. Kept by name, School's upper-floor rooms
+(`school_p_02_indoor_5`, the facades), its basement floors (box primitives)
+and Rudnya's terrain walker meshes were never ground in the port: a body on
+them could not walk or run (the owner on map 256's upper floor, 2026-11-29).
+Never-ground walker faces under 55 degrees within 15 m of the spawns and
+objectives (day_2): School 5 089 m2 (143 left with the mapping: trees and
+logs), Rudnya 2 472 (its ravine banks and border embankments), Vostok 953
+(the outer fence's walker walls), Cologne none; the trees' walker meshes were
+ground. The build reads both dictionaries and
+stops on any donor material whose target walks otherwise; the manifests map
+the three, and the notes say what each covers (School: 3 532 walker faces and
+primitives in 29 models, trees 3 231 in 9; Vostok 52 in 16, debris 80, trees
+4 780; Rudnya 6 415 in 12, trees 4 940; Cologne trees 10 671 in 11). All of
+them are walker-only (no shot collision uses them), so bullets are as before.
+
+The two builds' controller limits are the same at run time (the table above
+is the whole difference for walking) but for one: standing still, 0.26g
+slides on ground over 45 degrees (`cc_idle_max_slope_angle_cos 0.70711`),
+0.69d over 55 (0.57358); moving, both stop at 55. Faces of 45-55 degrees,
+where a body standing still slides only in the port: School 443 m2, Rudnya
+520, Vostok 1 008, Cologne 1 134 (day_2, the same area).
 
 ## Lobby scenes (0.46c2 hangar, 0.69d tent camp)
 
