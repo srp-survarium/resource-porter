@@ -193,7 +193,7 @@ impl Shared {
                 continue;
             };
             let mut named = Vec::new();
-            strings(&config.root, &mut named);
+            texture_fields(&config.root, false, &mut named);
             if let Some(s) = named
                 .iter()
                 .find(|s| self.textures.contains_key(&s.replace('\\', "/")))
@@ -208,11 +208,21 @@ impl Shared {
     }
 }
 
-fn strings<'a>(value: &'a ConfigValue, out: &mut Vec<&'a str>) {
+/// The strings of texture fields (`texture_*`, `*_texture`, a probe's `texture` and `textures`, and
+/// everything under one): a material and its texture often share a name, and a `material_name`
+/// is no texture.
+fn texture_fields<'a>(value: &'a ConfigValue, texture: bool, out: &mut Vec<&'a str>) {
     match value {
-        ConfigValue::String(s) => out.push(s),
-        ConfigValue::Named(fields) => fields.iter().for_each(|f| strings(&f.value, out)),
-        ConfigValue::Indexed(values) => values.iter().for_each(|v| strings(v, out)),
+        ConfigValue::String(s) if texture => out.push(s),
+        ConfigValue::Named(fields) => fields.iter().for_each(|f| {
+            let field = texture
+                || f.name == "texture"
+                || f.name == "textures"
+                || f.name.starts_with("texture_")
+                || f.name.ends_with("_texture");
+            texture_fields(&f.value, field, out)
+        }),
+        ConfigValue::Indexed(values) => values.iter().for_each(|v| texture_fields(v, texture, out)),
         _ => {}
     }
 }
@@ -319,6 +329,42 @@ mod tests {
         assert!(
             matches!(&material, ConfigValue::Named(f) if matches!(&f[0].value, ConfigValue::String(s) if s == "v069d_a/wall"))
         );
+    }
+
+    #[test]
+    fn a_material_name_is_no_texture_but_a_probe_texture_is() {
+        use super::super::NamedValue;
+        let field = |name: &str, value: ConfigValue| NamedValue {
+            name: name.into(),
+            value,
+        };
+        let s = |v: &str| ConfigValue::String(v.into());
+        let root = ConfigValue::Named(vec![
+            field(
+                "material_settings",
+                ConfigValue::Named(vec![field(
+                    "wall",
+                    ConfigValue::Named(vec![field("material_name", s("v069d_c/wall"))]),
+                )]),
+            ),
+            field(
+                "probe",
+                ConfigValue::Named(vec![
+                    field("texture", s("v069d_c/cube")),
+                    field(
+                        "textures",
+                        ConfigValue::Named(vec![field("day_2", s("v069d_c/cube2"))]),
+                    ),
+                ]),
+            ),
+            field(
+                "sky_texture",
+                ConfigValue::Named(vec![field("value", s("v069d_c/sky"))]),
+            ),
+        ]);
+        let mut out = Vec::new();
+        texture_fields(&root, false, &mut out);
+        assert_eq!(out, ["v069d_c/cube", "v069d_c/cube2", "v069d_c/sky"]);
     }
 
     #[test]
