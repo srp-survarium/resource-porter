@@ -3105,7 +3105,8 @@ fn packed_colour(rgb: [f32; 3]) -> i32 {
 }
 
 /// The form an emitter plays its sound in, which its `resource_id` names
-/// (the resource class: 256 a single sound, 258 a sound collection). The
+/// (the resource class: 256 a single sound, 257 a composite sound, 258 a
+/// sound collection). The
 /// game asks for that form under the sound's name, so the port must supply
 /// that form: a collection id over a name 0.26 has only as a single sound
 /// finds no collection config, and the collection cook reads the null config
@@ -3113,10 +3114,14 @@ fn packed_colour(rgb: [f32; 3]) -> i32 {
 /// (v0.69) crashed so as its level started: 0.69d has `creaking_floor` and
 /// `door_closed` both as a single sound and as a collection of it (its
 /// emitters play the collection: the sound four times, a few seconds apart),
-/// and the port imported the single only.
+/// and the port imported the single only. A composite plays its items
+/// (singles and collections, each with its own distances) at once: School's
+/// two fireplaces play `scapes/lobby/fire` so in both builds (0.26's native
+/// School too), and the port left them silent until the form was known.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
 pub enum SoundForm {
     Single,
+    Composite,
     Collection,
 }
 
@@ -3125,6 +3130,17 @@ impl SoundForm {
     pub fn of_emitter(object: &ConfigValue) -> Option<Self> {
         match integer(object, "resource_id")? {
             256 => Some(Self::Single),
+            257 => Some(Self::Composite),
+            258 => Some(Self::Collection),
+            _ => None,
+        }
+    }
+
+    /// The form of a composite's or a collection's item (its `resource_type`).
+    fn of_item(item: &ConfigValue) -> Option<Self> {
+        match integer(item, "resource_type").unwrap_or(256) {
+            256 => Some(Self::Single),
+            257 => Some(Self::Composite),
             258 => Some(Self::Collection),
             _ => None,
         }
@@ -3134,6 +3150,7 @@ impl SoundForm {
     fn config(self, name: &str) -> String {
         match self {
             Self::Single => format!("sounds/single/{name}.raw_options"),
+            Self::Composite => format!("sounds/composite/{name}.composite_sound"),
             Self::Collection => format!("sounds/collections/{name}.sound_collection"),
         }
     }
@@ -3165,6 +3182,29 @@ impl SoundFiles {
                 let prefix = format!("sounds/single/{name}.");
                 let files: Vec<String> = donor.paths_with_prefix(&prefix).filter(|p| donor.is_file(p)).map(str::to_owned).collect();
                 Ok(files.iter().any(|p| p.ends_with(".raw_options")).then_some(Self::Imported(files)))
+            }
+            SoundForm::Composite => {
+                // Its config (the same fields in both builds) and each item in its own form.
+                let path = form.config(name);
+                if !donor.is_file(&path) {
+                    return Ok(None);
+                }
+                let composite = cfg(donor, &path)?;
+                let items = composite
+                    .named("composite_sound")
+                    .and_then(|c| c.named("sound_items"))
+                    .with_context(|| format!("{path}: no composite_sound/sound_items"))?;
+                let mut files = vec![path.clone()];
+                for item in array(items)? {
+                    let item_name = string(item, "filename").with_context(|| format!("{path}: an item without a filename"))?;
+                    let Some(item_form) = SoundForm::of_item(item) else { return Ok(None) };
+                    match Self::find(donor, target, item_name, item_form)? {
+                        Some(Self::Native) => {}
+                        Some(Self::Imported(more)) => files.extend(more.into_iter().filter(|f| !files.contains(f)).collect::<Vec<_>>()),
+                        None => return Ok(None),
+                    }
+                }
+                Ok(Some(Self::Imported(files)))
             }
             SoundForm::Collection => {
                 let path = form.config(name);

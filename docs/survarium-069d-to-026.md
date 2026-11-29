@@ -574,6 +574,11 @@ the formulas come from both builds' shader disassembly):
   the port had imported the singles only: School crashed as its level started. A collection
   0.26 lacks is imported with its config (the same fields in both builds) and its items'
   single sounds where 0.26 lacks them; one with an item neither build has is left out.
+  257 is a composite (`sounds/composite/<name>.composite_sound`: its items, singles and
+  collections, each with its own distances, played at once), supplied the same way (0.26's
+  own, or the donor's config and its items in their forms). Until school-069d@11 the port
+  knew no such form and left School's two fireplaces silent (`scapes/lobby/fire`, which 0.26
+  ships and native School plays there too).
 * Not reproduced yet: 0.69d's height fog over the whole map (it lives in `sun_lighting.ps`:
   extinction `fog_density * 0.001 * exp((fog_base_height - y) / fog_falloff_height)` per
   metre, 0.0031 at Rudnya's ground, lit by the horizon sky times `fog_tint`; 0.26's Mie fog
