@@ -10,6 +10,8 @@
 //!   ([`crate::v069d_skinned`]); 0.26g's skinned models draw LOD0 only. The
 //!   bones a surface is skinned to must bind where the native rig binds them
 //!   ([`same_rig_for`]), so the vertices carry over unmoved.
+//!   A piece may leave out surfaces (`left_out`) that 0.69d itself drops at
+//!   LOD1 and LOD2.
 //! - **Model folder.** The bind pose, skeleton, settings and properties of a
 //!   native model of the same slot (`template_model`), with the piece's
 //!   surfaces and materials, LOD1 and LOD2 empty, and bounds of the converted
@@ -99,6 +101,11 @@ pub struct Piece {
     /// without `.material`, and the native material it starts from. Pieces
     /// sharing a material give it the same template.
     pub materials: BTreeMap<String, String>,
+    /// LOD0 surfaces not converted, which 0.69d's own LOD1 and LOD2 draw
+    /// without (the Universal Tank's alpha-tested net: this builder has no
+    /// conversion for its material).
+    #[serde(default)]
+    pub left_out: BTreeSet<String>,
     pub fit: Fit,
 }
 
@@ -496,7 +503,16 @@ fn convert_surfaces(
 ) -> Result<Vec<Surface>> {
     let root = format!("models/{}.skinned_model", piece.model);
     let donor_pose = fs::read(source.join(format!("{root}/render/bind_pose")))?;
-    let lod0 = lod0_surfaces(source, &piece.model)?;
+    let mut lod0 = lod0_surfaces(source, &piece.model)?;
+    for name in &piece.left_out {
+        ensure!(
+            lod0.iter().any(|(n, _)| n == name),
+            "{}: no LOD0 surface {name} to leave out",
+            piece.model
+        );
+    }
+    lod0.retain(|(name, _)| !piece.left_out.contains(name));
+    ensure!(!lod0.is_empty(), "{}: every LOD0 surface left out", piece.model);
     if let Fit::Mask { .. } = piece.fit {
         ensure!(lod0.len() == 1, "{}: a mask draws one surface", piece.model);
     }

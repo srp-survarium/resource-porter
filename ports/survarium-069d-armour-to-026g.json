@@ -25,6 +25,20 @@
       }
     },
     {
+      "item": "leagues_back_3",
+      "model": "character/human/special_items/league_oxygen_back/league_oxygen_back",
+      "template_model": "character/human/scavengers/scavenger_oxygen_bag",
+      "materials": {
+        "characters/human/special_items/league_oxygen_back/league_oxygen_back": "characters/human/scavengers_02/scavenger_oxygen_bag"
+      },
+      "left_out": [
+        "league_oxygen_back_net_s"
+      ],
+      "fit": {
+        "kind": "back"
+      }
+    },
+    {
       "item": "snow_20_torso_7",
       "model": "character/human/newyears_2020/renesanse_sniper_07_snow_torso_s1",
       "template_model": "character/human/renesanse/renesance_combat_torso_s1",
