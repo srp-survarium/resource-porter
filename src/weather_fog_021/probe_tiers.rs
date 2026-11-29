@@ -17,6 +17,12 @@
 //! two one mul's operands apart: `probes.sh check`). Their keys are the stock family's (the same
 //! mask), the 8 of geometry 1 and LOD_INDEX 0; each blob takes the stock blob's include records.
 //! No scene without such probes draws them.
+//!
+//! The `environment_probe_tier_falloff_*` families (@25) are the same three passes drawing a tiered
+//! probe's whole 0.69d falloff (`environment_probe.ps`: its `attenuation_power` and
+//! `gradient_attenuation`, which the converter writes into the radius with the probe's tier) for
+//! 0.69d's local tier (layer 1) and its detail tier (layer 2), which patch 203 draws after the
+//! local one, over it. Patch 203 from then on draws with these; the first three stay as they were.
 use anyhow::{Context, Result, ensure};
 use serde_json::{Value, json};
 
@@ -35,16 +41,26 @@ pub const MASK: [&str; 6] = [
     "CONFIG_SHADOWED_LIGHT",
 ];
 
-pub const FAMILIES: [&str; 3] = ["environment_probe_tier_weight", "environment_probe_tier_damp", "environment_probe_tier_light"];
+pub const FAMILIES: [&str; 6] = [
+    "environment_probe_tier_weight",
+    "environment_probe_tier_damp",
+    "environment_probe_tier_light",
+    "environment_probe_tier_falloff_weight",
+    "environment_probe_tier_falloff_damp",
+    "environment_probe_tier_falloff_light",
+];
 
 macro_rules! programs {
     ($($key:literal),*) => {
-        /// The 8 keys, and each family's DXBC for it (weight, damp, light).
-        const PROGRAMS: [(&str, [&[u8]; 3]); 8] = [$(
+        /// The 8 keys, and each family's DXBC for it, in `FAMILIES`' order.
+        const PROGRAMS: [(&str, [&[u8]; 6]); 8] = [$(
             ($key, [
                 include_bytes!(concat!("../../assets/probe-tiers/environment_probe_tier_weight/", $key, ".dxbc")),
                 include_bytes!(concat!("../../assets/probe-tiers/environment_probe_tier_damp/", $key, ".dxbc")),
                 include_bytes!(concat!("../../assets/probe-tiers/environment_probe_tier_light/", $key, ".dxbc")),
+                include_bytes!(concat!("../../assets/probe-tiers/environment_probe_tier_falloff_weight/", $key, ".dxbc")),
+                include_bytes!(concat!("../../assets/probe-tiers/environment_probe_tier_falloff_damp/", $key, ".dxbc")),
+                include_bytes!(concat!("../../assets/probe-tiers/environment_probe_tier_falloff_light/", $key, ".dxbc")),
             ]),
         )*];
     };
@@ -61,7 +77,7 @@ programs!(
     "___3_1____________________01___0_________1_________________________"
 );
 
-/// The 24 programs as resources: `(path, blob)`, each the stock blob's include records (a u32
+/// The 48 programs as resources: `(path, blob)`, each the stock blob's include records (a u32
 /// count, that many 264-byte records) and the tier's DXBC.
 pub fn build(native: &mut ResourceDb) -> Result<Vec<(String, Vec<u8>)>> {
     let mut out = Vec::new();
@@ -92,12 +108,16 @@ mod tests {
 
     #[test]
     fn every_program_is_dxbc_and_the_families_differ() {
-        for (key, [weight, damp, light]) in PROGRAMS {
-            for p in [weight, damp, light] {
+        for (key, programs) in PROGRAMS {
+            for p in programs {
                 assert!(p.starts_with(b"DXBC"), "{key}");
             }
-            assert!(weight != damp && damp != light, "{key}");
+            for (i, a) in programs.iter().enumerate() {
+                for b in &programs[i + 1..] {
+                    assert!(a != b, "{key}: two families' programs are the same");
+                }
+            }
         }
-        assert_eq!(masks().len(), 3);
+        assert_eq!(masks().len(), 6);
     }
 }
