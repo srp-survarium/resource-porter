@@ -57,7 +57,14 @@ pub struct KeyProfile {
 /// (`exp` and `log` are sm_4_0's, `2^x` and `log2`: the key is for that base.)
 ///
 /// so the exposure is constant above the ceiling and below the floor and follows the
-/// mean between them (as `Lc^-1.24`), as 0.69d's does. A floor equal to the ceiling is a
+/// mean between them, as 0.69d's does. 0.69d's follows it as `1 / Lc` (`EV = log2(L) + 3`);
+/// with the native `0.2` the block's would follow it as `Lc^-1.24` before the power 1.2,
+/// `Lc^-1.033` of the light: 15 % more light at Cologne's floor than at its ceiling (its range
+/// is 64 times), which the grading texture, made for the ceiling, showed as 0.69d shows 15 %
+/// more. The profile takes `1/6` for it, `(c (k / Lc)^(1/6))^1.2 = c^1.2 k^0.2 / Lc^1.2`, and
+/// its key times `(k(ceiling) / ceiling)^0.04`, which keeps what the ceiling shows as it was
+/// (the key the 0.69d map builder prints, and its grading texture, are for the native `0.2`
+/// at the ceiling). A floor equal to the ceiling is a
 /// fixed exposure (0.69d's lobby: EV 9.5 at both ends). What the curve then shows is made
 /// 0.69d's by the scene's own colour grading texture.
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -250,7 +257,7 @@ fn with_key(block: &[Vec<u32>], key: f32) -> Result<Vec<Vec<u32>>> {
     Ok(out)
 }
 
-/// The native tone block as an exposure profile draws it (`ExposureProfile`). The five
+/// The native tone block as an exposure profile draws it (`ExposureProfile`). The six
 /// instructions it touches are pinned token for token:
 ///
 /// ```text
@@ -258,7 +265,8 @@ fn with_key(block: &[Vec<u32>], key: f32) -> Result<Vec<Vec<u32>>> {
 /// [8]  div r0.w, r0.w, r1.x                        after [9]: divides by the clamped mean
 /// [9]  min r1.x, r1.y, l(2.0)                      2.0 -> ceiling
 /// [10] mad r1.x, r1.x, l(10.0), l(1.000001)        1.000001 -> 0
-/// [11] div r1.x, l(4.5), r1.x                      4.5 -> key
+/// [11] div r1.x, l(4.5), r1.x                      4.5 -> key (k(ceiling) / ceiling)^0.04
+/// [14] mul r0.w, r0.w, l(0.2)                      0.2 -> 1/6: the exposure follows 1 / Lc
 /// ```
 fn with_exposure(block: &[Vec<u32>], e: &ExposureProfile) -> Result<Vec<Vec<u32>>> {
     const MAX: [u32; 10] = [0x0a000034, 0x00100032, 1, 0x00100006, 1, 0x00004002, 0x3a83126f, 0x3d4ccccd, 0, 0];
@@ -266,8 +274,15 @@ fn with_exposure(block: &[Vec<u32>], e: &ExposureProfile) -> Result<Vec<Vec<u32>
     const MIN: [u32; 7] = [0x07000033, 0x00100012, 1, 0x0010001a, 1, 0x00004001, 0x40000000];
     const MAD: [u32; 9] = [0x09000032, 0x00100012, 1, 0x0010000a, 1, 0x00004001, 0x41200000, 0x00004001, 0x3f800008];
     const KEY: [u32; 7] = [0x0700000e, 0x00100012, 1, 0x00004001, 0x40900000, 0x0010000a, 1];
+    const POWER: [u32; 7] = [0x07000038, 0x00100082, 0, 0x0010003a, 0, 0x00004001, 0x3e4ccccd];
     ensure!(
-        block.len() == 23 && block[1] == MAX && block[8] == DIV && block[9] == MIN && block[10] == MAD && block[11] == KEY,
+        block.len() == 23
+            && block[1] == MAX
+            && block[8] == DIV
+            && block[9] == MIN
+            && block[10] == MAD
+            && block[11] == KEY
+            && block[14] == POWER,
         "the native tone block's exposure instructions changed"
     );
     ensure!(e.vignette.is_finite() && e.vignette >= 0.0, "invalid vignette {}", e.vignette);
@@ -275,7 +290,8 @@ fn with_exposure(block: &[Vec<u32>], e: &ExposureProfile) -> Result<Vec<Vec<u32>
     out[1][7] = e.floor.to_bits();
     out[9][6] = e.ceiling.to_bits();
     out[10][8] = 0f32.to_bits();
-    out[11][4] = e.key.to_bits();
+    out[11][4] = (e.key * (native_k(e.ceiling) / e.ceiling).powf(1.2 * (0.2 - PROFILE_POWER))).to_bits();
+    out[14][6] = PROFILE_POWER.to_bits();
     out.swap(8, 9);
     if e.vignette > 0.0 {
         // Before the block (whose first instruction overwrites r1), on the light in r0:
@@ -300,6 +316,15 @@ fn with_exposure(block: &[Vec<u32>], e: &ExposureProfile) -> Result<Vec<Vec<u32>
         out.splice(0..0, vignette);
     }
     Ok(out)
+}
+
+/// The power of `k / Lc` in a profile's block: with the power 1.2 after it, the exposure
+/// follows `1 / Lc` (`ExposureProfile`).
+const PROFILE_POWER: f32 = 1.0 / 6.0;
+
+/// The block's `k(L) = 1.03 - 0.1 / (2 + log10(L + 1))`, as it computes it.
+fn native_k(mean: f32) -> f32 {
+    1.03 - 2.0 / ((mean + 1.0).log2() * 0.301_03 + 2.0) / 20.0
 }
 
 fn name(data: &[u8], at: usize) -> Result<&str> {
@@ -678,7 +703,7 @@ mod tests {
         let (l, lb) = (lum.max(l_min), lum.max(floor));
         let k = 1.03 - 2.0 / ((l + 1.0).log2() * 0.301_03 + 2.0) / 20.0;
         let clamped = lb.min(ceiling);
-        let gain = (k / if divide_first { l } else { clamped }).max(0.0001).powf(0.2);
+        let gain = (k / if divide_first { l } else { clamped }).max(0.0001).powf(f(block[14][6]));
         let a = key / (clamped * f(mad[6]) + f(mad[8]));
         // The block's powers and its curve are sm_4_0 `log` and `exp`: log2 and 2^x.
         let opcode = |i: usize| block[i][0] & 2047;
@@ -695,15 +720,31 @@ mod tests {
         assert_eq!(block.len(), native.len());
         assert_eq!((&block[8], &block[9]), (&native[9][..5].iter().cloned().chain([0x00004001, profile.ceiling.to_bits()]).collect::<Vec<_>>(), &native[8]));
         let changed = (0..23).filter(|i| ![8, 9].contains(i) && block[*i] != native[*i]).collect::<Vec<_>>();
-        assert_eq!(changed, [1, 10, 11]);
+        assert_eq!(changed, [1, 10, 11, 14]);
         // Native: a grey at the mean is shown alike from 0.1 up, and falls with the mean below.
         let shown = |b: &[Vec<u32>], lum: f32| run(b, lum, lum);
         assert!((shown(&native, 1.0) / shown(&native, 0.3) - 1.0).abs() < 0.3);
         assert!(shown(&native, 0.005) < 0.1 * shown(&native, 0.3));
         // The profile: alike between floor and ceiling, constant exposure outside them.
         let (hi, lo) = (shown(&block, 0.104167), shown(&block, 0.001151));
-        assert!((hi / lo - 1.0).abs() < 0.25, "{hi} {lo}");
-        assert!((shown(&block, 0.01) / hi - 1.0).abs() < 0.15);
+        assert!((hi / lo - 1.0).abs() < 2e-3, "{hi} {lo}");
+        assert!((shown(&block, 0.01) / hi - 1.0).abs() < 2e-3);
+        // A light in proportion to the mean is shown alike at every mean in the range, as
+        // 0.69d shows it (its exposure is 1 / (9.6 Lc)); with the native 0.2 the floor showed
+        // 15 % more light than the ceiling.
+        let light = |b: &[Vec<u32>], lum: f32, share: f32| (-(1.0 - run(b, lum, share * lum)).log2()).powf(1.0 / 1.2);
+        for share in [0.1, 1.0, 10.0] {
+            assert!((light(&block, 0.001151, share) / light(&block, 0.104167, share) - 1.0).abs() < 1e-3, "{share}");
+        }
+        let mut old = block.clone();
+        old[14][6] = 0.2f32.to_bits();
+        old[11][4] = profile.key.to_bits();
+        let drift = light(&old, 0.001151, 1.0) / light(&old, 0.104167, 1.0);
+        assert!((drift / (0.104167f32 / 0.001151).powf(0.2 / 6.0) - 1.0).abs() < 1e-2, "{drift}");
+        // What the ceiling shows is as it was with the native power and the profile's key.
+        for c in [0.01, 0.104167, 1.0, 6.9] {
+            assert!((run(&block, 0.104167, c) - run(&old, 0.104167, c)).abs() < 1e-5, "{c}");
+        }
         let exposure = |lum: f32| (-(1.0 - run(&block, lum, 0.01)).log2()).powf(1.0 / 1.2);
         // (k(L) moves the exposure by 0.2 % from the ceiling to a mean of 2.)
         assert!((exposure(2.0) / exposure(0.104167) - 1.0).abs() < 3e-3 && (exposure(0.5) / exposure(0.2) - 1.0).abs() < 3e-3);

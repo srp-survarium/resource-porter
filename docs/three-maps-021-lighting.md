@@ -117,6 +117,15 @@ gives 0.3102, where it drew 0.1232; vostok-069d@8's grading texture is made for 
 (33001) is 0.3368 as rudnya-069d@12's build prints it (0.3367 before: the same rule, rounded
 another way). Against @22 only the programs' 33003 and 33001 literals and their checksums change.
 
+@24 gives every exposure profile 0.69d's eye adaptation and an exposure that follows `1 / Lc`
+(resource-porter `fix/069d-eye-adaptation-24`; "Eye adaptation" below), for the owner's report on
+Cologne v0.69 (map 545): sunlit grass white seen from a dark room, and a dark room below that
+lightens only once you walk in. A row's `eye_adaptation_time_light` and
+`eye_adaptation_time_darkness` are its 0.69d environment's: Rudnya 0.1 and 0.5 s, School 0.1 and 1,
+Vostok 0.15 and 1, Cologne 0.2 and 1, the lobby room 0.1 and 1. Against @23 the 10
+`complex_post_process_blend.ps` programs change in each profile's branch (its key and one power, below)
+and `eye_adaptation.ps` is new to the pack.
+
 A row's `sky` (1 when absent) scales the native sky behind its marker (`scale_sky`, after
 `build_sky`): 0.69d's sky scatters its tinted sun times `sky_intensity`, 0.26g's Rayleigh sky
 follows `sun_intensity^1.4`, so under the port's sun 0.69d's sky is that factor times 0.26g's
@@ -142,6 +151,38 @@ a map's). No 0.69d scene sets `use_bokeh_dof` (the converter writes the donor's 
 which has no such property); 209 native and ported environments set it true (rain,
 pre-rain, the ported STALKER and 0.11e maps), and no gameplay effect does. An exposure profile for a
 scene that sets it would need these two programs adapted too.
+
+### Eye adaptation
+
+0.26g adapts the metered mean itself: `eye_adaptation.ps` writes `max(lerp(L_prev, L_cur, f), 0)` with
+`f = dt / eye_adaptation_speed` (`stage_postprocess::compute_per_pixel_eye_adaptated_luminance`,
+0x1B1400 of the 0.26g exe; dt clamped to 1/30 s at 0x1B142D..0x1B147F), and the tone block clamps the
+result to the profile's range. 0.69d adapts the exposure `E = 1 / (1.2 * 2^EV)` of the clamped EV
+(the retail exe, 0x2005041A0..0x20050462A): `E += (E_target - E) * (1 - e^(-dt / T))`, `T` the
+environment's `eye_adaptation_time_light` where the exposure falls (a brighter view; +0x464 of its
+environment, loaded from that name at 0x2002241D3) and `eye_adaptation_time_darkness` where it
+rises (+0x468, 0x200224225), dt clamped to 1 s. So in 0.26g a view going dark fell by equal steps of
+the bright light: from a street above the ceiling into a room below the floor (Cologne) the exposure
+took 1.6 s to start moving and 5 to 6 s to come within two times of the room's, where 0.69d's is
+there in 0.7 s; and the adapted mean had no range, so after a room far darker than the floor it
+started back from below it.
+
+For a profile's scene the program now writes, after the native instructions, the mean whose exposure
+0.69d would have after the frame: with `p` and `c` the previous and the metered mean clamped to the
+row's range, `e = 2^(-dt log2(e) / T)` and `L = 1 / (e / p + (1 - e) / c)` (`AdaptationProfile`,
+`adaptation.rs`). It takes `adaptation_factor` as dt: every 0.69d port's environment has
+`eye_adaptation_speed` 1 (the templates'). y and z (the frame's least and greatest luminance) and
+every other scene keep the native arithmetic; the program gets the marker's buffer at b1 beside its
+`$Globals`.
+
+The exposure between floor and ceiling now follows `1 / Lc`, as 0.69d's does (`EV = log2(L) + 3`). The
+native block multiplies the light by `(k / Lc)^0.2` before its power 1.2 and divides by `Lc` after,
+so it followed `Lc^-1.033` of the light: at Cologne's floor 15 % more light than at its ceiling (its
+range is 64 times; Rudnya's 90 times, 16 %), and the grading texture, made for the ceiling, showed
+that as 0.69d shows 15 % more light. A profile's branch takes the power `1/6` for `0.2`
+(`c^1.2 k^0.2 / Lc^1.2`) and its key times `(k(ceiling) / ceiling)^0.04`, which keeps what the
+ceiling shows as it was: the row's key stays the number the 0.69d map builder prints for the native
+`0.2` at the ceiling.
 
 ### Metering
 
