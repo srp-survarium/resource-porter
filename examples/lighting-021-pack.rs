@@ -68,6 +68,11 @@ struct ExposureProfileSpec {
     /// it); 0 or absent draws none.
     #[serde(default)]
     vignette_intensity: f32,
+    /// 0.69d's environment `eye_adaptation_time_light` and `eye_adaptation_time_darkness`
+    /// (seconds): how fast its exposure follows a brighter and a darker view
+    /// (`shaders::build_eye_adaptation`).
+    eye_adaptation_time_light: f32,
+    eye_adaptation_time_darkness: f32,
 }
 
 fn one() -> f32 {
@@ -214,6 +219,24 @@ fn main() -> Result<()> {
             let after = build(&before, &exposures).with_context(|| paths[0].clone())?;
             converted.push((paths[0].clone(), before, after));
         }
+        // and its exposure follows the view as 0.69d's does (`eye_adaptation.ps`, one variant).
+        let adaptation: Vec<shaders::AdaptationProfile> = manifest
+            .exposure_profiles
+            .iter()
+            .map(|p| {
+                println!("{}: eye adaptation {} s toward light, {} s toward darkness", p.name, p.eye_adaptation_time_light, p.eye_adaptation_time_darkness);
+                shaders::AdaptationProfile {
+                    marker: p.marker,
+                    floor: p.floor,
+                    ceiling: p.ceiling,
+                    light_time: p.eye_adaptation_time_light,
+                    dark_time: p.eye_adaptation_time_darkness,
+                }
+            })
+            .collect();
+        let before = native.read(shaders::EYE_ADAPTATION_PATH)?;
+        let after = shaders::build_eye_adaptation(&before, &adaptation).context(shaders::EYE_ADAPTATION_PATH)?;
+        converted.push((shaders::EYE_ADAPTATION_PATH.to_owned(), before, after));
     }
     // An exposure profile's scene is a 0.69d scene: its ambient lights converted with
     // dot_normal draw 0.69d's facing term (the 8 dot_normal variants of ambient_light.ps,
