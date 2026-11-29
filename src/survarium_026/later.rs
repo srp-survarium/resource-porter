@@ -4421,6 +4421,175 @@ fn cfg(db: &mut ResourceDb, path: &str) -> Result<ConfigValue> {
 
 /// Whether the 0.26 model at the same path draws and collides like the donor:
 /// identical collision payloads and render bounds within 5 cm.
+/// A model's `game_material_settings` as the donor names them: shading group
+/// -> game material name (an unassigned group left out).
+fn game_material_names_of(settings: &ConfigValue) -> BTreeMap<String, String> {
+    let Some(ConfigValue::Named(entries)) = settings.named("game_material_settings") else { return BTreeMap::new() };
+    entries
+        .iter()
+        .filter_map(|e| match e.value.named("game_material_name") {
+            Some(ConfigValue::String(n)) if !n.is_empty() && n != "not assigned or deleted" => Some((e.name.clone(), n.clone())),
+            _ => None,
+        })
+        .collect()
+}
+
+/// The faces of a collision mesh's `face_data` by shading group (chunk 0x1b:
+/// `u16 n` and n NUL-terminated names; chunk 0x1c: a `u16` name index a
+/// face). Both builds write it so.
+fn faces_by_group(bytes: &[u8]) -> BTreeMap<String, usize> {
+    let mut names = Vec::new();
+    let mut counts = BTreeMap::new();
+    let mut at = 0;
+    while at + 8 <= bytes.len() {
+        let id = u32::from_le_bytes(bytes[at..at + 4].try_into().unwrap());
+        let size = u32::from_le_bytes(bytes[at + 4..at + 8].try_into().unwrap()) as usize;
+        let Some(body) = bytes.get(at + 8..at + 8 + size) else { break };
+        match id {
+            0x1b if body.len() >= 2 => {
+                let n = u16::from_le_bytes([body[0], body[1]]) as usize;
+                names = body[2..].split(|&b| b == 0).take(n).map(|s| String::from_utf8_lossy(s).into_owned()).collect();
+            }
+            0x1c => {
+                for face in body.chunks_exact(2) {
+                    let i = u16::from_le_bytes([face[0], face[1]]) as usize;
+                    if let Some(name) = names.get(i) {
+                        *counts.entry(name.clone()).or_insert(0) += 1;
+                    }
+                }
+            }
+            _ => {}
+        }
+        at += 8 + size;
+    }
+    counts
+}
+
+/// The character controller takes a face by its game material's
+/// `physic.walker_behaviour` (0.26g's step-down callback 0x84420: 0 ground
+/// up to the slope limit, 1 always ground, 2 never ground, only a slide), so a
+/// donor material must land on a target one that walks the same. The two
+/// builds' dictionaries give one name different behaviours: 0.69d's
+/// `ground_not_walkable` (the walker meshes' floors and stairs) is ground by
+/// slope, 0.26g's is never ground, and a body on it in the port cannot walk.
+/// The build stops on such a pair; `game_material_names` maps the donor
+/// material to a target one that walks as it does.
+struct WalkerBehaviours {
+    donor: BTreeMap<String, i32>,
+    target: BTreeMap<String, i32>,
+    /// (donor name, target name) -> (models using it, walker faces and
+    /// primitives, collision faces and primitives).
+    pairs: BTreeMap<(String, String), (usize, usize, usize)>,
+    /// Pairs that walk otherwise: (donor name, target name) -> a model.
+    differing: BTreeMap<(String, String), String>,
+}
+
+impl WalkerBehaviours {
+    fn new(donor: &mut ResourceDb, target: &mut ResourceDb) -> Result<Self> {
+        Ok(Self {
+            donor: crate::target_native_map::load_walker_behaviours(donor)?,
+            target: crate::target_native_map::load_walker_behaviours(target)?,
+            pairs: BTreeMap::new(),
+            differing: BTreeMap::new(),
+        })
+    }
+
+    fn describe(behaviour: i32) -> &'static str {
+        match behaviour {
+            0 => "ground by slope",
+            1 => "always ground",
+            2 => "never ground",
+            _ => "an unknown behaviour",
+        }
+    }
+
+    fn check(
+        &mut self,
+        donor: &mut ResourceDb,
+        model_root: &str,
+        donor_names: &BTreeMap<String, String>,
+        resolved: &BTreeMap<String, (String, i32)>,
+    ) -> Result<()> {
+        // A mesh's faces by shading group (face_data) and its primitives
+        // (exported_primitives: a box, sphere or cylinder a primitive, its
+        // `mtl` an index into `mtl_list`): School's basement floors are boxes.
+        let mut used = |mesh: &str| -> Result<BTreeMap<String, usize>> {
+            let path = format!("{model_root}/{mesh}/face_data");
+            let mut counts = if donor.contains(&path) { faces_by_group(&donor.read(&path)?) } else { BTreeMap::new() };
+            let path = format!("{model_root}/{mesh}/exported_primitives");
+            if donor.contains(&path) {
+                let config = BinaryConfig::parse(&donor.read(&path)?)?.root;
+                let names: Vec<String> = match config.named("mtl_list") {
+                    Some(ConfigValue::Indexed(list)) => list.iter().map(|v| if let ConfigValue::String(s) = v { s.clone() } else { String::new() }).collect(),
+                    _ => Vec::new(),
+                };
+                if let Some(ConfigValue::Indexed(primitives)) = config.named("primitives") {
+                    for primitive in primitives {
+                        if let Some(name) = primitive.named("mtl").and_then(|m| if let ConfigValue::Integer(i) = m { names.get(*i as usize) } else { None }) {
+                            *counts.entry(name.clone()).or_insert(0) += 1;
+                        }
+                    }
+                }
+            }
+            Ok(counts)
+        };
+        let (walker_used, collision_used) = (used("walker_collision")?, used("collision")?);
+        for (group, (target_name, _)) in resolved {
+            let Some(source) = donor_names.get(group) else { continue };
+            let key = (source.clone(), target_name.clone());
+            let (a, b) = (self.donor.get(source).copied().unwrap_or(0), self.target.get(target_name).copied().unwrap_or(0));
+            if a != b {
+                self.differing.entry(key.clone()).or_insert_with(|| model_root.to_owned());
+            }
+            let (w, c) = (walker_used.get(group).copied().unwrap_or(0), collision_used.get(group).copied().unwrap_or(0));
+            let e = self.pairs.entry(key).or_insert((0, 0, 0));
+            if w + c > 0 {
+                e.0 += 1;
+                e.1 += w;
+                e.2 += c;
+            }
+        }
+        Ok(())
+    }
+
+    /// The build's notes: each donor material the manifest maps to another
+    /// name so that it walks the same, and how much it covers; an error for
+    /// a pair that walks otherwise.
+    fn notes(&self, names: &BTreeMap<String, String>) -> Result<Vec<String>> {
+        if !self.differing.is_empty() {
+            let list: Vec<String> = self
+                .differing
+                .iter()
+                .map(|((s, t), model)| {
+                    let (models, w, c) = self.pairs[&(s.clone(), t.clone())];
+                    format!(
+                        "{s} ({} in the donor) as {t} ({} in 0.26g): {w} walker and {c} collision faces or primitives in {models} models, first {model}",
+                        Self::describe(self.donor.get(s).copied().unwrap_or(0)),
+                        Self::describe(self.target.get(t).copied().unwrap_or(0)),
+                    )
+                })
+                .collect();
+            bail!(
+                "game materials that would walk otherwise in the port; map each in game_material_names to a 0.26g material that walks as the donor's does:\n  {}",
+                list.join("\n  ")
+            );
+        }
+        Ok(self
+            .pairs
+            .iter()
+            .filter(|((s, t), _)| s != t && names.get(s) == Some(t) && self.target.contains_key(s))
+            .map(|((s, t), (models, w, c))| {
+                format!(
+                    "walker behaviour: the donor's {s} ({}) is {t} ({}), 0.26g's {s} being {}: {w} walker and {c} collision faces or primitives in {models} models",
+                    Self::describe(self.donor.get(s).copied().unwrap_or(0)),
+                    Self::describe(self.target.get(t).copied().unwrap_or(0)),
+                    Self::describe(self.target[s]),
+                )
+            })
+            .collect())
+    }
+}
+
 fn native_equivalent(model: &str, donor: &mut ResourceDb, target: &mut ResourceDb) -> Result<bool> {
     let root = format!("models/{model}.model/");
     if !target.is_file(&format!("{root}settings")) {
@@ -5543,6 +5712,7 @@ pub fn build(
         notes.push(format!("probe cubemaps: {} made, {clamped} texels above 0.26's range clamped", scene.generated_probes.len()));
     }
     let game_materials = crate::target_native_map::load_game_materials(&mut target)?;
+    let mut walker = WalkerBehaviours::new(&mut donor, &mut target)?;
     let mut converted_geometry = BTreeSet::new();
     let mut repaired_model_settings = BTreeSet::new();
     let mut vegetation_instances = BTreeMap::new();
@@ -5693,13 +5863,17 @@ pub fn build(
                 if m.source_build == SourceBuild::V046c2 {
                     unassigned_046(&mut c);
                 }
-                crate::target_native_map::remap_game_material_settings(
+                let donor_names = game_material_names_of(&c);
+                let resolved = crate::target_native_map::remap_game_material_settings(
                     &mut c,
                     path,
                     &game_materials,
                     &m.game_material_names,
                     None,
                 )?;
+                if let Port::Map(_) = &port {
+                    walker.check(&mut donor, model_root, &donor_names, &resolved)?;
+                }
             }
             if let Some(ConfigValue::Named(entries)) = c.named_mut("material_settings") {
                 for entry in entries {
@@ -5874,6 +6048,7 @@ pub fn build(
     if lod_switched > 0 {
         notes.push(format!("{lod_switched} imported models with LODs switch by distance {:?} m instead of projected size", m.lod_distances.unwrap()));
     }
+    notes.extend(walker.notes(&m.game_material_names)?);
     if halved > 0 {
         notes.push(format!("{halved} top mips dropped from imported textures above {:?} texels (per-suffix limits {:?}) for 0.26 memory budgets", m.max_texture_size, m.texture_limits));
     }
@@ -6627,6 +6802,47 @@ fn rewrite_scene(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_face_data_counts_its_faces_by_shading_group() {
+        let names = b"\x02\x00walker_col_s\0walker_col_walk_s\0";
+        let mut bytes = Vec::new();
+        bytes.extend(0x1bu32.to_le_bytes());
+        bytes.extend((names.len() as u32).to_le_bytes());
+        bytes.extend(names);
+        bytes.extend(0x1cu32.to_le_bytes());
+        bytes.extend(8u32.to_le_bytes());
+        for face in [0u16, 1, 0, 0] {
+            bytes.extend(face.to_le_bytes());
+        }
+        let counts = faces_by_group(&bytes);
+        assert_eq!(counts["walker_col_s"], 3);
+        assert_eq!(counts["walker_col_walk_s"], 1);
+    }
+
+    #[test]
+    fn a_donor_material_that_walks_otherwise_stops_the_build_and_a_mapped_one_is_noted() {
+        let names = |v: &[(&str, i32)]| v.iter().map(|(n, b)| (n.to_string(), *b)).collect::<BTreeMap<_, _>>();
+        let mut walker = WalkerBehaviours {
+            donor: names(&[("ground_not_walkable", 0), ("ground", 0)]),
+            target: names(&[("ground_not_walkable", 2), ("ground", 0)]),
+            pairs: BTreeMap::new(),
+            differing: BTreeMap::new(),
+        };
+        let kept = ("ground_not_walkable".to_string(), "ground_not_walkable".to_string());
+        walker.pairs.insert(kept.clone(), (1, 2300, 0));
+        walker.differing.insert(kept, "models/level/02/school_parts/school_p_02/school_p_02_indoor_5.model".into());
+        let error = walker.notes(&BTreeMap::new()).unwrap_err().to_string();
+        assert!(error.contains("ground_not_walkable (ground by slope in the donor) as ground_not_walkable (never ground in 0.26g)"), "{error}");
+
+        walker.differing.clear();
+        walker.pairs.clear();
+        walker.pairs.insert(("ground_not_walkable".into(), "ground".into()), (3, 2897, 0));
+        let mapping = BTreeMap::from([("ground_not_walkable".to_string(), "ground".to_string())]);
+        let notes = walker.notes(&mapping).unwrap();
+        assert_eq!(notes.len(), 1);
+        assert!(notes[0].contains("is ground (ground by slope), 0.26g's ground_not_walkable being never ground"), "{}", notes[0]);
+    }
 
     #[test]
     fn a_light_fades_out_in_play_only_farther_than_its_fade_from_the_box_around_every_spawn() {
