@@ -4990,7 +4990,11 @@ pub fn build(
     check_hash(donor_path, &m.donor_fingerprint)?;
     check_hash(target_path, &m.target_sha256)?;
     let mut donor = ResourceDb::open(donor_path)?;
-    let mut target = ResourceDb::open(target_path)?;
+    // The target through the vendored reader, as the 0.69d packs were built:
+    // it shows a hard link to a folder in 0.26g (alarm_red.model/collision)
+    // as a bare node, where skhid-srp's reader lists the folder's files and
+    // School would take 0.26g's own alarm_red. To be revisited for alarm_red.
+    let mut target = ResourceDb::open_split(&[target_path.to_path_buf()])?;
     let mut mode_sources = match &port {
         Port::Map(spec) if !spec.modes.is_empty() => Some(mode_sources(target_path, &spec.published_patches, published_patches)?),
         _ => {
