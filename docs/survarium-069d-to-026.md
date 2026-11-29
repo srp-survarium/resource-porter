@@ -720,3 +720,16 @@ radius nearest 0.69d for both of its settings is 0.5: 0.988, mean squared error 
 `ao_saturation` 1, `ao_radius` 0.5 (`later.rs` `AO_069D`); the build's note gives the template's
 fields and the donor's. The pattern stays the engine's at any strength: at 0.5 its contrast on a
 slanted floor is a third of School's template's (0.009 against 0.026).
+
+In the game (headless captures, 1280 x 720, the owner's settings: AO quality 1, shadow quality 1,
+SSDO on; the AO's own darkening as the frame at quality 1 over the frame at quality 0): School's
+corridor (`in_corridor_0_wall`) 0.148 of the light with School's template, 0.039 with the rule
+(native School at the same spot: 0.082); the 8-pixel grid's share of the frame's detail 8.87/1000,
+3.78 with the rule, 3.07 without occlusion (native School 8.51). Quality 2 and 3 (the stable-radius
+program) draw no grid (2.99) and 0.081 of the light, 0.040 with the rule. The temporal filter does
+not change the grid (it is fixed to the screen). Grass is the exception: every blade has other
+blades at another depth within any screen offset, so Cologne's shed grass loses 31 % of its light to
+the occlusion with the template's fields and 27 % with the rule (green 41.5 -> 28.7, 30.2), at
+quality 1 and 3 alike; 0.26g's apply pass multiplies every pixel's ambient light, grass included,
+and since #115 took 0.26g's translucency off, grass in shade has only that light. No field changes
+it; only another program could.
