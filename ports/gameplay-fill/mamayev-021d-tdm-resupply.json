@@ -1,0 +1,70 @@
+{
+  "name": "mamayev-021d TDM ammo resupply (native level_06 day_4's crates at its x/z on 0.21d's ground)",
+  "map_id": 153,
+  "template_project": "projects/level_06/day_4/client_project",
+  "template_sha256": "a510b35fe44c24a08c90d0036c52a83aa130dfa62ff63b9be6f618a8fb870af1",
+  "groups": [
+    {
+      "name": "team 0 ammo crate at native level_06 day_4's x/z, native heading, on 0.21d's ground and tilted to it",
+      "client_objects": [
+        "logic/vip/team_1/resupply/resupply_zone",
+        "logic/vip/team_1/resupply/resupply_collision",
+        "logic/vip/team_1/resupply/ammo_decal"
+      ],
+      "models": [
+        "item/quest/container_closed"
+      ],
+      "anchor": [
+        -7.01,
+        29.331,
+        97.235
+      ],
+      "radius": 1.5,
+      "team": 0,
+      "rename": {
+        "logic/vip/team_1/": "logic/fill/team1/"
+      },
+      "to": {
+        "position": [
+          -7.01,
+          21.986,
+          97.235
+        ],
+        "yaw": -0.0023,
+        "pitch": -0.0153,
+        "roll": -0.0134
+      }
+    },
+    {
+      "name": "team 1 ammo crate at native level_06 day_4's x/z, native heading, on 0.21d's ground and tilted to it",
+      "client_objects": [
+        "logic/vip/team_2/resupply/resupply_zone",
+        "logic/vip/team_2/resupply/resupply_collision",
+        "logic/vip/team_2/resupply/ammo_decal"
+      ],
+      "models": [
+        "item/quest/container_closed"
+      ],
+      "anchor": [
+        70.034,
+        29.305,
+        96.533
+      ],
+      "radius": 1.5,
+      "team": 1,
+      "rename": {
+        "logic/vip/team_2/": "logic/fill/team2/"
+      },
+      "to": {
+        "position": [
+          70.034,
+          22.028,
+          96.533
+        ],
+        "yaw": 0.0,
+        "pitch": 0.0001,
+        "roll": -0.0001
+      }
+    }
+  ]
+}
