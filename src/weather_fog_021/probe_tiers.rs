@@ -23,6 +23,10 @@
 //! `gradient_attenuation`, which the converter writes into the radius with the probe's tier) for
 //! 0.69d's local tier (layer 1) and its detail tier (layer 2), which patch 203 draws after the
 //! local one, over it. Patch 203 from then on draws with these; the first three stay as they were.
+//! From @28 they read the falloff as patch 203 sends it for each tiered pass, its code
+//! `shape + 4 gradient + 8 x 20 x power` as `light_range` and the side width as `inner_radius`:
+//! the engine adds a tie-breaker of 0 to 0.1 to every probe's radius, so the fraction the
+//! converter packs the code into does not reach a program through the radius (@25's way).
 use anyhow::{Context, Result, ensure};
 use serde_json::{Value, json};
 
