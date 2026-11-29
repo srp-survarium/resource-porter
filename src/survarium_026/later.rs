@@ -2869,60 +2869,108 @@ impl ProbeReflection {
 }
 
 /// 0.69d's probe tiers (`layer`, render properties +214h): it averages the probes of a tier by
-/// their weights, `sum(w L) / max(W, 1)`, and draws the tier below only where `1 - W` remains
-/// (`environment_probe_stage::execute` 0x20050B200). 0.26 lerps every probe over the ones before
-/// it; skhid's exe patch 203 draws the local tier as 0.69d does, for the probes this marks.
+/// their weights, `sum(w L) / max(W, 1)`, draws the detail tier (layer 2) first and each tier below
+/// only where `1 - W` of the ones above remains (`environment_probe_stage::execute` 0x20050B200;
+/// `compose_local_probe_lighting.ps` scales the local tier by `saturate(1 - W_detail)`). 0.26 lerps
+/// every probe over the ones before it; skhid's exe patch 203 draws the local tier and then the
+/// detail tier over it as 0.69d does, for the probes this marks.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum ProbeTier {
     /// Layer 0, and the map-wide sphere: 0.26's own draw.
     Global,
-    /// Layer 1: the radius below 0 marks it for patch 203 (`local_probe_radius`).
+    /// Layer 1 or 2: the radius below 0 marks it for patch 203 (`tiered_probe_radius`), with
+    /// its tier and its falloff.
+    Tiered { layer: TierLayer, falloff: ProbeFalloff },
+}
+
+/// A tiered probe's tier.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum TierLayer {
+    /// Layer 1, 0.69d's local tier.
     Local,
-    /// A probe patch 203's tier programs cannot draw: layer 2 (0.69d's detail tier, over the
-    /// local one) or a local one whose attenuation_power is not 1 (the programs draw 0.69d's
-    /// linear falloff). Drawn as every probe was before the tiers, unmarked.
-    Untiered,
+    /// Layer 2, 0.69d's detail tier, drawn after the local one and over it.
+    Detail,
+}
+
+/// A tiered probe's falloff as 0.69d's `environment_probe.ps` draws it: per axis `(1 - t)^power`
+/// over the side width, and with `gradient_attenuation` times `saturate(0.5 - 0.5 y)^power` along
+/// its local y (`cb4[1].w` the power, `cb4[2].w > 0.5` the gradient).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct ProbeFalloff {
+    /// `attenuation_power` in twentieths, 1 to 127 (0.05 to 6.35; 0.69d's default 1: 20;
+    /// Cologne's 0.1, School's 2 and 6).
+    twentieths: u8,
+    gradient: bool,
+}
+
+impl ProbeFalloff {
+    fn of(object: &ConfigValue, full_name: &str) -> Result<ProbeFalloff> {
+        let power = real(object, "attenuation_power").unwrap_or(1.0);
+        let twentieths = (power * 20.0).round();
+        ensure!(
+            (1.0..=127.0).contains(&twentieths) && (twentieths / 20.0 - power).abs() < 1e-4,
+            "{full_name}: attenuation_power {power}: patch 203's tier programs draw 0.05 to 6.35 in steps of 0.05"
+        );
+        Ok(ProbeFalloff { twentieths: twentieths as u8, gradient: matches!(object.named("gradient_attenuation"), Some(ConfigValue::Boolean(true))) })
+    }
 }
 
 impl ProbeTier {
     fn of(object: &ConfigValue, full_name: &str) -> Result<ProbeTier> {
-        match integer(object, "layer").unwrap_or(0) {
-            0 => Ok(ProbeTier::Global),
-            1 if real(object, "attenuation_power").unwrap_or(1.0) == 1.0 => Ok(ProbeTier::Local),
-            1 | 2 => Ok(ProbeTier::Untiered),
+        let layer = match integer(object, "layer").unwrap_or(0) {
+            0 => return Ok(ProbeTier::Global),
+            1 => TierLayer::Local,
+            2 => TierLayer::Detail,
             layer => bail!("{full_name}: probe layer {layer}: 0.69d has layers 0 to 2"),
-        }
+        };
+        Ok(ProbeTier::Tiered { layer, falloff: ProbeFalloff::of(object, full_name)? })
     }
 }
 
-/// A local probe's radius for patch 203: below 0 (the mark), its whole part's magnitude the shape
-/// the tier programs draw (1 a box, 2 a cylinder about local y in its circumscribed box), its
-/// fraction `0.25 + 0.5 / (1 + R)` of the sort radius `R`, so the sort (largest first) and the
-/// forward models' choice (the smallest radius whose box holds them) keep 0.26's order among
-/// local probes. The exe reads only the sign; the programs read the shape from `light_range`
-/// (0.98 radius) and the side width from `inner_radius` (radius - side width - 0.05).
-fn local_probe_radius(volume: &Volume) -> Result<f32> {
+/// A detail probe's radius is below this: the sort (largest first) puts the detail tier after
+/// the local one, and patch 203 tells them apart by it (`probe_tiers.rs` `DETAIL_RADIUS`).
+const DETAIL_RADIUS: f32 = -1024.0;
+
+/// A tiered probe's radius for patch 203: below 0 (the mark),
+/// `-(1024 detail + 1 + K + (c + 0.5) / 1024)` with `K = floor(511 / (1 + R))` of the sort radius
+/// `R`, so the sort (largest first) and the forward models' choice (the smallest radius whose box
+/// holds them) keep 0.26's order in a tier, and `c = shape + 4 gradient + 8 twentieths`, the
+/// shape (0 a box, 1 a cylinder about local y, 2 a sphere, each drawn on the box around it) and
+/// the falloff the `environment_probe_tier_falloff_*` programs draw. The engine adds a tie-breaker
+/// of 0 to 0.1 to every probe's radius (a hash of its address, the render probe's +380h), so the
+/// fraction does not reach a program through `light_range`: patch 203 reads the radius with the
+/// tie taken off, parses `c` and sends it as `light_range`, the side width as `inner_radius`
+/// (three-maps-021-lighting@28). The sort and the tiers read only the sign and whether it is below
+/// `DETAIL_RADIUS` (the tie keeps both).
+fn tiered_probe_radius(volume: &Volume, layer: TierLayer, falloff: ProbeFalloff) -> Result<f32> {
     let shape = match volume.shape {
-        Shape::Box { .. } => 1.0,
-        Shape::Cylinder { .. } => 2.0,
-        Shape::Sphere { .. } => bail!("a local sphere probe: patch 203's tier programs draw boxes and cylinders"),
+        Shape::Box { .. } => 0,
+        Shape::Cylinder { .. } => 1,
+        Shape::Sphere { .. } => 2,
     };
-    Ok(-(shape + 0.25 + 0.5 / (1.0 + volume.sort_radius())))
+    ensure!(falloff.twentieths <= 127, "attenuation_power above 6.35");
+    let code = shape + 4 * u32::from(falloff.gradient) + 8 * u32::from(falloff.twentieths);
+    let rank = (511.0 / (1.0 + volume.sort_radius())).floor();
+    let base = match layer {
+        TierLayer::Local => 0.0,
+        TierLayer::Detail => -DETAIL_RADIUS,
+    };
+    Ok(-(base + 1.0 + rank + (code as f32 + 0.5) / 1024.0))
 }
 
-/// Put a 0.69d local probe on `volume` for patch 203: a box (a cylinder's circumscribed one, the
-/// programs cut the cylinder out of it), the marked radius, no smart attenuation (the four box
+/// Put a 0.69d tiered probe on `volume` for patch 203: a box (a cylinder's or a sphere's
+/// circumscribed one, the programs cut the shape out of it), the marked radius, no smart attenuation (the four box
 /// effects without it are the ones with tier techniques).
-fn place_local_probe(native: &mut ConfigValue, volume: &Volume, full_name: &str) -> Result<()> {
+fn place_tiered_probe(native: &mut ConfigValue, volume: &Volume, full_name: &str, layer: TierLayer, falloff: ProbeFalloff) -> Result<()> {
     place_volume(native, volume, full_name)?;
     let scale = match volume.shape {
         Shape::Box { half } => half,
         Shape::Cylinder { radius, half_height } => [radius, half_height, radius],
-        Shape::Sphere { .. } => bail!("{full_name}: a local sphere probe"),
+        Shape::Sphere { radius } => [radius; 3],
     };
     native.set_path("geometry", ConfigValue::Integer(1))?;
     native.set_path("scale", ConfigValue::Float3(scale))?;
-    native.set_path("radius", ConfigValue::Float(local_probe_radius(volume).with_context(|| full_name.to_owned())?))?;
+    native.set_path("radius", ConfigValue::Float(tiered_probe_radius(volume, layer, falloff).with_context(|| full_name.to_owned())?))?;
     native.set_path("smart_attenuation", ConfigValue::Boolean(false))?;
     Ok(())
 }
@@ -3843,8 +3891,8 @@ pub fn convert_scene(
             for v in &lit.volumes {
                 let mut p = global.clone();
                 match v.tier {
-                    ProbeTier::Global | ProbeTier::Untiered => place_volume(&mut p, &v.volume, &v.full_name)?,
-                    ProbeTier::Local => place_local_probe(&mut p, &v.volume, &v.full_name)?,
+                    ProbeTier::Global => place_volume(&mut p, &v.volume, &v.full_name)?,
+                    ProbeTier::Tiered { layer, falloff } => place_tiered_probe(&mut p, &v.volume, &v.full_name, layer, falloff)?,
                 }
                 set_probe_texture(&mut p, &v.texture)?;
                 p.set_path("diffuse_multiplier", ConfigValue::Float(1.0))?;
@@ -3853,13 +3901,16 @@ pub fn convert_scene(
                 count("environment_probe");
                 generated_probes.push(GeneratedProbe { full_name: v.full_name.clone(), texture: v.texture.clone(), probe: v.probe.clone(), scale });
             }
-            let locals = lit.volumes.iter().filter(|v| v.tier == ProbeTier::Local).count();
-            let untiered: Vec<&str> = lit.volumes.iter().filter(|v| v.tier == ProbeTier::Untiered).map(|v| v.full_name.as_str()).collect();
+            let tiered = |want: TierLayer| lit.volumes.iter().filter(move |v| matches!(v.tier, ProbeTier::Tiered { layer, .. } if layer == want));
+            let (locals, details) = (tiered(TierLayer::Local).count(), tiered(TierLayer::Detail).count());
+            let shaped = |what: &dyn Fn(&LitVolume) -> bool| lit.volumes.iter().filter(|v| matches!(v.tier, ProbeTier::Tiered { .. }) && what(v)).count();
             notes.push(format!(
-                "probe tiers: {locals} local probes (0.69d layer 1, {} of them cylinders) marked by a radius below 0 for skhid's exe patch 203 (0.69d's averaged local tier; needs it and three-maps-021-lighting's environment_probe_tier_* programs), {} unmarked as before (layer 2, or layer 1 with an attenuation_power other than 1: the tier programs draw neither) {untiered:?}, {} global",
-                lit.volumes.iter().filter(|v| v.tier == ProbeTier::Local && matches!(v.volume.shape, Shape::Cylinder { .. })).count(),
-                untiered.len(),
-                lit.volumes.len() - locals - untiered.len()
+                "probe tiers: {locals} local probes (0.69d layer 1) and {details} detail probes (layer 2, drawn over the local tier) marked by a radius below 0 for skhid's exe patch 203 with their falloff ({} cylinders, {} spheres, {} with gradient_attenuation, {} with an attenuation_power other than 1; needs it and three-maps-021-lighting's environment_probe_tier_falloff_* programs), {} global",
+                shaped(&|v| matches!(v.volume.shape, Shape::Cylinder { .. })),
+                shaped(&|v| matches!(v.volume.shape, Shape::Sphere { .. })),
+                shaped(&|v| matches!(v.tier, ProbeTier::Tiered { falloff, .. } if falloff.gradient)),
+                shaped(&|v| matches!(v.tier, ProbeTier::Tiered { falloff, .. } if falloff.twentieths != 20)),
+                lit.volumes.len() - locals - details
             ));
             let ambient_template = first_template(template, "ambient_light")?;
             for (full_name, light) in &lit.lights {
@@ -8134,19 +8185,66 @@ mod probe_tier_tests {
         Volume { centre: [0.0; 3], rotation: [0.0; 3], shape: Shape::Box { half }, side_width: 0.3 }
     }
 
+    const PLAIN: ProbeFalloff = ProbeFalloff { twentieths: 20, gradient: false };
+
+    /// What patch 203 reads back: the render probe holds the radius plus a tie-breaker of 0 to
+    /// 0.1 (f32, set_properties), the patch takes the tie off and the code from the fraction
+    /// (skhid `probe_tiers.rs` `Falloff::of_radius`) and sends it to the programs.
+    fn decoded(radius: f32, tie: f32) -> (u32, bool, f32) {
+        let held = radius + tie;
+        let units = -(f64::from(held) - f64::from(tie)) * 1024.0;
+        let code = (units as u32) % 1024;
+        (code % 4, (code / 4) % 2 == 1, (code / 8) as f32 * 0.05)
+    }
+
     #[test]
-    fn a_local_probes_radius_marks_it_and_keeps_the_order() {
-        let small = local_probe_radius(&boxed([1.0, 1.0, 1.0])).unwrap();
-        let large = local_probe_radius(&boxed([4.0, 3.0, 5.0])).unwrap();
-        let cylinder = local_probe_radius(&Volume { shape: Shape::Cylinder { radius: 2.0, half_height: 2.6 }, ..boxed([1.0; 3]) }).unwrap();
-        assert!(small < 0.0 && large < 0.0 && cylinder < 0.0);
-        // largest first, as 0.26 sorts; the shape the programs read from the whole part
+    fn a_tiered_probes_radius_marks_it_its_tier_and_falloff_and_keeps_the_order() {
+        let small = tiered_probe_radius(&boxed([1.0, 1.0, 1.0]), TierLayer::Local, PLAIN).unwrap();
+        let large = tiered_probe_radius(&boxed([4.0, 3.0, 5.0]), TierLayer::Local, PLAIN).unwrap();
+        let cylinder = Volume { shape: Shape::Cylinder { radius: 2.0, half_height: 2.6 }, ..boxed([1.0; 3]) };
+        assert!(small < 0.0 && large < 0.0);
+        // largest first, as 0.26 sorts; every detail probe after every local one
         assert!(large > small);
-        assert_eq!((-small).floor(), 1.0);
-        assert_eq!((-large).floor(), 1.0);
-        assert_eq!((-cylinder).floor(), 2.0);
-        let f = -small - 1.0;
-        assert!(f > 0.25 && f < 0.75);
-        assert!(local_probe_radius(&Volume { shape: Shape::Sphere { radius: 3.0 }, ..boxed([1.0; 3]) }).is_err());
+        let tiny_detail = tiered_probe_radius(&boxed([0.01; 3]), TierLayer::Detail, ProbeFalloff { twentieths: 127, gradient: true }).unwrap();
+        let huge_detail = tiered_probe_radius(&boxed([500.0; 3]), TierLayer::Detail, PLAIN).unwrap();
+        let tiny_local = tiered_probe_radius(&boxed([0.01; 3]), TierLayer::Local, ProbeFalloff { twentieths: 127, gradient: true }).unwrap();
+        assert!(huge_detail <= DETAIL_RADIUS && tiny_detail < huge_detail);
+        assert!(tiny_local > DETAIL_RADIUS);
+        // the programs read the shape, the gradient and the power back, whatever the size
+        let sphere = Volume { shape: Shape::Sphere { radius: 6.147 }, ..boxed([1.0; 3]) };
+        for (volume, layer) in [(boxed([0.01; 3]), TierLayer::Detail), (boxed([3.0; 3]), TierLayer::Local), (cylinder, TierLayer::Detail), (sphere, TierLayer::Local), (boxed([90.0; 3]), TierLayer::Local)] {
+            for twentieths in [1u8, 2, 20, 40, 120, 127] {
+                for gradient in [false, true] {
+                    let r = tiered_probe_radius(&volume, layer, ProbeFalloff { twentieths, gradient }).unwrap();
+                    let shape = match volume.shape {
+                        Shape::Box { .. } => 0,
+                        Shape::Cylinder { .. } => 1,
+                        Shape::Sphere { .. } => 2,
+                    };
+                    for tie in [0.0, 0.0326, 0.0999] {
+                        assert_eq!(decoded(r, tie), (shape, gradient, f32::from(twentieths) as f32 * 0.05), "{r} {tie}");
+                    }
+                }
+            }
+        }
+        assert!(tiered_probe_radius(&boxed([1.0; 3]), TierLayer::Local, ProbeFalloff { twentieths: 128, gradient: false }).is_err());
+    }
+
+    #[test]
+    fn a_probes_tier_and_falloff_are_its_layer_attenuation_power_and_gradient() {
+        let probe = |fields: Vec<(&str, ConfigValue)>| ConfigValue::Named(fields.into_iter().map(|(name, value)| NamedValue { name: name.into(), value }).collect());
+        assert_eq!(ProbeTier::of(&probe(vec![("layer", ConfigValue::Integer(0))]), "g").unwrap(), ProbeTier::Global);
+        assert_eq!(ProbeTier::of(&probe(vec![("layer", ConfigValue::Integer(1))]), "l").unwrap(), ProbeTier::Tiered { layer: TierLayer::Local, falloff: PLAIN });
+        // School's insidefloor2_3(7)
+        let detail = probe(vec![("layer", ConfigValue::Integer(2)), ("attenuation_power", ConfigValue::Integer(1)), ("gradient_attenuation", ConfigValue::Boolean(true))]);
+        assert_eq!(ProbeTier::of(&detail, "d").unwrap(), ProbeTier::Tiered { layer: TierLayer::Detail, falloff: ProbeFalloff { twentieths: 20, gradient: true } });
+        let six = probe(vec![("layer", ConfigValue::Integer(1)), ("attenuation_power", ConfigValue::Integer(6))]);
+        assert_eq!(ProbeTier::of(&six, "s").unwrap(), ProbeTier::Tiered { layer: TierLayer::Local, falloff: ProbeFalloff { twentieths: 120, gradient: false } });
+        // Cologne's 0.1
+        let tenth = probe(vec![("layer", ConfigValue::Integer(1)), ("attenuation_power", ConfigValue::Float(0.1))]);
+        assert_eq!(ProbeTier::of(&tenth, "t").unwrap(), ProbeTier::Tiered { layer: TierLayer::Local, falloff: ProbeFalloff { twentieths: 2, gradient: false } });
+        assert!(ProbeTier::of(&probe(vec![("layer", ConfigValue::Integer(1)), ("attenuation_power", ConfigValue::Float(0.33))]), "o").is_err());
+        assert!(ProbeTier::of(&probe(vec![("layer", ConfigValue::Integer(1)), ("attenuation_power", ConfigValue::Float(6.4))]), "o").is_err());
+        assert!(ProbeTier::of(&probe(vec![("layer", ConfigValue::Integer(3))]), "x").is_err());
     }
 }
