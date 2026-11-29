@@ -561,7 +561,7 @@ the formulas come from both builds' shader disassembly):
   of dark colours is off. The grading texture includes 0.69d's white balance (`WhiteBalance`): every 0.69d
   day map balances 6500 K with a tint of -0.07 to -0.1, which turns its light a little green
   (grey to 0.95 1.02 0.97 at Cologne's -0.07, 0.93 1.03 0.95 at School's -0.1); left out until
-  cologne-069d@4, every port was less green than 0.69d (frame r/g over the kept poses, 0.69d = 1:
+  cologne-069d@4 and school-069d@10, every port was less green than 0.69d (frame r/g over the kept poses, 0.69d = 1:
   School 1.041 -> 0.981, Cologne 1.046 -> 1.014). The bloom is the donor's `bloom_intensity`, not the template's:
   0.26g lerps the frame toward its bloom (`bloom_combine`, six blur levels picked by the lens
   dirt texture where the environment names one) by it, 0.69d adds that share of a bloom of the
