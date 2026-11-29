@@ -40,6 +40,46 @@ pub const EYE_ADAPTATION_PATH: &str =
     "shaders/sm_4_0/eye_adaptation.ps/___________________________________________________________________";
 const EYE_ADAPTATION_HASH: &str = "bba7948914bcc1645c40eb4d94674ea57ddad38fa3f8951a1d0000406af96235";
 
+/// The mean metered at 0.69d's floor of the moment into r2.y, from the three means the
+/// metering programs give in r0.xyz (`metering::pixel_floors`: at the floors of the range's
+/// floor, middle and ceiling) and the last adapted mean `p` in r2.x. 0.69d meters a frame
+/// pre-exposed with the last frame's exposure, which is `p`'s: its floor is that of `p`.
+/// With `t = log2(p / floor) / log2(sqrt(ceiling / floor))` (0 to 2) the logarithm of the
+/// mean is interpolated linearly in the logarithm of the floor between the two knots round
+/// it (r3, r4 scratch):
+///
+/// ```text
+/// log r4.x, r2.x
+/// mad r4.x, r4.x, l(1 / h), l(-log2(floor) / h)       t; h = log2(sqrt(ceiling / floor))
+/// mov_sat r4.y, r4.x                                  between the first two knots
+/// add_sat r4.z, r4.x, l(-1)                           between the last two
+/// log r3.xyz, r0.xyzx
+/// add r3.w, r3.y, -r3.x
+/// add r3.z, r3.z, -r3.y
+/// mad r3.x, r4.y, r3.w, r3.x
+/// mad r3.x, r4.z, r3.z, r3.x
+/// exp r2.y, r3.x
+/// ```
+///
+/// A fixed exposure (floor = ceiling) has one knot: `1 / h` is 0 there.
+fn metered_at_floor(p: &AdaptationProfile) -> [Vec<u32>; 10] {
+    let bits = |v: f32| v.to_bits();
+    let h = 0.5 * (p.ceiling / p.floor).log2();
+    let inv = if h > 0.0 { 1.0 / h } else { 0.0 };
+    [
+        vec![0x0500002f, 0x00100012, 4, 0x0010000a, 2],
+        vec![0x09000032, 0x00100012, 4, 0x0010000a, 4, 0x00004001, bits(inv), 0x00004001, bits(-p.floor.log2() * inv)],
+        vec![0x05002036, 0x00100022, 4, 0x0010000a, 4],
+        vec![0x07002000, 0x00100042, 4, 0x0010000a, 4, 0x00004001, bits(-1.0)],
+        vec![0x0500002f, 0x00100072, 3, 0x00100246, 0],
+        vec![0x08000000, 0x00100082, 3, 0x0010001a, 3, 0x8010000a, 0x41, 3],
+        vec![0x08000000, 0x00100042, 3, 0x0010002a, 3, 0x8010001a, 0x41, 3],
+        vec![0x09000032, 0x00100012, 3, 0x0010001a, 4, 0x0010003a, 3, 0x0010000a, 3],
+        vec![0x09000032, 0x00100012, 3, 0x0010002a, 4, 0x0010002a, 3, 0x0010000a, 3],
+        vec![0x05000019, 0x00100022, 2, 0x0010000a, 3],
+    ]
+}
+
 /// A 0.69d scene's eye adaptation: its exposure profile's marker and range, and the
 /// environment's two times (seconds).
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -108,7 +148,7 @@ fn adapt(ops: &[Vec<u32>], slot: u32, profiles: &[AdaptationProfile]) -> Result<
     let bits = |v: f32| v.to_bits();
     let mut out = ops[..6].to_vec();
     out.push(vec![0x04000059, 0x00208e46, slot, 19]); // static_globals
-    out.push(vec![0x02000068, 4]);
+    out.push(vec![0x02000068, 5]);
     // The two samples; each profile's exposure into r3.x while r0 and r1 still hold them.
     out.extend_from_slice(&ops[7..9]);
     for p in profiles {
@@ -117,10 +157,14 @@ fn adapt(ops: &[Vec<u32>], slot: u32, profiles: &[AdaptationProfile]) -> Result<
             // eq r2.x, cbS[18].w, l(marker); if_nz r2.x
             vec![0x08000018, 0x00100012, 2, 0x0020803a, slot, 18, 0x00004001, bits(p.marker)],
             vec![0x0304001f, 0x0010000a, 2],
-            // p = clamp(previous, floor, ceiling) in r2.x, c = clamp(metered, ...) in r2.y
+            // p = clamp(previous, floor, ceiling) in r2.x
             vec![0x07000034, 0x00100012, 2, 0x0010000a, 1, 0x00004001, bits(p.floor)],
             vec![0x07000033, 0x00100012, 2, 0x0010000a, 2, 0x00004001, bits(p.ceiling)],
-            vec![0x07000034, 0x00100022, 2, 0x0010000a, 0, 0x00004001, bits(p.floor)],
+        ]);
+        out.extend(metered_at_floor(p));
+        out.extend([
+            // c = clamp(the mean at 0.69d's floor, floor, ceiling) in r2.y
+            vec![0x07000034, 0x00100022, 2, 0x0010001a, 2, 0x00004001, bits(p.floor)],
             vec![0x07000033, 0x00100022, 2, 0x0010001a, 2, 0x00004001, bits(p.ceiling)],
             // brighter: lt r2.z, p, c; the rate -log2(e) / T by it; times dt; e = 2^(.)
             vec![0x07000031, 0x00100042, 2, 0x0010000a, 2, 0x0010001a, 2],
@@ -205,7 +249,7 @@ mod tests {
     /// registers. `metered` and `previous` are what the two samples return (in that order),
     /// `factor` is cb0[0].x and `marker` cb[slot][18].w.
     fn run(ops: &[Vec<u32>], metered: [f32; 4], previous: [f32; 4], factor: f32, marker: f32) -> [f32; 4] {
-        let mut temps = [[0f32; 4]; 4];
+        let mut temps = [[0f32; 4]; 5];
         let mut output = [f32::NAN; 4];
         let mut texels = [metered, previous].into_iter();
         let mut blocks: Vec<bool> = Vec::new();
@@ -276,6 +320,7 @@ mod tests {
                     blocks.push(source(0)[0].to_bits() != 0);
                     continue;
                 }
+                47 => source(1).map(f32::log2),
                 49 => std::array::from_fn(|i| bits(source(1)[i] < source(2)[i])),
                 50 => std::array::from_fn(|i| source(1)[i] * source(2)[i] + source(3)[i]),
                 51 => std::array::from_fn(|i| source(1)[i].min(source(2)[i])),
@@ -287,6 +332,8 @@ mod tests {
                 69 => texels.next().unwrap(),
                 other => panic!("instruction {other} is not in these programs"),
             };
+            // _sat
+            let result = if op[0] & 0x2000 != 0 { result.map(|v| v.clamp(0.0, 1.0)) } else { result };
             let (kind, register, mask, _) = operands[0];
             let target = if kind == 2 { &mut output } else { &mut temps[register as usize] };
             for i in 0..4 {
@@ -325,7 +372,7 @@ mod tests {
             let adapted = adapt(&native, 1, profiles).unwrap();
             assert_eq!(adapted[..6], native[..6]);
             assert_eq!(adapted[6], [0x04000059, 0x00208e46, 1, 19]);
-            assert_eq!(adapted[7], [0x02000068, 4]);
+            assert_eq!(adapted[7], [0x02000068, 5]);
             assert_eq!(adapted[8..10], native[7..9]);
             let tail = adapted.len() - 1 - 4 * profiles.len();
             assert_eq!(adapted[tail - 4..tail], native[9..13]);
@@ -355,7 +402,7 @@ mod tests {
     fn adapted(ops: &[Vec<u32>], from: f32, to: f32, seconds: f32, fps: f32, marker: f32) -> f32 {
         let mut l = from;
         for _ in 0..(seconds * fps).round() as usize {
-            l = run(ops, [to, 0.0, 0.0, 0.0], [l, 0.0, 0.0, 1.0], 1.0 / fps, marker)[0];
+            l = run(ops, [to, to, to, 0.0], [l, 0.0, 0.0, 1.0], 1.0 / fps, marker)[0];
         }
         l
     }
@@ -389,5 +436,40 @@ mod tests {
         for (to, settled) in [(0.01, 0.01), (0.0001, p.floor), (3.0, p.ceiling)] {
             assert!((adapted(&ops, 0.02, to, 20.0, 60.0, 33008.0) / settled - 1.0).abs() < 1e-4, "{to}");
         }
+    }
+
+    /// The metered mean at 0.69d's floor of the moment, as `metered_at_floor` computes it
+    /// (the last adapted mean `p` and the three means of the metering programs), settled.
+    fn settled_at_floor(ops: &[Vec<u32>], metered: [f32; 3], p: f32) -> f32 {
+        // A settled step: dt 0 leaves the exposure where it was, so feed a long step
+        // instead and read the clamped target back.
+        run(ops, [metered[0], metered[1], metered[2], 0.0], [p, 0.0, 0.0, 1.0], 1000.0, 33008.0)[0]
+    }
+
+    #[test]
+    fn the_metered_mean_is_taken_at_the_floor_of_the_last_exposure() {
+        let ops = adapt(&native(), 1, &[COLOGNE]).unwrap();
+        let p = COLOGNE;
+        let mid = (p.floor * p.ceiling).sqrt();
+        // Three means a decade apart (the darkest points at the three floors): at an
+        // exposure at the range's floor, middle and ceiling the mean is that knot's.
+        let metered = [0.002, 0.02, 0.09];
+        for (last, want) in [(p.floor, metered[0]), (mid, metered[1]), (p.ceiling, metered[2])] {
+            let got = settled_at_floor(&ops, metered, last);
+            assert!((got / want - 1.0).abs() < 1e-4, "{last}: {got} for {want}");
+        }
+        // Between knots, linear in the logarithms: a quarter of the way up the range is
+        // half way between the first two knots.
+        let quarter = p.floor * (p.ceiling / p.floor).powf(0.25);
+        let got = settled_at_floor(&ops, metered, quarter);
+        assert!((got / (metered[0] * metered[1]).sqrt() - 1.0).abs() < 1e-4, "{got}");
+        // Outside the range the exposure is the range's end, and so is the floor.
+        assert!((settled_at_floor(&ops, metered, 1e-6) / metered[0] - 1.0).abs() < 1e-4);
+        assert!((settled_at_floor(&ops, metered, 5.0) / metered[2].min(p.ceiling) - 1.0).abs() < 1e-4);
+        // A fixed exposure (floor = ceiling) has one knot.
+        let fixed = AdaptationProfile { marker: 33100.0, floor: 0.104167, ceiling: 0.104167, light_time: 0.1, dark_time: 1.0 };
+        let ops = adapt(&native(), 1, &[fixed]).unwrap();
+        let got = run(&ops, [0.05, 0.06, 0.07, 0.0], [0.104167, 0.0, 0.0, 1.0], 1000.0, 33100.0)[0];
+        assert!((got / 0.104167 - 1.0).abs() < 1e-4 && got.is_finite());
     }
 }
