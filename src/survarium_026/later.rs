@@ -2586,6 +2586,16 @@ fn real(object: &ConfigValue, field: &str) -> Option<f32> {
     }
 }
 
+/// A particle that is a part of a composite object (`__type` "subobject"): 0.69d's project
+/// writes every such part disabled (School: its 1894, the two bonfires' flames among the random
+/// anomalies' zones and cores), and 0.69d draws the particle all the same (School's fireplaces
+/// burn in the reference rig, `environment_and_lights/bonefire_01_with_fire/bonfire/bonfire`).
+/// The other parts (an anomaly's damage zones, collision, core, artefact container) are the
+/// random anomalies', switched on by its logic, and stay out.
+fn composite_particle(object: &ConfigValue) -> bool {
+    kind(object) == "particle" && string(object, "__type") == Some("subobject")
+}
+
 fn kind(object: &ConfigValue) -> &str {
     string(object, "game_object_type").unwrap_or("")
 }
@@ -3798,7 +3808,7 @@ pub fn convert_scene(
     for object in donor_objects {
         let t = kind(object);
         let full_name = string(object, "full_name").unwrap_or("").to_owned();
-        if matches!(object.named("is_enabled"), Some(ConfigValue::Boolean(false))) {
+        if matches!(object.named("is_enabled"), Some(ConfigValue::Boolean(false))) && !composite_particle(object) {
             *dropped.entry(format!("{t} (disabled)")).or_default() += 1;
             continue;
         }
@@ -7198,6 +7208,9 @@ mod tests {
             sound("scapes/a", 1.0),
             sound("scapes/nowhere", 2.0),
             with(tf([3.0, 0.0, 0.0]), vec![("game_object_type", text("particle")), ("full_name", text("fx/fly")), ("particle_name", text("fx/environment/fly"))]),
+            // a composite's flame, written disabled as 0.69d writes every part, and a particle switched off
+            with(tf([4.0, 0.0, 0.0]), vec![("game_object_type", text("particle")), ("full_name", text("fire/bonfire/bonfire")), ("particle_name", text("fx/environment/fly")), ("__type", text("subobject")), ("is_enabled", ConfigValue::Boolean(false))]),
+            with(tf([5.0, 0.0, 0.0]), vec![("game_object_type", text("particle")), ("full_name", text("fx/off")), ("particle_name", text("fx/environment/fly")), ("is_enabled", ConfigValue::Boolean(false))]),
         ]);
         let particles = BTreeMap::from([("fx/environment/fly".to_owned(), "fx/environment/fly".to_owned())]);
         // The collection the donor's emitters play (258) is supplied; a single of the name would not be.
@@ -7213,8 +7226,9 @@ mod tests {
         assert!(sounds[0].named("fade_in_time").is_none(), "only fields 0.26's emitter has");
         assert_eq!(scene.sounds, playable);
         assert!(scene.notes.iter().any(|n| n.contains("object_sound scapes/nowhere")), "{:?}", scene.notes);
-        let particle = objects.iter().find(|o| kind(o) == "particle").unwrap();
-        assert_eq!(string(particle, "lib_name"), Some("fx/environment/fly"));
+        let particles: Vec<_> = objects.iter().filter(|o| kind(o) == "particle").collect();
+        assert_eq!(particles.iter().map(|p| float3(p, "position").unwrap()[0]).collect::<Vec<_>>(), [3.0, 4.0], "the composite's flame drawn, the particle switched off not");
+        assert_eq!(string(particles[0], "lib_name"), Some("fx/environment/fly"));
         // Without the donor's sounds (a manifest that takes a native map's) none is made.
         let scene = convert_scene(&donor, &template, &Port::Map(spec), true, &BTreeMap::new(), None).unwrap();
         assert!(!array(scene.project.named("client_objects").unwrap()).unwrap().iter().any(|o| matches!(kind(o), "object_sound" | "particle")));
