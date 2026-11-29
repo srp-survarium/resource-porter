@@ -2681,6 +2681,16 @@ fn real(object: &ConfigValue, field: &str) -> Option<f32> {
     }
 }
 
+/// A particle that is a part of a composite object (`__type` "subobject"): 0.69d's project
+/// writes every such part disabled (School: its 1894, the two bonfires' flames among the random
+/// anomalies' zones and cores), and 0.69d draws the particle all the same (School's fireplaces
+/// burn in the reference rig, `environment_and_lights/bonefire_01_with_fire/bonfire/bonfire`).
+/// The other parts (an anomaly's damage zones, collision, core, artefact container) are the
+/// random anomalies', switched on by its logic, and stay out.
+fn composite_particle(object: &ConfigValue) -> bool {
+    kind(object) == "particle" && string(object, "__type") == Some("subobject")
+}
+
 fn kind(object: &ConfigValue) -> &str {
     string(object, "game_object_type").unwrap_or("")
 }
@@ -3208,7 +3218,8 @@ fn packed_colour(rgb: [f32; 3]) -> i32 {
 }
 
 /// The form an emitter plays its sound in, which its `resource_id` names
-/// (the resource class: 256 a single sound, 258 a sound collection). The
+/// (the resource class: 256 a single sound, 257 a composite sound, 258 a
+/// sound collection). The
 /// game asks for that form under the sound's name, so the port must supply
 /// that form: a collection id over a name 0.26 has only as a single sound
 /// finds no collection config, and the collection cook reads the null config
@@ -3216,10 +3227,14 @@ fn packed_colour(rgb: [f32; 3]) -> i32 {
 /// (v0.69) crashed so as its level started: 0.69d has `creaking_floor` and
 /// `door_closed` both as a single sound and as a collection of it (its
 /// emitters play the collection: the sound four times, a few seconds apart),
-/// and the port imported the single only.
+/// and the port imported the single only. A composite plays its items
+/// (singles and collections, each with its own distances) at once: School's
+/// two fireplaces play `scapes/lobby/fire` so in both builds (0.26's native
+/// School too), and the port left them silent until the form was known.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
 pub enum SoundForm {
     Single,
+    Composite,
     Collection,
 }
 
@@ -3228,6 +3243,17 @@ impl SoundForm {
     pub fn of_emitter(object: &ConfigValue) -> Option<Self> {
         match integer(object, "resource_id")? {
             256 => Some(Self::Single),
+            257 => Some(Self::Composite),
+            258 => Some(Self::Collection),
+            _ => None,
+        }
+    }
+
+    /// The form of a composite's or a collection's item (its `resource_type`).
+    fn of_item(item: &ConfigValue) -> Option<Self> {
+        match integer(item, "resource_type").unwrap_or(256) {
+            256 => Some(Self::Single),
+            257 => Some(Self::Composite),
             258 => Some(Self::Collection),
             _ => None,
         }
@@ -3237,6 +3263,7 @@ impl SoundForm {
     fn config(self, name: &str) -> String {
         match self {
             Self::Single => format!("sounds/single/{name}.raw_options"),
+            Self::Composite => format!("sounds/composite/{name}.composite_sound"),
             Self::Collection => format!("sounds/collections/{name}.sound_collection"),
         }
     }
@@ -3268,6 +3295,29 @@ impl SoundFiles {
                 let prefix = format!("sounds/single/{name}.");
                 let files: Vec<String> = donor.paths_with_prefix(&prefix).filter(|p| donor.is_file(p)).map(str::to_owned).collect();
                 Ok(files.iter().any(|p| p.ends_with(".raw_options")).then_some(Self::Imported(files)))
+            }
+            SoundForm::Composite => {
+                // Its config (the same fields in both builds) and each item in its own form.
+                let path = form.config(name);
+                if !donor.is_file(&path) {
+                    return Ok(None);
+                }
+                let composite = cfg(donor, &path)?;
+                let items = composite
+                    .named("composite_sound")
+                    .and_then(|c| c.named("sound_items"))
+                    .with_context(|| format!("{path}: no composite_sound/sound_items"))?;
+                let mut files = vec![path.clone()];
+                for item in array(items)? {
+                    let item_name = string(item, "filename").with_context(|| format!("{path}: an item without a filename"))?;
+                    let Some(item_form) = SoundForm::of_item(item) else { return Ok(None) };
+                    match Self::find(donor, target, item_name, item_form)? {
+                        Some(Self::Native) => {}
+                        Some(Self::Imported(more)) => files.extend(more.into_iter().filter(|f| !files.contains(f)).collect::<Vec<_>>()),
+                        None => return Ok(None),
+                    }
+                }
+                Ok(Some(Self::Imported(files)))
             }
             SoundForm::Collection => {
                 let path = form.config(name);
@@ -3940,7 +3990,7 @@ pub fn convert_scene(
     for object in donor_objects {
         let t = kind(object);
         let full_name = string(object, "full_name").unwrap_or("").to_owned();
-        if matches!(object.named("is_enabled"), Some(ConfigValue::Boolean(false))) {
+        if matches!(object.named("is_enabled"), Some(ConfigValue::Boolean(false))) && !composite_particle(object) {
             *dropped.entry(format!("{t} (disabled)")).or_default() += 1;
             continue;
         }
@@ -7635,6 +7685,9 @@ mod tests {
             sound("scapes/a", 1.0),
             sound("scapes/nowhere", 2.0),
             with(tf([3.0, 0.0, 0.0]), vec![("game_object_type", text("particle")), ("full_name", text("fx/fly")), ("particle_name", text("fx/environment/fly"))]),
+            // a composite's flame, written disabled as 0.69d writes every part, and a particle switched off
+            with(tf([4.0, 0.0, 0.0]), vec![("game_object_type", text("particle")), ("full_name", text("fire/bonfire/bonfire")), ("particle_name", text("fx/environment/fly")), ("__type", text("subobject")), ("is_enabled", ConfigValue::Boolean(false))]),
+            with(tf([5.0, 0.0, 0.0]), vec![("game_object_type", text("particle")), ("full_name", text("fx/off")), ("particle_name", text("fx/environment/fly")), ("is_enabled", ConfigValue::Boolean(false))]),
         ]);
         let particles = BTreeMap::from([("fx/environment/fly".to_owned(), "fx/environment/fly".to_owned())]);
         // The collection the donor's emitters play (258) is supplied; a single of the name would not be.
@@ -7650,8 +7703,9 @@ mod tests {
         assert!(sounds[0].named("fade_in_time").is_none(), "only fields 0.26's emitter has");
         assert_eq!(scene.sounds, playable);
         assert!(scene.notes.iter().any(|n| n.contains("object_sound scapes/nowhere")), "{:?}", scene.notes);
-        let particle = objects.iter().find(|o| kind(o) == "particle").unwrap();
-        assert_eq!(string(particle, "lib_name"), Some("fx/environment/fly"));
+        let particles: Vec<_> = objects.iter().filter(|o| kind(o) == "particle").collect();
+        assert_eq!(particles.iter().map(|p| float3(p, "position").unwrap()[0]).collect::<Vec<_>>(), [3.0, 4.0], "the composite's flame drawn, the particle switched off not");
+        assert_eq!(string(particles[0], "lib_name"), Some("fx/environment/fly"));
         // Without the donor's sounds (a manifest that takes a native map's) none is made.
         let scene = convert_scene(&donor, &template, &Port::Map(spec), true, &BTreeMap::new(), None).unwrap();
         assert!(!array(scene.project.named("client_objects").unwrap()).unwrap().iter().any(|o| matches!(kind(o), "object_sound" | "particle")));

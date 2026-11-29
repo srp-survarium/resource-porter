@@ -623,6 +623,14 @@ the formulas come from both builds' shader disassembly):
   ship, is imported: an Ogg stream, its loudness track and options with the same fields in
   both builds), and a particle 0.26 ships under the same name (`fx/environment/fly`). A
   manifest with `ambient_sounds` takes a native map's emitters instead (Duga).
+  A disabled object is left out, but for a particle that is a part of a composite object
+  (`__type` "subobject"): 0.69d's project writes every such part disabled (School's 1894:
+  the random anomalies' zones, collision, cores and artefact containers, which their logic
+  switches on, and the two bonfires' flames `environment_and_lights/bonefire_01_with_fire*/
+  bonfire/bonfire`), and 0.69d draws the particle (School's fireplaces burn in the reference
+  rig). Until school-069d@11 they were left out and School's fireplaces were cold; 0.26 ships
+  `fx/lights/bonfire`, which native School burns at the same two places. Of the 0.69d maps
+  only School has particle parts (Rudnya, Vostok, Cologne: none).
   An emitter's sound is supplied in the form the emitter plays it, which its `resource_id`
   names (256 a single sound, 258 a collection): the game asks for that form under the name,
   and a collection id over a name 0.26 has only as a single sound finds no collection config,
@@ -632,6 +640,11 @@ the formulas come from both builds' shader disassembly):
   the port had imported the singles only: School crashed as its level started. A collection
   0.26 lacks is imported with its config (the same fields in both builds) and its items'
   single sounds where 0.26 lacks them; one with an item neither build has is left out.
+  257 is a composite (`sounds/composite/<name>.composite_sound`: its items, singles and
+  collections, each with its own distances, played at once), supplied the same way (0.26's
+  own, or the donor's config and its items in their forms). Until school-069d@11 the port
+  knew no such form and left School's two fireplaces silent (`scapes/lobby/fire`, which 0.26
+  ships and native School plays there too).
 * Not reproduced yet: 0.69d's height fog over the whole map (it lives in `sun_lighting.ps`:
   extinction `fog_density * 0.001 * exp((fog_base_height - y) / fog_falloff_height)` per
   metre, 0.0031 at Rudnya's ground, lit by the horizon sky times `fog_tint`; 0.26's Mie fog
