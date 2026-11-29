@@ -1301,6 +1301,22 @@ fn stride(bytes: &[u8]) -> Option<usize> {
     (count > 0 && size >= 4).then(|| (size - 4) / count)
 }
 
+/// Whether 0.26g draws a static surface of this material with its sway program, which moves
+/// the vertices about the model's origin: `vertex_base.vs` builds `CONFIG_WIND_MOTION` 2, and
+/// 1 on a mesh without vertex colour (28-byte vertices; with colour, 1 is the detail bending,
+/// which reads only the world position and the colour), into an orbit of
+/// `|p| p.y wind 0.000356` with its phase from the instance's translation. A model merged
+/// into a cluster at the world origin (`p` its world position, 15 to 25 m high and up to
+/// 150 m out) swings about a metre where it should a millimetre, every cluster in one phase:
+/// School's bushes on the second floor. Such a model keeps its own instance.
+fn sways_about_origin(material: &ConfigValue, mesh_stride: usize) -> bool {
+    match effect_value(material, "g_stage", "wind_motion") {
+        Some(ConfigValue::Integer(2)) => true,
+        Some(ConfigValue::Integer(1)) => mesh_stride == 28,
+        _ => false,
+    }
+}
+
 /// Bounding box of render geometry from its `export_properties`.
 fn bounding_box(properties: &ConfigValue) -> Option<([f32; 3], [f32; 3])> {
     let b = properties.named("bounding_box")?;
@@ -1687,20 +1703,29 @@ pub fn convert_material(
     // alpha, by a tiled mask); a manifest may name a template per switch
     // (`<category>_technique<n>[_tiled_mask]`), the category's own drawing the
     // others.
-    let blend_key = |category: Category| {
-        let effect = g_stage(donor).and_then(|s| s.named("effect"))?;
-        matches!(category, Category::VertexBlend { .. }).then(|| {
-            let technique = number(effect, "vertex_blend_technique").unwrap_or(0.0) as i32;
-            let mask = if flag(effect, "use_tiled_vertex_blended_mask") { "_tiled_mask" } else { "" };
-            format!("{}_technique{technique}{mask}", category.key())
-        })
+    //
+    // A blend whose second layer has its own normal map (`use_vertex_blended_normal`) needs a
+    // template that draws one (`..._normal`): drawn by a template without it, the base's normal
+    // map lay under the second layer too. School's dirt and rubble over its wooden floors
+    // showed the boards' grooves, lit by the sun and the probes' reflections as polished wood
+    // (45 of its 87 blends; the owner, 2026-11-28: "the glossy ground floor").
+    let blend_normal = g_stage(donor).and_then(|s| s.named("effect")).is_some_and(|e| flag(e, "use_vertex_blended_normal") && text(e, "texture_vertex_blended_normal").is_some());
+    let blend_keys = |category: Category| -> Vec<String> {
+        let Some(effect) = g_stage(donor).and_then(|s| s.named("effect")) else { return Vec::new() };
+        if !matches!(category, Category::VertexBlend { .. }) {
+            return Vec::new();
+        }
+        let technique = number(effect, "vertex_blend_technique").unwrap_or(0.0) as i32;
+        let mask = if flag(effect, "use_tiled_vertex_blended_mask") { "_tiled_mask" } else { "" };
+        let key = format!("{}_technique{technique}{mask}", category.key());
+        if blend_normal { vec![format!("{key}_normal"), key] } else { vec![key] }
     };
     let lookup = |category: Category| {
         let metal_key = format!("{}_metal", if usage.vertex_colour { vc_key(category) } else { category.key().to_owned() });
         let metal_template = metalness.as_ref().and_then(|_| templates.get(&metal_key));
         metal_template
             .map(|t| (t, true))
-            .or_else(|| blend_key(category).and_then(|k| templates.get(&k)).map(|t| (t, false)))
+            .or_else(|| blend_keys(category).iter().find_map(|k| templates.get(k)).map(|t| (t, false)))
             .or_else(|| if usage.vertex_colour { templates.get(&vc_key(category)) } else { None }.map(|t| (t, false)))
             .or_else(|| templates.get(category.key()).map(|t| (t, false)))
     };
@@ -1732,6 +1757,15 @@ pub fn convert_material(
             category.key(),
             vc_key(category)
         );
+    }
+    if blend_normal && matches!(category, Category::VertexBlend { .. }) {
+        let draws = template.named("material").and_then(|m| m.named("g_stage")).and_then(|g| g.named("effect")).is_some_and(|e| flag(e, "use_vertex_blended_normal"));
+        if !draws {
+            notes.push(format!(
+                "vertex blend: template {template_path} draws no second-layer normal map (declare {}): the base's lies under the second layer",
+                blend_keys(category).first().map_or("", String::as_str)
+            ));
+        }
     }
     let mut root = template.clone();
     match category {
@@ -1871,7 +1905,10 @@ pub fn convert_material(
                     ("texture_vertex_blended_diffuse", blend_diffuse),
                     ("texture_vertex_blended_normal", blend_normal),
                 ] {
-                    if effect_text(&root, stage, field).is_some() {
+                    // A template that draws the second layer's normal map takes
+                    // the donor's even where its own field is empty.
+                    let drawn = field == "texture_vertex_blended_normal" && effect_flag(&root, stage, "use_vertex_blended_normal");
+                    if effect_text(&root, stage, field).is_some() || drawn {
                         set_effect(&mut root, stage, field, ConfigValue::String(value))?;
                     }
                 }
@@ -2289,6 +2326,56 @@ fn unassigned_046(settings: &mut ConfigValue) {
 }
 
 /// Every texture-valued effect field of a converted material.
+/// A map of 0.26's own terrain effect (`g_stage_terrain`), as the build
+/// brings 0.69d's to it (`surface::raw_view`, `surface::linear_overlay_detail`).
+#[derive(Clone, Debug, PartialEq)]
+enum TerrainMap {
+    /// A layer's colour, sampled raw by 0.26 and as sRGB by 0.69d.
+    Colour,
+    /// The detail map laid over the layers; `layers`: their 0.69d colour maps.
+    Detail { layers: Vec<String> },
+    /// Data both builds sample alike (the mask, normal and height maps).
+    Data,
+}
+
+impl TerrainMap {
+    fn of(field: &str) -> Self {
+        if field.starts_with("texture_diffuse_") {
+            TerrainMap::Colour
+        } else if field.starts_with("texture_detail_") {
+            TerrainMap::Detail { layers: Vec::new() }
+        } else {
+            TerrainMap::Data
+        }
+    }
+}
+
+/// The textures a `g_stage_terrain` material binds, by field, its detail
+/// maps with the colour maps they are laid over.
+fn terrain_effect_textures(root: &ConfigValue) -> Vec<(String, String, TerrainMap)> {
+    let mut fields = Vec::new();
+    if let Some(ConfigValue::Named(entries)) = g_stage(root).and_then(|s| s.named("effect")) {
+        for entry in entries.iter().filter(|e| e.name.starts_with("texture_")) {
+            if let Some(ConfigValue::String(t)) = Some(entry.value.named("value").unwrap_or(&entry.value)) {
+                if !t.is_empty() {
+                    fields.push((entry.name.clone(), t.replace('\\', "/")));
+                }
+            }
+        }
+    }
+    let colours: Vec<String> = fields.iter().filter(|(f, _)| TerrainMap::of(f) == TerrainMap::Colour).map(|(_, t)| t.clone()).collect();
+    fields
+        .into_iter()
+        .map(|(field, t)| {
+            let kind = match TerrainMap::of(&field) {
+                TerrainMap::Detail { .. } => TerrainMap::Detail { layers: colours.clone() },
+                other => other,
+            };
+            (field, t, kind)
+        })
+        .collect()
+}
+
 fn bound_textures(root: &ConfigValue) -> Vec<String> {
     let mut result = Vec::new();
     if let Some(ConfigValue::Named(stages)) = root.named("material") {
@@ -2913,25 +3000,49 @@ fn plain_name(name: &str) -> String {
     name.chars().map(|c| if c.is_ascii_alphanumeric() || c == '_' { c } else { '_' }).collect()
 }
 
-/// The positions players start from: the donor's respawn points in the map's
-/// spawn folder.
-fn donor_spawn_positions(donor: &ConfigValue, map: &MapSpec) -> Result<Vec<[f32; 3]>> {
-    let respawns = donor.named("server_objects").and_then(|s| s.named("respawn_points")).context("donor has no respawn points")?;
-    array(respawns)?
-        .iter()
-        .filter(|s| string(s, "full_name").unwrap_or("").starts_with(&map.spawn_folder))
-        .map(|s| float3(s, "position"))
-        .collect()
+/// Where players can be, as far as a light's fade goes: the ground box
+/// (x, z) around every respawn point the donor has, of every mode. Players
+/// walk between the bases, so the box holds the rooms between them. A
+/// light's distance to the spawns themselves dropped room lights 0.69d shows
+/// to a player who walks in: Vostok's 12 hospital and window fills (30 and
+/// 40 m fades, 35 to 49 m from the nearest spawn), School's gym fill (60 m,
+/// 63 m).
+#[derive(Clone, Copy, Debug)]
+struct PlayArea {
+    min: [f32; 2],
+    max: [f32; 2],
+}
+
+impl PlayArea {
+    fn of_donor(donor: &ConfigValue) -> Result<Option<PlayArea>> {
+        let Some(respawns) = donor.named("server_objects").and_then(|s| s.named("respawn_points")) else { return Ok(None) };
+        let mut area: Option<PlayArea> = None;
+        for spawn in array(respawns)? {
+            let p = float3(spawn, "position")?;
+            let a = area.get_or_insert(PlayArea { min: [p[0], p[2]], max: [p[0], p[2]] });
+            a.min = [a.min[0].min(p[0]), a.min[1].min(p[2])];
+            a.max = [a.max[0].max(p[0]), a.max[1].max(p[2])];
+        }
+        Ok(area)
+    }
+
+    /// The ground distance from a point to the area (0 inside).
+    fn distance(&self, at: [f32; 3]) -> f32 {
+        let dx = (self.min[0] - at[0]).max(at[0] - self.max[0]).max(0.0);
+        let dz = (self.min[1] - at[2]).max(at[2] - self.max[1]).max(0.0);
+        (dx * dx + dz * dz).sqrt()
+    }
 }
 
 /// 0.69d fades an ambient light out beyond its `fade_out_distance` from the
 /// camera; 0.26's lights have no such fade. A light farther than that from
-/// every spawn (`ambient_light_chaes`, 430 m, over the power plant 456 m out)
-/// never shows in play, and kept it would light the backdrop for good.
-fn faded_out_in_play(object: &ConfigValue, spawns: &[[f32; 3]]) -> bool {
-    let (Some(fade), Ok(at)) = (real(object, "fade_out_distance"), float3(object, "position")) else { return false };
-    let distance = |p: &[f32; 3]| ((0..3).map(|i| (p[i] - at[i]).powi(2)).sum::<f32>()).sqrt();
-    !spawns.is_empty() && spawns.iter().all(|s| distance(s) > fade)
+/// everywhere players can be (`ambient_light_chaes`, 430 m, over the power
+/// plant 444 m out of Rudnya's spawn box) never shows in play, and kept it
+/// would light the backdrop for good. Every other light shows to a player who
+/// walks near it, whatever the distance to the spawns.
+fn faded_out_in_play(object: &ConfigValue, area: Option<&PlayArea>) -> bool {
+    let (Some(fade), Ok(at), Some(area)) = (real(object, "fade_out_distance"), float3(object, "position"), area) else { return false };
+    area.distance(at) > fade
 }
 
 /// 0.69d's probes and ambient lights as 0.26's own objects.
@@ -2948,7 +3059,7 @@ fn faded_out_in_play(object: &ConfigValue, spawns: &[[f32; 3]]) -> bool {
 /// adding light adds, a darkening one multiplies, and a brightening one
 /// (factor above 1) adds the share it brightens by of the probe light under
 /// its centre.
-fn donor_lighting(probes: &[&ConfigValue], objects: &[ConfigValue], spawns: &[[f32; 3]], map_wide: Volume, scale: LightScale) -> Result<DonorLighting> {
+fn donor_lighting(probes: &[&ConfigValue], objects: &[ConfigValue], area: Option<&PlayArea>, map_wide: Volume, scale: LightScale) -> Result<DonorLighting> {
     let size = |v: &Volume| match v.shape {
         Shape::Sphere { radius } => radius.powi(3) * 4.19,
         Shape::Box { half } => 8.0 * half[0] * half[1] * half[2],
@@ -2986,7 +3097,7 @@ fn donor_lighting(probes: &[&ConfigValue], objects: &[ConfigValue], spawns: &[[f
 
     let mut donor_lights = Vec::new();
     for object in objects.iter().filter(|o| kind(o) == "ambient_light") {
-        if matches!(object.named("is_enabled"), Some(ConfigValue::Boolean(false))) || faded_out_in_play(object, spawns) {
+        if matches!(object.named("is_enabled"), Some(ConfigValue::Boolean(false))) || faded_out_in_play(object, area) {
             continue;
         }
         donor_lights.push((string(object, "full_name").unwrap_or("ambient_light").to_owned(), donor_light(object)?.0));
@@ -3591,19 +3702,19 @@ pub fn convert_scene(
             let (scale, outdoor_ev) = light_scale.context("donor lighting needs the donor's exposure")?;
             let global = global()?;
             // Where the scene is seen from: a light 0.69d fades out farther
-            // than every one of them never shows. A map's spawns; a lobby's
-            // room (no light of 0.69d's lobby fades out within 200 m).
-            let spawns = match port {
-                Port::Map(map) => donor_spawn_positions(donor, map)?,
-                Port::Lobby(_) => Vec::new(),
+            // than that never shows. A map's play area; a lobby's room (no
+            // light of 0.69d's lobby fades out within 200 m).
+            let area = match port {
+                Port::Map(_) => PlayArea::of_donor(donor)?,
+                Port::Lobby(_) => None,
             };
             let faded: Vec<&str> = donor_objects
                 .iter()
-                .filter(|o| kind(o) == "ambient_light" && faded_out_in_play(o, &spawns))
+                .filter(|o| kind(o) == "ambient_light" && faded_out_in_play(o, area.as_ref()))
                 .filter_map(|o| string(o, "full_name"))
                 .collect();
             if !faded.is_empty() {
-                notes.push(format!("ambient lights 0.69d fades out farther than every spawn is from them, left out: {faded:?}"));
+                notes.push(format!("ambient lights 0.69d fades out farther than the play area (the box around its spawns) is from them, left out: {faded:?}"));
             }
             let map_wide = Volume {
                 centre: float3(&global, "position")?,
@@ -3611,7 +3722,7 @@ pub fn convert_scene(
                 shape: Shape::Sphere { radius: real(&global, "radius").context("the map-wide probe's radius")? },
                 side_width: 0.5,
             };
-            let lit = donor_lighting(&donor_probe_objects, donor_objects, &spawns, map_wide, scale)?;
+            let lit = donor_lighting(&donor_probe_objects, donor_objects, area.as_ref(), map_wide, scale)?;
             // 0.26 draws probes largest first, each over the ones
             // before it by its falloff (`environment_probe_lighting`
             // blends with the weight in alpha).
@@ -4891,6 +5002,9 @@ pub fn build(
     // Probe cubemaps this build makes (`MapProbes::Donor`).
     let mut generated_textures: BTreeSet<String> = scene.generated_probes.iter().map(|g| format!("{ns}/{}", g.texture)).collect();
     let mut metal_maps = BTreeMap::<String, (MetalSource, super::surface::MetalMaps)>::new();
+    // 0.69d's maps of 0.26's own terrain effect the build makes, by the name
+    // the material binds: what each is and the donor texture it comes from.
+    let mut terrain_effect_maps = BTreeMap::<String, (TerrainMap, String)>::new();
     let mut material_notes = BTreeMap::<String, Vec<String>>::new();
     for (material, usage) in &material_usage {
         let path = format!("material_instances/{material}.material");
@@ -4915,10 +5029,50 @@ pub fn build(
         }
         // 0.26's own terrain effect, which 0.69d kept for ground it did not
         // re-make (School's, Chemical Plant's): the native material of the
-        // same name draws it.
+        // same name (its shipped permutation) with 0.69d's maps, as 0.69d
+        // draws them (`TerrainEffectMaps`).
         if g_stage(&root).and_then(|s| s.named("effect")).and_then(|e| text(e, "effect_id")) == Some("g_stage_terrain") {
             ensure!(target.is_file(&path), "{material}: 0.26's g_stage_terrain, but 0.26 has no material of that name");
-            notes.push(format!("{material}: 0.26's own terrain effect; the native 0.26 material of the same name draws it"));
+            let mut native = cfg(&mut target, &path).with_context(|| format!("0.26's {material}"))?;
+            let mut what = Vec::new();
+            for (field, donor_texture, kind) in terrain_effect_textures(&root) {
+                let dds = format!("textures/{donor_texture}.dds");
+                if !donor.is_file(&dds) {
+                    // 0.69d binds a map it does not ship (its height maps):
+                    // 0.26's own stays.
+                    continue;
+                }
+                // A colour map 0.26 ships as the same image: 0.26's file,
+                // raw already.
+                let native_colour = kind == TerrainMap::Colour
+                    && m.reuse_native_textures
+                    && target.is_file(&dds)
+                    && native_same_image(&donor.read(&dds)?, &target.read(&dds)?).with_context(|| format!("comparing {dds} with 0.26's"))?;
+                let bound = match kind {
+                    TerrainMap::Data => donor_texture.clone(),
+                    TerrainMap::Colour if native_colour => donor_texture.clone(),
+                    kind => {
+                        let name = format!("{ns}/terrain_effect/{}", plain_texture(&donor_texture));
+                        terrain_effect_maps.entry(name.clone()).or_insert((kind, donor_texture.clone()));
+                        generated_textures.insert(name.clone());
+                        what.push(format!("{field} {donor_texture}"));
+                        name
+                    }
+                };
+                set_effect(&mut native, "g_stage", &field, ConfigValue::String(bound))?;
+            }
+            // 0.26's material may name a map no build ships (School's
+            // grass_03_bump): 0.26 draws it so, and so does the port.
+            for t in bound_textures(&native) {
+                if donor.is_file(&format!("textures/{t}.dds")) || target.is_file(&format!("textures/{t}.dds")) || generated_textures.contains(&t) {
+                    textures.insert(t);
+                }
+            }
+            notes.push(format!(
+                "{material}: 0.26's own terrain effect, as 0.26's material of that name with 0.69d's maps; its colour maps raw and its detail map re-expressed for 0.26's overlay of encoded values (0.69d overlays in linear light): {}",
+                what.join(", ")
+            ));
+            converted_materials.insert(material.clone(), ConvertedMaterial { root: native, template: material.clone(), category: Category::Opaque, notes: Vec::new(), metal: None });
             continue;
         }
         let category = categorize(&root, *usage).with_context(|| format!("categorizing {material}"))?;
@@ -5311,6 +5465,32 @@ pub fn build(
             }
             emit(output, &format!("textures/{name}_{suffix}.options"), &options.to_bytes()?, &what, &mut files)?;
         }
+    }
+    // 0.69d's maps of 0.26's own terrain effect (`TerrainMap`): the colour
+    // maps raw, the detail map re-expressed for 0.26's overlay; options the
+    // donor's, raw.
+    for (name, (kind, source)) in &terrain_effect_maps {
+        let bytes = donor.read(&format!("textures/{source}.dds"))?;
+        let (dds, what) = match kind {
+            TerrainMap::Colour => (super::surface::raw_view(&bytes).with_context(|| format!("{source}"))?, format!("0.69d's {source}, raw as 0.26's terrain effect samples it")),
+            TerrainMap::Detail { layers } => {
+                let mut histogram = [0u64; 256];
+                for layer in layers {
+                    super::surface::texel_histogram(&donor.read(&format!("textures/{layer}.dds"))?, &mut histogram).with_context(|| format!("{layer}"))?;
+                }
+                let table = super::surface::linear_overlay_table(&histogram);
+                notes.push(format!(
+                    "terrain effect detail {source}: sRGB {} {} {} {} becomes {} {} {} {} for 0.26's overlay over {}",
+                    64, 97, 128, 192, table[64], table[97], table[128], table[192], layers.join(", ")
+                ));
+                (super::surface::linear_overlay_detail(&bytes, &table).with_context(|| format!("{source}"))?, format!("0.69d's {source} for 0.26's overlay of encoded values (0.69d's is in linear light)"))
+            }
+            TerrainMap::Data => bail!("{name}: data maps are imported, not made"),
+        };
+        emit(output, &format!("textures/{name}.dds"), &dds, &what, &mut files)?;
+        let mut options = BinaryConfig::parse(&donor.read(&format!("textures/{source}.options"))?)?;
+        options.root.set_path("options.srgb", ConfigValue::Integer(0))?;
+        emit(output, &format!("textures/{name}.options"), &options.to_bytes()?, &what, &mut files)?;
     }
     // Sounds the donor's emitters play that 0.26 does not ship (`SoundFiles`).
     for key in &scene.sounds {
@@ -5958,6 +6138,8 @@ pub fn build(
             signature: String,
         }
         let mut prepared: BTreeMap<String, Option<Prepared>> = BTreeMap::new();
+        // Models left instanced because a surface sways about the model's origin.
+        let mut swaying: BTreeSet<String> = BTreeSet::new();
         let mut cells: BTreeMap<(i64, i64, String), Vec<usize>> = BTreeMap::new();
         // (instance, world centre, merges only with models alike)
         let mut alike: BTreeMap<(i64, i64, String), Vec<(usize, [f32; 3], bool)>> = BTreeMap::new();
@@ -5988,6 +6170,17 @@ pub fn build(
                             Ok(mesh) => {
                                 ok &= matches!(stride(&mesh), Some(28 | 32));
                                 geometry_bytes += mesh.len();
+                                // A surface that sways about its model's origin keeps the model's own instance.
+                                if let (Some(s), false) = (stride(&mesh), material.is_empty()) {
+                                    let imported = material.starts_with(&format!("{ns}/"));
+                                    let path = format!("material_instances/{material}.material");
+                                    if let Ok(config) = read_model_config(&mut target, &overlay, !imported, &path) {
+                                        if sways_about_origin(&config, s) {
+                                            ok = false;
+                                            swaying.insert(model.clone());
+                                        }
+                                    }
+                                }
                             }
                             Err(_) => ok = false,
                         }
@@ -6192,6 +6385,12 @@ pub fn build(
             "material clusters (instances of models alike, same LOD switching and material set, per {2} m cell first, then the remaining imported instances up to {1} m radius across models per {0} m cell; foliage, native and larger models only with models alike; models above {3} bytes of geometry stay instanced): {clustered} render instances ({native_clustered} of native models) merged into {clusters} render-only models, one surface per material and LOD; surfaces per LOD {draws_before:?} -> {draws_after:?}; each cluster switches LOD later by its centre-to-member reach; collision instances unchanged",
             cluster.cell, cluster.max_member_radius, cluster.model_cell, cluster.max_member_bytes
         ));
+        if !swaying.is_empty() {
+            notes.push(format!(
+                "{} models stay instanced: a surface of theirs sways about the model's origin in 0.26g (wind_motion 2, or 1 without vertex colour), which a cluster at the world origin would swing by metres: {swaying:?}",
+                swaying.len()
+            ));
+        }
     }
 
     let mut project = scene.project;
@@ -6428,6 +6627,50 @@ fn rewrite_scene(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_light_fades_out_in_play_only_farther_than_its_fade_from_the_box_around_every_spawn() {
+        let spawn = |x: f32, z: f32, folder: &str| {
+            named(vec![("position", ConfigValue::Float3([x, 0.0, z])), ("full_name", ConfigValue::String(format!("{folder}/respawn_point")))])
+        };
+        let donor = named(vec![(
+            "server_objects",
+            named(vec![(
+                "respawn_points",
+                ConfigValue::Indexed(vec![spawn(-50.0, -100.0, "logic/modes/tdm"), spawn(70.0, 30.0, "logic/modes/tdm"), spawn(0.0, 40.0, "logic/respawn/team1")]),
+            )]),
+        )]);
+        let area = PlayArea::of_donor(&donor).unwrap().unwrap();
+        let light = |x: f32, z: f32, fade: f32| named(vec![("position", ConfigValue::Float3([x, 5.0, z])), ("fade_out_distance", ConfigValue::Float(fade))]);
+        // between the bases, 45 m from the nearest spawn: a player walks there
+        assert!(!faded_out_in_play(&light(-10.0, -10.0, 40.0), Some(&area)));
+        // the far power plant, 430 m fade, 450 m out of the box
+        assert!(faded_out_in_play(&light(-500.0, -50.0, 430.0), Some(&area)));
+        // out of the box by less than its fade, the box of every mode's spawns (z 40)
+        assert!(!faded_out_in_play(&light(0.0, 60.0, 30.0), Some(&area)));
+        // a lobby (no area) and a light without a fade are kept
+        assert!(!faded_out_in_play(&light(-500.0, -50.0, 430.0), None));
+        assert!(!faded_out_in_play(&named(vec![("position", ConfigValue::Float3([-500.0, 0.0, 0.0]))]), Some(&area)));
+    }
+
+    #[test]
+    fn a_surface_sways_about_its_origin_with_wind_motion_2_or_1_without_vertex_colour() {
+        let material = |motion: i32| {
+            named(vec![(
+                "material",
+                named(vec![("g_stage", named(vec![("effect", named(vec![("wind_motion", named(vec![("value", ConfigValue::Integer(motion))]))]))]))]),
+            )])
+        };
+        // sway: 2 on any mesh, 1 on a mesh without vertex colour (28-byte vertices)
+        assert!(sways_about_origin(&material(2), 32));
+        assert!(sways_about_origin(&material(2), 28));
+        assert!(sways_about_origin(&material(1), 28));
+        // detail bending (1 with vertex colour), none (0) and 3 (no motion on a static mesh)
+        assert!(!sways_about_origin(&material(1), 32));
+        assert!(!sways_about_origin(&material(0), 28));
+        assert!(!sways_about_origin(&material(3), 28));
+        assert!(!sways_about_origin(&named(vec![]), 28));
+    }
 
     fn static_mesh(basis: [u32; 3], stride: usize, extra: &[(u32, Vec<u8>)]) -> Vec<u8> {
         let mut b = Vec::new();
@@ -6936,6 +7179,42 @@ mod tests {
         assert!(!c.notes.iter().any(|n| n.contains("blend constants are kept")), "{:?}", c.notes);
         // The masked donor keeps the category's template.
         assert_eq!(convert_material(&donor(true), vc, &templates, Gloss::Smoothness, "editor/default_nmap").unwrap().template, "tiled/x_vc");
+    }
+
+    #[test]
+    fn a_blend_with_a_second_layer_normal_map_takes_a_template_that_draws_it() {
+        let donor = material(
+            vec![
+                ("effect_id", ConfigValue::String("g_stage_default".into())),
+                ("t_albedo", ConfigValue::String("tiled/floor/pol".into())),
+                ("texture_vertex_blended_diffuse", ConfigValue::String("tiled/trash/trash_dirt".into())),
+                ("texture_vertex_blended_normal", ConfigValue::String("tiled/trash/trash_dirt_nmap".into())),
+                ("use_vertex_blended_normal", ConfigValue::Boolean(true)),
+                ("vertex_blend_technique", ConfigValue::Integer(1)),
+                ("use_tiled_vertex_blended_mask", ConfigValue::Boolean(true)),
+            ],
+            "dielectric",
+        );
+        let mut t = template(&[("use_vertex_blended_textures", true), ("use_tiled_vertex_blended_mask", true), ("use_vertex_blended_normal", false)]);
+        for (k, v) in [("texture_vertex_blended_diffuse", ConfigValue::String("native/b".into())), ("texture_vertex_blended_normal", ConfigValue::String(String::new())), ("vertex_blend_technique", ConfigValue::Integer(1))] {
+            t.set_path(&format!("material.g_stage.effect.{k}"), named(vec![("value", v)])).unwrap();
+        }
+        t.set_path("material.g_stage.with_static_vertex_color_meshes", ConfigValue::Boolean(true)).unwrap();
+        let mut templates = BTreeMap::from([("vertex_blend".to_owned(), ("tiled/x_vc".to_owned(), t.clone()))]);
+        let vc = Usage { vertex_colour: true, vegetation: false };
+        // Without a template that draws one, the base's normal map lies under the second layer: noted.
+        let c = convert_material(&donor, vc, &templates, Gloss::Smoothness, "editor/default_nmap").unwrap();
+        assert_eq!(c.template, "tiled/x_vc");
+        assert!(c.notes.iter().any(|n| n.contains("vertex_blend_technique1_tiled_mask_normal")), "{:?}", c.notes);
+        // The manifest's template of that switch draws the donor's second-layer normal map.
+        let mut drawing = t;
+        drawing.set_path("material.g_stage.effect.use_vertex_blended_normal", named(vec![("value", ConfigValue::Boolean(true))])).unwrap();
+        templates.insert("vertex_blend_technique1_tiled_mask_normal".to_owned(), ("tiled/n_vc".to_owned(), drawing));
+        let c = convert_material(&donor, vc, &templates, Gloss::Smoothness, "editor/default_nmap").unwrap();
+        assert_eq!(c.template, "tiled/n_vc");
+        assert!(!c.notes.iter().any(|n| n.contains("second-layer normal")), "{:?}", c.notes);
+        let e = c.root.named("material").unwrap().named("g_stage").unwrap().named("effect").unwrap();
+        assert_eq!(text(e, "texture_vertex_blended_normal"), Some("tiled/trash/trash_dirt_nmap"));
     }
 
     #[test]
