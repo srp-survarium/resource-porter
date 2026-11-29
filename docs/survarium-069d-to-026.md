@@ -448,8 +448,12 @@ the formulas come from both builds' shader disassembly):
   `-(1024 detail + 1 + floor(511 / (1 + R)) + (c + 0.5) / 1024)` (`tiered_probe_radius`: below 0
   the mark, below -1024 the detail tier; the whole part keeps 0.26's order by the sort radius R in
   a tier and puts the detail tier after the local one; `c = shape + 4 gradient + 8 q`, shape 0 a
-  box, 1 a cylinder, 2 a sphere, `q` the power in 0.05 steps, 1 to 127, which the programs read
-  back from `light_range`). The build stops on a power the programs cannot hold. Until
+  box, 1 a cylinder, 2 a sphere, `q` the power in 0.05 steps, 1 to 127). The engine adds a
+  tie-breaker of 0 to 0.1 to every probe's radius (a hash of its address), which scrambled the
+  fraction for programs that read it from `light_range` (@25: the detail edge 9 -> 25 -> 50, rooms
+  washed out with rounded patches); patch 203 reads the radius with the tie taken off and sends `c`
+  as `light_range` and the side width as `inner_radius` (three-maps-021-lighting@28, which this
+  radius needs). The build stops on a power the programs cannot hold. Until
   school-069d@12 a detail probe, a local one with a power other than 1 and a local sphere were
   left to 0.26's lerp, unmarked: School's detail probe `insidefloor2_3(7)`, a box turned about x
   with `gradient_attenuation`, drew a hard-edged bright box on the upper floor (the owner's "shadow

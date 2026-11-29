@@ -2936,10 +2936,12 @@ const DETAIL_RADIUS: f32 = -1024.0;
 /// `R`, so the sort (largest first) and the forward models' choice (the smallest radius whose box
 /// holds them) keep 0.26's order in a tier, and `c = shape + 4 gradient + 8 twentieths`, the
 /// shape (0 a box, 1 a cylinder about local y, 2 a sphere, each drawn on the box around it) and
-/// the falloff the
-/// `environment_probe_tier_falloff_*` programs draw, read from `light_range` (0.98 radius) with
-/// the side width from `inner_radius` (radius - side width - 0.05). The exe reads only the sign and
-/// whether it is below `DETAIL_RADIUS`.
+/// the falloff the `environment_probe_tier_falloff_*` programs draw. The engine adds a tie-breaker
+/// of 0 to 0.1 to every probe's radius (a hash of its address, the render probe's +380h), so the
+/// fraction does not reach a program through `light_range`: patch 203 reads the radius with the
+/// tie taken off, parses `c` and sends it as `light_range`, the side width as `inner_radius`
+/// (three-maps-021-lighting@28). The sort and the tiers read only the sign and whether it is below
+/// `DETAIL_RADIUS` (the tie keeps both).
 fn tiered_probe_radius(volume: &Volume, layer: TierLayer, falloff: ProbeFalloff) -> Result<f32> {
     let shape = match volume.shape {
         Shape::Box { .. } => 0,
@@ -8185,11 +8187,13 @@ mod probe_tier_tests {
 
     const PLAIN: ProbeFalloff = ProbeFalloff { twentieths: 20, gradient: false };
 
-    /// What the `environment_probe_tier_falloff_*` programs read back: the exe sends
-    /// `light_range = 0.98 radius` (f32), the program takes the code from its fraction.
-    fn decoded(radius: f32) -> (u32, bool, f32) {
-        let m = -((0.98f32 * radius) / 0.98f32);
-        let code = ((m - m.floor()) * 1024.0).floor() as u32;
+    /// What patch 203 reads back: the render probe holds the radius plus a tie-breaker of 0 to
+    /// 0.1 (f32, set_properties), the patch takes the tie off and the code from the fraction
+    /// (skhid `probe_tiers.rs` `Falloff::of_radius`) and sends it to the programs.
+    fn decoded(radius: f32, tie: f32) -> (u32, bool, f32) {
+        let held = radius + tie;
+        let units = -(f64::from(held) - f64::from(tie)) * 1024.0;
+        let code = (units as u32) % 1024;
         (code % 4, (code / 4) % 2 == 1, (code / 8) as f32 * 0.05)
     }
 
@@ -8217,7 +8221,9 @@ mod probe_tier_tests {
                         Shape::Cylinder { .. } => 1,
                         Shape::Sphere { .. } => 2,
                     };
-                    assert_eq!(decoded(r), (shape, gradient, f32::from(twentieths) as f32 * 0.05), "{r}");
+                    for tie in [0.0, 0.0326, 0.0999] {
+                        assert_eq!(decoded(r, tie), (shape, gradient, f32::from(twentieths) as f32 * 0.05), "{r} {tie}");
+                    }
                 }
             }
         }
