@@ -952,7 +952,9 @@ impl Donor069 {
                 .map(|a| string_of(a.named("slot")).map(str::to_owned))
                 .collect::<Result<Vec<_>>>()?;
             ensure!(!candidates.is_empty(), "{id} attaches to no slot");
-            let baked = !gun.separable.contains(&id);
+            // A premium can bundle a part which is also the live gun's fixed muzzle.
+            // Leave it off during measurement, then draw it at the explicit fixed slot.
+            let baked = gun.is_fixed(&id) || !gun.separable.contains(&id);
             let Some(slot) = named_slot
                 .as_ref()
                 .filter(|s| slots.contains_key(*s))
