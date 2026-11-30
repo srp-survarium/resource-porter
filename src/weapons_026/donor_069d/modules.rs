@@ -1620,6 +1620,17 @@ pub fn port_modules(
         }
     }
 
+    // Sharing a base's rows also grants every fit the base has. A skin's own
+    // fixed parts can rule out a fit even when all its links come from the base.
+    let fit_sets: BTreeMap<_, BTreeSet<_>> = built.iter().map(|b| {
+        (b.item.clone(), b.plan.fits.iter().map(|f| f.module.clone()).collect())
+    }).collect();
+    for b in &mut built {
+        if fit_sets.get(&b.fits_like).is_some_and(|base| base != &fit_sets[&b.item]) {
+            b.fits_like.clone_from(&b.item);
+        }
+    }
+
     // The table's rows.
     let maker = ModuleMaker {
         ids,
