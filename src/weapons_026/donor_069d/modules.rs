@@ -1434,9 +1434,6 @@ pub fn port_modules(
         );
         let mut gun = gun.clone();
         check_fixed(&catalog, item, &gun.fixed)?;
-        if let Some(id) = &gun.replaceable_suppressor {
-            ensure!(gun.is_fixed(id), "{item}: replaceable factory muzzle {id} is not on the whole model");
-        }
         let (mut measured, mut look, mut laid) = (None, None, vec![]);
         if let Rig::Live(live) = &gun.rig {
             // Measured as 0.69d0 draws the gun: the sidecar's built-in parts are laid like the
@@ -1470,6 +1467,9 @@ pub fn port_modules(
                 remodel_only: fit::apart(&laid, &theirs, LOOK_LIMIT),
             });
             measured = Some(fit);
+        }
+        if let Some(id) = &gun.replaceable_suppressor {
+            ensure!(gun.is_fixed(id), "{item}: replaceable factory muzzle {id} is not on the whole model");
         }
         let own = gun.own(catalog.gun(item)?);
         // A part the live gun has built in has no item on it, in any paint.
