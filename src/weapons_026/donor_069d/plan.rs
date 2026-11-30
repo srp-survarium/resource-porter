@@ -308,6 +308,18 @@ pub fn plan(
                 found
             }
         };
+        // The gun's own suppressor is never displaced: no device takes its place (the owner:
+        // every muzzle device except silencers; its sound and flash are the gun's own).
+        if let Some(at) = plan.occupant(&slot)
+            && catalog.module(&plan.parts[at].module)?.is_suppressor()
+        {
+            plan.refused.push(Refused {
+                module: module.id.clone(),
+                kind,
+                why: format!("the gun's own suppressor {} stands in {slot}", plan.parts[at].module),
+            });
+            continue;
+        }
         if !links.is_empty() {
             match plan.carriers.get(&slot) {
                 Some(known) => ensure!(
@@ -513,6 +525,18 @@ mod tests {
         // The grips that hang on a suppressor's clamp are refused, with the reason.
         let refused = planned(&catalog, "a9_91").refused;
         assert!(refused.iter().any(|r| r.kind == Kind::Grip && r.why.contains("picatinny_grip")));
+    }
+
+    #[test]
+    fn no_device_takes_the_place_of_a_guns_own_suppressor() {
+        let Some(catalog) = catalog() else { return };
+        let own = [("vsk_94_suppressor".to_owned(), Some("m24x15_muzzle".to_owned()))];
+        let offered = |m: &ModuleDef| kind(m) == Some(Kind::Scope) || catalog.has_stats(m);
+        let plan = plan(&catalog, "vsk_94", &own, &catalog.linked("vsk_94"), &offered).unwrap();
+        assert!(plan.fits.iter().all(|f| f.kind != Kind::Muzzle));
+        assert!(plan.refused.iter().any(|r| r.kind == Kind::Muzzle && r.why.contains("own suppressor")));
+        // A grip still hangs on its clamp.
+        assert!(plan.fits.iter().any(|f| f.kind == Kind::Grip));
     }
 }
 

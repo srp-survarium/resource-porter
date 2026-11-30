@@ -123,11 +123,19 @@ pub struct Gun069 {
     pub optic_model_path: Option<String>,
     /// Modules that the live gun has built in, each with its slot: 0.69d0 only links them to
     /// the gun, or bundles them with a premium item (the VSK-94's suppressor; the SR-3M's and
-    /// the OTs-14's own foregrips). Never typed: `port-modules` finds them by laying each
-    /// linked suppressor and grip on the live mesh (`modules::built_in`). Baked as the gun's
-    /// own, once, whatever `separable` or 0.69d0's own entries say of them.
-    #[serde(default, skip)]
+    /// the OTs-14's own foregrips). `port-modules` finds them by laying each linked suppressor
+    /// and grip on the live mesh (`modules::built_in`); the sidecar names a suppressor the
+    /// live gun fires with that 0.69d0 links only in another shape, off the live mesh (the
+    /// 9A-91's, the KRISS Vector's, the MP7A1's), each checked a suppressor linked to the gun
+    /// in that slot (`modules::check_fixed`). Baked as the gun's own, once, whatever
+    /// `separable` or 0.69d0's own entries say of them; no fit takes a suppressor's place.
+    #[serde(default)]
     pub fixed: Vec<(String, String)>,
+    /// The sidecar's named built-in parts bring 0.69d0's slots on this gun (the VSK can's rails,
+    /// where grips and short-rail optics go). Without it they bring none: the live gun's own
+    /// part has no rail, and the gun takes what it took without it.
+    #[serde(default)]
+    pub fixed_rails: bool,
 }
 
 /// Which of a gun's bodies is composed.
@@ -558,7 +566,7 @@ enum MapRole {
     Normal,
     /// The smoothness, the gloss ([`convert::gloss_from_smoothness`]).
     Gloss,
-    /// The metalness, the Fresnel F0 ([`convert::fresnel_from_metalness`]).
+    /// The metalness, with the albedo, the Fresnel ([`convert::fresnel_from_albedo`]).
     Fresnel,
 }
 
@@ -611,11 +619,27 @@ fn diffuse_dds(albedo: &[u8], metalness: &[u8], name: &str, work: &Path) -> Resu
     Ok(out)
 }
 
-/// A 0.69d grey map (smoothness or metalness) with `map` applied to each
-/// pixel, DXT1 with mips like a native weapon's, read linear.
-fn mapped_dds(bytes: &[u8], map: fn(u8) -> u8, name: &str, work: &Path) -> Result<Vec<u8>> {
-    let (w, h, px) = convert::decode_dds(bytes)?;
-    let px: Vec<[u8; 3]> = px.iter().map(|p| [map(p[0]); 3]).collect();
+/// A 0.69d smoothness map as 0.26g's gloss ([`convert::gloss_from_smoothness`]),
+/// DXT1 with mips like a native weapon's, read linear.
+fn gloss_dds(smoothness: &[u8], name: &str, work: &Path) -> Result<Vec<u8>> {
+    let (w, h, px) = convert::decode_dds(smoothness)?;
+    let px: Vec<[u8; 3]> = px.iter().map(|p| [convert::gloss_from_smoothness(p[0]); 3]).collect();
+    encode_dxt1(w, h, &px, name, false, work)
+}
+
+/// A 0.69d metalness map with its albedo as 0.26g's Fresnel
+/// ([`convert::fresnel_from_albedo`]), at the metalness map's size, DXT1 with
+/// mips like a native weapon's, read linear.
+fn fresnel_dds(metalness: &[u8], albedo: &[u8], name: &str, work: &Path) -> Result<Vec<u8>> {
+    let (w, h, m) = convert::decode_dds(metalness)?;
+    let (aw, ah, a) = convert::decode_dds(albedo)?;
+    let px: Vec<[u8; 3]> = (0..w * h)
+        .map(|i| {
+            let (x, y) = (i % w, i / w);
+            let c = a[(y * ah / h) * aw + x * aw / w];
+            [convert::fresnel_from_albedo([c[0], c[1], c[2]], m[i][0]); 3]
+        })
+        .collect();
     encode_dxt1(w, h, &px, name, false, work)
 }
 
@@ -1465,9 +1489,12 @@ impl Donor069 {
                     diffuse_dds(&bytes, &metalness, &dds, work)?
                 }
                 MapRole::Normal => bytes,
-                MapRole::Gloss => mapped_dds(&bytes, convert::gloss_from_smoothness, &dds, work)?,
+                MapRole::Gloss => gloss_dds(&bytes, &dds, work)?,
+                // The albedo is always bound (checked above). A metalness map shared by
+                // two albedos takes the first one's (the made maps are kept by name).
                 MapRole::Fresnel => {
-                    mapped_dds(&bytes, convert::fresnel_from_metalness, &dds, work)?
+                    let albedo = self.db.read(&format!("textures/{}.dds", names["t_albedo"]))?;
+                    fresnel_dds(&bytes, &albedo, &dds, work)?
                 }
             };
             let options = encode(db_config(

@@ -971,6 +971,25 @@ pub(super) fn live_points(target: &mut ResourceDb, model: &str) -> Result<Vec<[f
     Ok(out)
 }
 
+/// The sidecar's built-in parts of `item` (`Gun069::fixed`): each a suppressor 0.69d0 links
+/// to the gun (or to its base item), in a slot it attaches to.
+fn check_fixed(catalog: &Catalog, item: &str, fixed: &[(String, String)]) -> Result<()> {
+    let links = links_of(catalog, item);
+    for (id, slot) in fixed {
+        let module = catalog.module(id)?;
+        ensure!(module.is_suppressor(), "{item}: fixed {id} is no suppressor");
+        ensure!(
+            links.contains(&id.as_str()),
+            "{item}: fixed {id}: 0.69d0 links it to neither the gun nor its base"
+        );
+        ensure!(
+            module.attaches_on(item).iter().any(|a| a.slot == *slot),
+            "{item}: fixed {id} attaches to no {slot}"
+        );
+    }
+    Ok(())
+}
+
 /// The suppressors and grips 0.69d0 links to a gun that go in a free slot of its own, each
 /// laid on the live gun's mesh: one that lies on it is the live gun's own (the first such in
 /// its slot is taken; another there is the same part in another paint, the SR-3M premium's
@@ -1370,6 +1389,19 @@ pub fn port_modules(
         let settings = db_config(&mut donor.db, &format!("{source}/settings"))?;
         Ok(Some(lod0_surfaces(&settings, &source)?.into_iter().map(|(_, material)| material).collect()))
     })?;
+    // A part the sidecar names stands for the live gun's own, which has no rail: on that gun it
+    // brings no slot (`Gun069::fixed_rails` keeps 0.69d0's).
+    for (item, gun) in spec.guns.iter().filter(|(_, gun)| !gun.fixed_rails) {
+        for (id, _) in &gun.fixed {
+            let module = catalog
+                .modules
+                .get_mut(id)
+                .with_context(|| format!("{item}: 0.69d0 has no weapon_modules.{id}"))?;
+            let railless: Vec<AttachDef> =
+                module.attaches_on(item).iter().map(|a| AttachDef { adds: vec![], ..a.clone() }).collect();
+            module.attach_exceptions.insert(item.clone(), railless);
+        }
+    }
     let catalog = catalog;
     let dictionary = parse_config(&mut target, "gameplay/db_static_dictionaries", "dictionary")?.root;
     let dict_row = |name: &str| -> Result<(u16, String)> {
@@ -1401,8 +1433,12 @@ pub fn port_modules(
             "{item}: optic_model_path: a folded body is the bare one with its sights as parts"
         );
         let mut gun = gun.clone();
+        check_fixed(&catalog, item, &gun.fixed)?;
         let (mut measured, mut look, mut laid) = (None, None, vec![]);
         if let Rig::Live(live) = &gun.rig {
+            // Measured as 0.69d0 draws the gun: the sidecar's built-in parts are laid like the
+            // others (their gaps in the record) and go on after.
+            let named = std::mem::take(&mut gun.fixed);
             gun.offset = [0.0; 3];
             let ours = donor
                 .compose_model(item, &gun, &Body::Measure, &mut target, &work)
@@ -1412,10 +1448,13 @@ pub fn port_modules(
             gun.offset = fit.shift;
             laid = built_in(&mut donor, &catalog, item, &gun, &ours, &theirs).with_context(|| format!("{item}: built-in parts"))?;
             let mut points = ours.points;
+            gun.fixed = named;
             for found in laid.iter().filter(|l| l.built_in) {
                 // (A premium's bundled extra the sidecar left to the kit is the gun's own after all.)
                 gun.separable.retain(|m| *m != found.module);
-                gun.fixed.push((found.module.clone(), found.slot.clone()));
+                if !gun.is_fixed(&found.module) {
+                    gun.fixed.push((found.module.clone(), found.slot.clone()));
+                }
             }
             if !gun.fixed.is_empty() {
                 gun.offset = [0.0; 3];
