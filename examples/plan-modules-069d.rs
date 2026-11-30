@@ -27,7 +27,7 @@ fn main() -> anyhow::Result<()> {
         let offered = |m: &vostok_resource_porter::weapons_026::donor_069d::catalog::ModuleDef| {
             plan::kind(m) == Some(Kind::Scope) || catalog.has_stats(m)
         };
-        let p = plan::plan(&catalog, item, &own, &catalog.linked(item), &offered)?;
+        let p = plan::plan(&catalog, item, &own, &catalog.linked(item), gun.replaceable_suppressor.as_deref(), &offered)?;
         println!("{item}");
         for part in &p.parts {
             println!(

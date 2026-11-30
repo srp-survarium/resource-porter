@@ -131,6 +131,9 @@ pub struct Gun069 {
     /// `separable` or 0.69d0's own entries say of them; no fit takes a suppressor's place.
     #[serde(default)]
     pub fixed: Vec<(String, String)>,
+    /// The factory suppressor removed when a different muzzle device occupies its slot.
+    #[serde(default)]
+    pub replaceable_suppressor: Option<String>,
     /// The sidecar's named built-in parts bring 0.69d0's slots on this gun (the VSK can's rails,
     /// where grips and short-rail optics go). Without it they bring none: the live gun's own
     /// part has no rail, and the gun takes what it took without it.

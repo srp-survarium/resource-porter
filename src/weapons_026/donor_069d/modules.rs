@@ -1004,7 +1004,7 @@ fn built_in(
     live: &[[f32; 3]],
 ) -> Result<Vec<Laid>> {
     let own = gun.own(catalog.gun(item)?);
-    let standing = plan::plan(catalog, item, &own, &[], &|_| false)?;
+    let standing = plan::plan(catalog, item, &own, &[], None, &|_| false)?;
     let shift = Frame::translation(gun.offset);
     let mut out: Vec<Laid> = vec![];
     for id in links_of(catalog, item) {
@@ -1434,6 +1434,9 @@ pub fn port_modules(
         );
         let mut gun = gun.clone();
         check_fixed(&catalog, item, &gun.fixed)?;
+        if let Some(id) = &gun.replaceable_suppressor {
+            ensure!(gun.is_fixed(id), "{item}: replaceable factory muzzle {id} is not on the whole model");
+        }
         let (mut measured, mut look, mut laid) = (None, None, vec![]);
         if let Rig::Live(live) = &gun.rig {
             // Measured as 0.69d0 draws the gun: the sidecar's built-in parts are laid like the
@@ -1472,7 +1475,7 @@ pub fn port_modules(
         // A part the live gun has built in has no item on it, in any paint.
         let offered = |m: &ModuleDef| ids.contains_key(&m.id) && !laid.iter().any(|l| l.module == m.id && l.on_mesh());
         let mut fits_like = item.clone();
-        let mut plan = plan::plan(&catalog, item, &own, &catalog.linked(item), &offered)?;
+        let mut plan = plan::plan(&catalog, item, &own, &catalog.linked(item), gun.replaceable_suppressor.as_deref(), &offered)?;
         if let Some(base) = &catalog.gun(item)?.base {
             // A skin whose own links add no fit and no carrier takes its base item's fits as
             // they are (the table's `fits_of`).
@@ -1486,12 +1489,12 @@ pub fn port_modules(
             && let Some(base) = base_of(&catalog, item)
         {
             fits_like = base.to_owned();
-            plan = plan::plan(&catalog, item, &own, &catalog.linked(base), &offered)?;
+            plan = plan::plan(&catalog, item, &own, &catalog.linked(base), gun.replaceable_suppressor.as_deref(), &offered)?;
         }
         // The released pairs its own links do not give and its base gun's do (legacy.rs, 1).
         if let Some(base) = base_of(&catalog, item).filter(|base| *base != fits_like) {
             let lives: Vec<&str> = items.iter().filter(|i| i.donor_item == *item).map(|i| i.name.as_str()).collect();
-            let like = plan::plan(&catalog, item, &own, &catalog.linked(base), &offered)?;
+            let like = plan::plan(&catalog, item, &own, &catalog.linked(base), gun.replaceable_suppressor.as_deref(), &offered)?;
             for pair in released.iter().filter(|r| lives.contains(&r.weapon.as_str())) {
                 let Some((module, _)) = ids.iter().find(|(_, id)| **id == pair.scope) else {
                     continue;

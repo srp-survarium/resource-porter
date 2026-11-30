@@ -271,6 +271,7 @@ pub fn plan(
     item: &str,
     own: &[(String, Option<String>)],
     linked: &[&str],
+    replaceable_suppressor: Option<&str>,
     offered: &dyn Fn(&ModuleDef) -> bool,
 ) -> Result<GunPlan> {
     let mut plan = stand(catalog, item, own)?;
@@ -308,10 +309,10 @@ pub fn plan(
                 found
             }
         };
-        // The gun's own suppressor is never displaced: no device takes its place (the owner:
-        // every muzzle device except silencers; its sound and flash are the gun's own).
+        // Only a factory muzzle explicitly made replaceable can yield its slot.
         if let Some(at) = plan.occupant(&slot)
             && catalog.module(&plan.parts[at].module)?.is_suppressor()
+            && replaceable_suppressor != Some(plan.parts[at].module.as_str())
         {
             plan.refused.push(Refused {
                 module: module.id.clone(),
@@ -456,7 +457,7 @@ mod tests {
             .map(|e| (e.module.clone(), e.slot.clone()))
             .collect();
         let offered = |m: &ModuleDef| kind(m) == Some(Kind::Scope) || catalog.has_stats(m);
-        plan(catalog, item, &own, &catalog.linked(item), &offered).unwrap()
+        plan(catalog, item, &own, &catalog.linked(item), None, &offered).unwrap()
     }
 
     fn fit<'a>(plan: &'a GunPlan, module: &str) -> &'a Fit {
@@ -532,9 +533,13 @@ mod tests {
         let Some(catalog) = catalog() else { return };
         let own = [("vsk_94_suppressor".to_owned(), Some("m24x15_muzzle".to_owned()))];
         let offered = |m: &ModuleDef| kind(m) == Some(Kind::Scope) || catalog.has_stats(m);
-        let plan = plan(&catalog, "vsk_94", &own, &catalog.linked("vsk_94"), &offered).unwrap();
+        let plan = plan(&catalog, "vsk_94", &own, &catalog.linked("vsk_94"), None, &offered).unwrap();
         assert!(plan.fits.iter().all(|f| f.kind != Kind::Muzzle));
         assert!(plan.refused.iter().any(|r| r.kind == Kind::Muzzle && r.why.contains("own suppressor")));
+        let factory = super::plan(&catalog, "vsk_94", &own, &catalog.linked("vsk_94"),
+                                  Some("vsk_94_suppressor"), &offered).unwrap();
+        assert!(factory.fits.iter().any(|f| f.kind == Kind::Muzzle));
+        assert!(factory.stock().any(|(_, p)| p.module == "vsk_94_suppressor"));
         // A grip still hangs on its clamp.
         assert!(plan.fits.iter().any(|f| f.kind == Kind::Grip));
     }
@@ -696,7 +701,7 @@ mod second_sights {
     fn planned(catalog: &Catalog, item: &str) -> GunPlan {
         let own: Vec<(String, Option<String>)> =
             catalog.gun(item).unwrap().defaults.iter().map(|e| (e.module.clone(), e.slot.clone())).collect();
-        plan(catalog, item, &own, &catalog.linked(item), &|m| kind(m).is_some()).unwrap()
+        plan(catalog, item, &own, &catalog.linked(item), None, &|m| kind(m).is_some()).unwrap()
     }
 
     /// The second sight fits: each side's slot and its carriers (module, slot).
