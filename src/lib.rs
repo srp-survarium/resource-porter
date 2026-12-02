@@ -12,6 +12,7 @@ pub mod dds_cube;
 pub mod deathmatch_021d;
 pub mod dependency;
 pub mod duty_026;
+pub mod exo_neck_026;
 pub mod keeper_026;
 pub mod lilith;
 pub mod localization_026;

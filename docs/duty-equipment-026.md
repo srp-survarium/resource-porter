@@ -63,6 +63,27 @@ Accounts saved with the v15 suit in the back slot lose it from that slot at
 load (srp `Account::repair`: the item no longer fits slot 3). It stays in
 the inventory and is re-equipped in the torso slot.
 
+### The collar on the helmet (pack exo-neck, 2026-12-02)
+
+STK2 made the exoskeleton one character: the helmet ends at the chin and the
+body's `torso_s` carries the neck, a padded ring from the vest up to the
+helmet's rim and a disc closing it inside, two UV islands (u 0.85-0.93 and
+the disc at u 0.86, v 0.47 of `torso_diffuse`; 129 vertices, 184
+triangles), the only ones weighted to the Neck bone (with Chest). Worn on
+any other torso, the helmet had no neck under it (the owner, 2026-12-02).
+`src/exo_neck_026.rs` (`cargo run --release --example build-exo-neck-026 --
+--base-db … --base-patch … --output packs/exo-neck-1`, the base rows of
+skhid-srp's `release/content.tsv`) moves both islands, vertex bytes and
+texels as they are, to a second surface of the helmet's model, `neck_s`, in
+the body's material; the helmet item draws it as an additional model. Each
+body draws a model of its own without those triangles (its vertex buffer
+unchanged), `ported/<suit>_026/<suit>_exo_torso_s2`: a later pack may not
+replace the file `exo-decals` added for Freedom's body. The full exoskeleton
+draws the same triangles as before, once (renders: no pixel differs); the
+body with any other headwear shows the vest's own neckline and the native
+head's collar, as a stock vest does. Both suits' collar texels are the same.
+The camouflage mask (`exo-camo`) leaves the collar bare, so it loses none.
+
 ## Statistics
 
 | Property | Body | Helmet | Set |
