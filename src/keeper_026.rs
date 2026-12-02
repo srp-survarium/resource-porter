@@ -26,7 +26,7 @@ use std::{
 };
 
 pub const PACK_ID: &str = "keeper-closed";
-pub const PACK_VERSION: &str = "2";
+pub const PACK_VERSION: &str = "3";
 /// Free in the stock dictionary and every Skhid patch and pack (1800-1811
 /// are the STK2 ports, 1815/1816 are planned for the STK2 stalker suit).
 pub const DICT_ID: i32 = 1820;
@@ -105,11 +105,21 @@ const TAB_TRIANGLES: usize = 46;
 /// The turned copy of a tab sits this far outside the native one.
 const TAB_OFFSET: f32 = 0.001;
 /// The fill of a tab's old place: flat at this |x| inside its outline, drawn
-/// from the hinge disc's dark ring (this far from the screw on the texture),
-/// shrunk to this much of the tab's own texture layout.
+/// with the tab's own texels (the stem painted out of them by
+/// `scripts/keeper-closed-026-texture.py`).
 const FILL_X: f32 = 0.111;
-const FILL_DARK: [f32; 2] = [-0.02, 0.05];
-const FILL_SCALE: f32 = 0.15;
+/// A tab's outline points farther than this from its screw (m) are its stem,
+/// where the raised visor's arm stood: they are pulled in to the farthest of
+/// the round part's, position and texture alike.
+const STEM_FROM: f32 = 0.019;
+/// Texels no triangle reads (u, v, width, height): the turned tabs draw the
+/// right tab's texels scaled into them (the texture script copies them
+/// there, with the same mapping).
+const FREE_UV: [f32; 4] = [898.0 / 1024.0, 462.0 / 512.0, 40.0 / 1024.0, 50.0 / 512.0];
+/// The grille's holes are cut out of the texture's alpha: the material
+/// alpha-tests at this, and draws both sides (the turned visor shows faces
+/// the raised one hid from behind).
+const ALPHA_REF: f32 = 0.5;
 /// The flap from the closed plate's top to the brow: columns at these x,
 /// their front (just inside the plate's top) and back (under the brow's
 /// lower edge) as (y, z) for |x| up to 0.075, 0.095 and beyond.
@@ -408,39 +418,79 @@ pub fn close_visor(native: &[u8], eye_y: f32) -> Result<Closed> {
             set_f32(v, 8, z + w * slide[1]);
         }
     }
+    // The stems: each tab's outline points beyond its round part are pulled
+    // in to it along their own direction from the screw, the texture by the
+    // same fraction (the mapping is affine on the tab), on the vertices the
+    // shell shares, so the hinge disc closes around the screw.
+    let mut stems = BTreeMap::new();
+    for side in [&RIGHT_TAB, &LEFT_TAB] {
+        let s = usize::from(side[13]);
+        let (sp, su) = (position(s), uv(s));
+        let distance = |v: usize| {
+            let p = position(v);
+            ((p[1] - sp[1]).powi(2) + (p[2] - sp[2]).powi(2)).sqrt()
+        };
+        let outline = side[..TAB_OUTLINE].iter().map(|&v| usize::from(v));
+        let round = outline
+            .clone()
+            .map(distance)
+            .filter(|&d| d <= STEM_FROM)
+            .fold(0.0, f32::max);
+        let round_x = outline
+            .clone()
+            .filter(|&v| distance(v) <= STEM_FROM)
+            .map(|v| position(v)[0].abs())
+            .sum::<f32>()
+            / outline.clone().filter(|&v| distance(v) <= STEM_FROM).count() as f32;
+        for v in outline.filter(|&v| distance(v) > STEM_FROM) {
+            let (p, t) = (position(v), uv(v));
+            let f = round / distance(v);
+            let mut bytes = vertex(v).to_vec();
+            set_f32(&mut bytes, 0, round_x * sp[0].signum());
+            set_f32(&mut bytes, 4, sp[1] + (p[1] - sp[1]) * f);
+            set_f32(&mut bytes, 8, sp[2] + (p[2] - sp[2]) * f);
+            set_f32(&mut bytes, 28, su[0] + (t[0] - su[0]) * f);
+            set_f32(&mut bytes, 32, su[1] + (t[1] - su[1]) * f);
+            vertices[v].copy_from_slice(&bytes);
+            stems.insert(v, bytes);
+        }
+    }
+    ensure!(stems.len() == 6, "{} stem points, not three a tab", stems.len());
     // The tabs' old place: their triangles on copies of their vertices,
-    // flat inside the outline and in the disc's dark metal.
+    // flat inside the outline, with their own texels.
     let mut fill = BTreeMap::new();
     for side in [&RIGHT_TAB, &LEFT_TAB] {
-        let screw_uv = uv(side[13].into());
         for (k, &v) in side.iter().enumerate() {
             let v = usize::from(v);
-            let mut bytes = vertex(v).to_vec();
+            let mut bytes = stems.get(&v).cloned().unwrap_or_else(|| vertex(v).to_vec());
             if k >= TAB_OUTLINE {
                 let x = f32_at(&bytes, 0);
                 set_f32(&mut bytes, 0, FILL_X * x.signum());
-            }
-            let own = uv(v);
-            for c in 0..2 {
-                set_f32(
-                    &mut bytes,
-                    28 + c * 4,
-                    screw_uv[c] + FILL_DARK[c] + FILL_SCALE * (own[c] - screw_uv[c]),
-                );
             }
             fill.insert(v, vertices.len());
             vertices.push(bytes);
         }
     }
-    // The tabs, turned with the visor on the screws.
+    // The tabs, turned with the visor on the screws, drawn with the right
+    // tab's texels scaled into the free ones (the left tab mirrors it).
+    let right_uv: Vec<[f32; 2]> = RIGHT_TAB.iter().map(|&v| uv(v.into())).collect();
+    let low = [0, 1].map(|c| right_uv.iter().map(|t| t[c]).fold(f32::MAX, f32::min));
+    let high = [0, 1].map(|c| right_uv.iter().map(|t| t[c]).fold(f32::MIN, f32::max));
+    let scale = f32::min(FREE_UV[2] / (high[0] - low[0]), FREE_UV[3] / (high[1] - low[1]));
     let mut copy = BTreeMap::new();
-    for &v in &tab {
-        let mut bytes = vertex(v).to_vec();
-        let x = f32_at(&bytes, 0);
-        set_f32(&mut bytes, 0, x + TAB_OFFSET * x.signum());
-        turn_vertex(&mut bytes, pivot, angle);
-        copy.insert(v, vertices.len());
-        vertices.push(bytes);
+    for side in [&RIGHT_TAB, &LEFT_TAB] {
+        for (k, &v) in side.iter().enumerate() {
+            let v = usize::from(v);
+            let mut bytes = vertex(v).to_vec();
+            let x = f32_at(&bytes, 0);
+            set_f32(&mut bytes, 0, x + TAB_OFFSET * x.signum());
+            turn_vertex(&mut bytes, pivot, angle);
+            for c in 0..2 {
+                set_f32(&mut bytes, 28 + c * 4, FREE_UV[c] + (right_uv[k][c] - low[c]) * scale);
+            }
+            copy.insert(v, vertices.len());
+            vertices.push(bytes);
+        }
     }
     // The flap, a strip of quads, wound as the native triangles (counter-
     // clockwise about the normal), normal up and forward.
@@ -638,14 +688,20 @@ pub fn build(
     let work = output.join("work");
     fs::create_dir_all(&work)?;
     let dds = work.join("diffuse.dds");
-    crate::armor::convert_texture(diffuse, &dds, crate::manifest::TextureCompression::Dxt1)?;
+    crate::armor::convert_texture(diffuse, &dds, crate::manifest::TextureCompression::Dxt5)?;
     let texture = crate::duty_026::texture_dds(&fs::read(&dds)?, TEXTURE, true)?;
     fs::remove_dir_all(&work)?;
     add_file(output, &format!("{TEXTURE}.dds"), &texture, &mut operations)?;
+    let mut options = BinaryConfig::parse(&db.read(&format!("{NATIVE_TEXTURE}.options"))?)?;
+    ensure!(
+        value::value_at(&options.root, "options.format") == Some(&V::String("DXT1".into())),
+        "{NATIVE_TEXTURE}.options is not DXT1"
+    );
+    options.root.set_path("options.format", V::String("DXT5".into()))?;
     add_file(
         output,
         &format!("{TEXTURE}.options"),
-        &db.read(&format!("{NATIVE_TEXTURE}.options"))?,
+        &options.to_bytes()?,
         &mut operations,
     )?;
     let mut material = BinaryConfig::parse(&db.read(NATIVE_MATERIAL)?)?;
@@ -661,6 +717,18 @@ pub fn build(
         diffuse_key,
         V::String(TEXTURE.trim_start_matches("textures/").into()),
     )?;
+    for (key, from, to) in [
+        ("two_sided", V::Boolean(false), V::Boolean(true)),
+        ("use_alpha_test", V::Boolean(false), V::Boolean(true)),
+        ("alpha_ref", V::Float(0.25), V::Float(ALPHA_REF)),
+    ] {
+        let path = format!("material.g_stage.effect.{key}.value");
+        ensure!(
+            value::value_at(&material.root, &path) == Some(&from),
+            "{NATIVE_MATERIAL}: {key} is not {from:?}"
+        );
+        material.root.set_path(&path, to)?;
+    }
     add_file(output, MATERIAL, &material.to_bytes()?, &mut operations)?;
 
     // The model: the native files, the closed mesh and its counts, and the

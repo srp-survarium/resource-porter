@@ -509,6 +509,8 @@ pub struct ArmorTextureSpec {
 #[serde(rename_all = "snake_case")]
 pub enum TextureCompression {
     Dxt1,
+    /// Colour with an alpha channel (an alpha-tested texture's cut-outs).
+    Dxt5,
     Dxt5Normal,
 }
 

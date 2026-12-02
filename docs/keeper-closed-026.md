@@ -18,7 +18,7 @@ rim and underside and the two arms, all above the brow (y > 1.735) and in
 front (z > 0). Its arms end in the two teardrop tabs of the shell's side
 band, each on a screw (vertices 163 and 492, y 1.7235, z 0.0117): the hinge.
 
-## The closed pose (pack version 2)
+## The closed pose (pack version 3)
 
 Version 1 only turned the visor 58 degrees about the screws. The owner saw
 three faults: the grille sat over the forehead, not the eyes; the front of
@@ -40,21 +40,36 @@ standing on the side. Version 2:
 * **The forehead.** Lowered, the plate's top is under the brow (the shell's
   front edge, y 1.748): a flap of 16 triangles closes the gap from just
   inside the plate's top to under the brow, in the dome's lit metal.
-* **The hinge.** The tabs turn with the visor (a copy, 1 mm outside); the
-  native tabs' triangles stay in place as the fill of their old footprint,
-  on copies of their vertices flat inside the outline and drawn from the
-  hinge disc's dark ring, so the shell around them keeps its texture and no
-  raised stem is left.
+* **The hinge.** The tabs turn with the visor (a copy, 1 mm outside), drawn
+  with the right tab's texels scaled (0.64) into texels no triangle reads
+  (`FREE_UV`, 898, 462, 40 x 50 of the 1024 x 512 texture). Each tab's stem,
+  the three outline points more than 19 mm from its screw where the raised
+  visor's arm stood (4.3 cm out and 1 cm proud of the shell), is pulled in to
+  the round part along its own direction, its texture coordinates by the same
+  fraction, on the vertices the shell shares: the hinge disc closes around
+  the screw. The native tabs' triangles stay as the fill of the round part,
+  on copies of their vertices flat inside the outline, with their own
+  texels; the turned copy covers them. Version 2 kept the stem's outline,
+  and the owner saw it standing where the raised visor left it.
 * **The baked darkness.** The helmet has its own diffuse texture,
   `textures/character/human/edge_assault_05/edge_assault_05_helmet_closed`
-  (DXT1, the native options), and its own material naming it.
-  `scripts/keeper-closed-026-texture.py` makes it from the native one: the
-  dome, the brow wedge, the visor's underside and the arms' inner faces are
-  lifted to the shell's lit level (lit metal cloned from the dome's middle
-  where they were dark, a gain elsewhere); every other texel is native.
+  (DXT5, the native options but the format), and its own material naming
+  it. `scripts/keeper-closed-026-texture.py` makes it from the native one:
+  the dome, the brow wedge, the visor's underside and the arms' inner faces
+  are lifted to the shell's lit level (lit metal cloned from the dome's
+  middle where they were dark, a gain elsewhere); the stems' texels are the
+  hinge disc continued around the screw (the disc's triangles reach over
+  them now), and the free texels hold the turned tabs' copy.
+* **The grille, open.** The grille's 32 holes (3.7 texels across on the
+  plate's outer face) have alpha 0 there and where each goes through to the
+  inner face, along the outer face's normal (the plate is a hollow box 2.3 to
+  2.6 cm thick; 2.4 texels there). The material alpha-tests at 0.5
+  (`use_alpha_test`, `alpha_ref`; the faces pack's hair does the same on a
+  character) and draws both sides (`two_sided`): the turned visor shows faces
+  the raised one only showed from the front, such as the plate's top rim.
 
 Nothing else changes: the normal, specular and fresnel maps are the native
-ones, and the model's other files are copied as they are but its settings,
+ones (the turned tabs' copy reads them at the free texels, flat there), and the model's other files are copied as they are but its settings,
 which name the new material.
 
 ## The item
