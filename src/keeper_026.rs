@@ -116,6 +116,10 @@ const STEM_FROM: f32 = 0.019;
 /// screw (m) are the disc's rim, where its cone meets the shell.
 const RIM_FROM: f32 = 0.0305;
 const RIM_TO: f32 = 0.035;
+/// The shell's open edges within this of a screw (m) are the slot's opening
+/// the arm went in by: this many, one loop a side.
+const CAP_WITHIN: f32 = 0.06;
+const SLOT_EDGES: usize = 9;
 /// Texels no triangle reads (u, v, width, height): the turned tabs draw the
 /// right tab's texels scaled into them (the texture script copies them
 /// there, with the same mapping).
@@ -560,6 +564,64 @@ pub fn close_visor(native: &[u8], eye_y: f32) -> Result<Closed> {
         flap.push([f1, b1, b0]);
     }
 
+    // The slot's opening: the arm went into the shell there, its root
+    // closing the shell's open edges (a loop through the slot's points and
+    // the stem's tip). The turned arm leaves it open; a fan caps it, on
+    // copies of the shell's points (as lowered) and their texels, about
+    // their middle.
+    let key = |i: usize| position(i).map(|c| (c * 1e5).round() as i64);
+    let mut open: BTreeMap<([i64; 3], [i64; 3]), usize> = BTreeMap::new();
+    let mut at_key: BTreeMap<[i64; 3], usize> = BTreeMap::new();
+    for t in triangles.iter().filter(|t| !visor[t[0]]) {
+        for (a, b) in [(t[0], t[1]), (t[1], t[2]), (t[2], t[0])] {
+            let (ka, kb) = (key(a), key(b));
+            at_key.entry(ka).or_insert(a);
+            at_key.entry(kb).or_insert(b);
+            *open.entry(if ka < kb { (ka, kb) } else { (kb, ka) }).or_default() += 1;
+        }
+    }
+    let mut cap = Vec::new();
+    for side in [&RIGHT_TAB, &LEFT_TAB] {
+        let sp = position(side[13].into());
+        let near = |k: &[i64; 3]| {
+            let p = position(at_key[k]);
+            p[0] * sp[0] > 0.0 && yz(p, sp) < CAP_WITHIN
+        };
+        let edges: Vec<([i64; 3], [i64; 3])> = open
+            .iter()
+            .filter(|&(e, &count)| count == 1 && near(&e.0) && near(&e.1))
+            .map(|(e, _)| *e)
+            .collect();
+        ensure!(edges.len() == SLOT_EDGES, "{} open edges at a hinge, not {SLOT_EDGES}", edges.len());
+        // The edges as one loop.
+        let mut ring = vec![edges[0].0, edges[0].1];
+        while ring.len() <= edges.len() {
+            let (last, before) = (ring[ring.len() - 1], ring[ring.len() - 2]);
+            let next = edges
+                .iter()
+                .find_map(|&(a, b)| {
+                    (a == last && b != before).then_some(b).or((b == last && a != before).then_some(a))
+                })
+                .context("the slot's open edges are not one loop")?;
+            ring.push(next);
+        }
+        ensure!(ring[0] == ring[edges.len()], "the slot's open edges are not one loop");
+        ring.pop();
+        let first = vertices.len();
+        for k in &ring {
+            vertices.push(vertices[at_key[k]].clone());
+        }
+        let mut middle = vertices[first].clone();
+        for at in [0, 4, 8, 28, 32] {
+            let mean = ring.iter().map(|k| f32_at(&vertices[at_key[k]], at)).sum::<f32>() / ring.len() as f32;
+            set_f32(&mut middle, at, mean);
+        }
+        let centre = vertices.len();
+        vertices.push(middle);
+        for i in 0..ring.len() {
+            cap.push([centre, first + i, first + (i + 1) % ring.len()]);
+        }
+    }
     let all: Vec<[usize; 3]> = triangles
         .iter()
         .map(|t| {
@@ -576,6 +638,7 @@ pub fn close_visor(native: &[u8], eye_y: f32) -> Result<Closed> {
                 .map(|t| t.map(|v| copy[&v])),
         )
         .chain(flap)
+        .chain(cap)
         .collect();
     let count = vertices.len();
     ensure!(count <= usize::from(u16::MAX), "too many vertices");
