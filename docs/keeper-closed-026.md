@@ -18,7 +18,7 @@ rim and underside and the two arms, all above the brow (y > 1.735) and in
 front (z > 0). Its arms end in the two teardrop tabs of the shell's side
 band, each on a screw (vertices 163 and 492, y 1.7235, z 0.0117): the hinge.
 
-## The closed pose (pack version 5)
+## The closed pose (pack version 6)
 
 Version 1 only turned the visor 58 degrees about the screws. The owner saw
 three faults: the grille sat over the forehead, not the eyes; the front of
@@ -74,10 +74,25 @@ standing on the side. Version 2:
   bevels and shine would show it in the light. A normal taken from a turned
   texel is turned back by that angle (the native normal map's X runs along
   +u, Y along -v, as its rim shows); past the rim it is flat.
+* **The raised visor's shadow.** Every native map has it baked into what
+  the raised visor covered: the diffuse near black, the roughness (gloss)
+  and fresnel at half their level (0.064 against 0.132, 0.144 against 0.355
+  on the dome), so in the game the uncovered parts looked shadowed even with
+  the diffuse lifted. The script finds how much of each shell texel's sky
+  the raised visor blocked (24 rays about its normal, out to 12 cm) and
+  lifts the occluded texels of each map to the level of the same island's
+  open ones around them (the brow wedge, covered nearly whole, to every
+  island's open level); the diffuse of the dome, the brow wedge and the
+  visor's inner faces is the relight above.
 * **The grille, open.** The grille's 32 holes (3.7 texels across on the
-  plate's outer face) have alpha 0 there and where each goes through to the
-  inner face, along the outer face's normal (the plate is a hollow box 2.3 to
-  2.6 cm thick; 2.4 texels there). The material alpha-tests at 0.5
+  plate's outer face) have alpha 0, and so has the plate's inner face behind
+  them all (the plate is a hollow box 2.3 to 2.6 cm thick: holes cut only
+  straight through showed the inner face at any slant; owner, in the game).
+  The texture's mip levels are the script's: alpha stays 0 or 1 and as many
+  texels stay clear at each level as keep the holes' share, those whose
+  blocks held the most of them (ImageMagick's averaged levels closed them
+  from the fourth, so the grille was shut at a distance), the window
+  clear where it covers half a texel. The material alpha-tests at 0.5
   (`use_alpha_test`, `alpha_ref`; the faces pack's hair does the same on a
   character) and draws both sides (`two_sided`): the turned visor shows faces
   the raised one only showed from the front, such as the plate's top rim.
@@ -112,20 +127,21 @@ python3 -I scripts/keeper-closed-026-texture.py \
     --roughness-map …_smap.dds --fresnel-map …_fmap.dds \
     --output work/diffuse.png --normal-output work/normal.tga \
     --roughness-output work/roughness.png --fresnel-output work/fresnel.png
+# It also writes work/diffuse-mip1.png to -mip10.png, which the build reads.
 # ImageMagick runs sandboxed in the working folder: run from a folder that
 # holds both the texture and the pack.
 cargo run --release --example build-keeper-closed-026 -- \
     --base-db RETAIL/resources.db --base-patch …patch_12 … --base-patch …patch_24 \
     --diffuse work/diffuse.png --normal work/normal.tga --roughness work/roughness.png \
-    --fresnel work/fresnel.png --output packs/keeper-closed-5
+    --fresnel work/fresnel.png --output packs/keeper-closed-6
 python3 -I scripts/render-keeper-closed-026-icon.py \
     --open-model <native edge_assault_05_helmet_s/converted_model> \
-    --closed-model packs/keeper-closed-5/files/models/character/human/edge/edge_assault_05_helmet_closed.skinned_model/render/edge_assault_05_helmet_s/converted_model \
+    --closed-model packs/keeper-closed-6/files/models/character/human/edge/edge_assault_05_helmet_closed.skinned_model/render/edge_assault_05_helmet_s/converted_model \
     --texture …/edge_assault_05_helmet.dds --normal-map …_nmap.dds --specular-map …_smap.dds \
-    --closed-texture packs/keeper-closed-5/files/textures/character/human/edge_assault_05/edge_assault_05_helmet_closed.dds \
+    --closed-texture packs/keeper-closed-6/files/textures/character/human/edge_assault_05/edge_assault_05_helmet_closed.dds \
     --lobby-swf <flash_movies/lobby_menu.swf players have> \
-    --output packs/keeper-closed-5/icons/r14c06.png --work icon-work
-vostok-port pack check --pack packs/keeper-closed-5 --base-db … --base-patch …
+    --output packs/keeper-closed-6/icons/r14c06.png --work icon-work
+vostok-port pack check --pack packs/keeper-closed-6 --base-db … --base-patch …
 ```
 
 The base patches are skhid-srp's `base` rows of `release/content.tsv` (12, 14, 17, 19

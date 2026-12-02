@@ -18,9 +18,11 @@ past its edge). The texture is twice as high: the turned discs draw the
 native texels from its lower half.
 
 The grille's 32 holes are open: alpha 0 in each hole on the plate's outer
-face and where the hole goes through to its inner face (the material
-alpha-tests). Every other texel is the native one, opaque. Writes an RGBA
-PNG for `examples/build-keeper-closed-026.rs --diffuse`, and the helmet's own
+face, and on the plate's inner face behind them all (the material
+alpha-tests). Every other texel
+is the native one, opaque. Writes an RGBA PNG for
+`examples/build-keeper-closed-026.rs --diffuse` and its mip levels beside it
+(`<name>-mip<k>.png`, the grille kept open at each), and the helmet's own
 normal (TGA, X in red and Y in green, for DXT5nm), roughness and fresnel maps
 (PNG), the native ones with the stems and slots done the same way (the native
 maps keep the stem's bevels and shine, so the stem would still show in the
@@ -63,8 +65,18 @@ SIZE = (1024, 512)
 GRILLE = (55, 160, 142, 350)
 HOLE_LUMA = 0.055
 HOLES = 32
+# The inner face's window behind them: points this far apart (texels).
+WINDOW_STEP = 3
 # The visor: the vertices above the brow and in front (src/keeper_026.rs).
 VISOR_MIN_Y = 1.735
+# The raised visor's shadow on the rest of the shell: rays per texel, how
+# far they look (m), and how far the lit level is taken from (texels).
+# A texel this occluded is lifted fully, by at most UNSHADE_GAIN.
+OCCLUSION_RAYS = 24
+OCCLUSION_REACH = 0.12
+UNSHADE_REACH = 24
+UNSHADE_FULL = 0.15
+UNSHADE_GAIN = 6
 # The dome's lit middle, below its three triangles: the metal cloned in.
 SOURCE_UV = (0.385, 0.725, 0.585, 0.86)
 LUMA = np.array([0.299, 0.587, 0.114])
@@ -156,6 +168,108 @@ def relight(rgb, label, targets, box, radius=10, grow=3):
         rim = (1 - rim_w)[..., None] * np.clip(rgb * rim_g[..., None], 0, 1) + rim_w[..., None] * metal
         out[zone] = np.where(m[zone][:, None], inside[zone], rim[zone])
     return np.clip(out, 0, 1)
+
+
+def texel_points(faces, uv, p, keep, size):
+    """(y, x, point, normal) of every texel of the triangles in `keep`: where
+    it is on the surface (the left half's mirrored charts fold onto the
+    right's texels, so a texel can be on two triangles: both listed)."""
+    w, h = size
+    ys, xs, points, normals = [], [], [], []
+    for f in faces:
+        if not keep[f].all():
+            continue
+        q = uv[f] * [w, h]
+        if q[:, 0].max() > w:
+            q[:, 0] -= w
+        x0, y0 = np.maximum(np.floor(q.min(0)).astype(int), 0)
+        x1, y1 = np.minimum(np.ceil(q.max(0)).astype(int), [w - 1, h - 1])
+        gy, gx = np.mgrid[y0:y1 + 1, x0:x1 + 1]
+        c = np.stack([gx.ravel() + 0.5, gy.ravel() + 0.5], 1)
+        e1, e2, d = q[1] - q[0], q[2] - q[0], c - q[0]
+        det = e1[0] * e2[1] - e1[1] * e2[0]
+        if abs(det) < 1e-9:
+            continue
+        l1 = (d[:, 0] * e2[1] - d[:, 1] * e2[0]) / det
+        l2 = (e1[0] * d[:, 1] - e1[1] * d[:, 0]) / det
+        inside = (l1 >= 0) & (l2 >= 0) & (l1 + l2 <= 1)
+        if not inside.any():
+            continue
+        l1, l2 = l1[inside], l2[inside]
+        pts = p[f[0]] + l1[:, None] * (p[f[1]] - p[f[0]]) + l2[:, None] * (p[f[2]] - p[f[0]])
+        n = np.cross(p[f[1]] - p[f[0]], p[f[2]] - p[f[0]])
+        ys.append(gy.ravel()[inside]); xs.append(gx.ravel()[inside]); points.append(pts)
+        normals.append(np.repeat((n / np.linalg.norm(n))[None], len(pts), 0))
+    return np.concatenate(ys), np.concatenate(xs), np.concatenate(points), np.concatenate(normals)
+
+
+def visor_occlusion(faces, uv, p, island, size):
+    """How much of each shell texel's sky the raised visor blocked (0 to 1):
+    the share of OCCLUSION_RAYS rays about its normal, out to OCCLUSION_REACH,
+    that meet a visor triangle. Every map baked that darkness in (the
+    diffuse, and the roughness and fresnel at half their level)."""
+    below = {island[i] for i in range(len(p)) if p[i, 1] <= VISOR_MIN_Y or p[i, 2] <= 0}
+    visor = np.array([island[i] not in below for i in range(len(p))])
+    in_visor = visor[faces[:, 0]]
+    shell = ~visor
+    ys, xs, pts, nrm = texel_points(faces, uv, p, shell, size)
+    tris = p[faces[in_visor]]
+    # Directions about +z, cosine-weighted (a golden spiral), turned onto
+    # each normal.
+    k = np.arange(OCCLUSION_RAYS) + 0.5
+    r, a = np.sqrt(k / OCCLUSION_RAYS), k * np.pi * (3 - np.sqrt(5))
+    local = np.stack([r * np.cos(a), r * np.sin(a), np.sqrt(1 - r * r)], 1)
+    helper = np.where(np.abs(nrm[:, :1]) < 0.9, [[1.0, 0, 0]], [[0, 1.0, 0]])
+    t1 = np.cross(nrm, helper); t1 /= np.linalg.norm(t1, axis=1)[:, None]
+    t2 = np.cross(nrm, t1)
+    hit = np.zeros(len(pts))
+    origin = pts + nrm * 1e-4
+    for d in local:
+        ray = d[0] * t1 + d[1] * t2 + d[2] * nrm
+        blocked = np.zeros(len(pts), bool)
+        for a0, a1, a2 in tris:
+            e1, e2 = a1 - a0, a2 - a0
+            pv = np.cross(ray, e2)
+            det = pv @ e1
+            ok = np.abs(det) > 1e-12
+            inv = np.where(ok, 1 / np.where(ok, det, 1), 0)
+            tv = origin - a0
+            u = np.einsum('ij,ij->i', tv, pv) * inv
+            qv = np.cross(tv, e1)
+            v = np.einsum('ij,ij->i', ray, qv) * inv
+            t = (qv @ e2) * inv
+            blocked |= ok & (u >= 0) & (v >= 0) & (u + v <= 1) & (t > 0) & (t < OCCLUSION_REACH)
+        hit += blocked
+    occlusion = np.zeros((size[1], size[0]))
+    np.maximum.at(occlusion, (ys, xs), hit / OCCLUSION_RAYS)
+    return occlusion
+
+
+def unshade(image, occlusion, label):
+    """The raised visor's darkness out of one map: each occluded texel
+    lifted by the gain that brings the occluded texels around it to the
+    level of the same island's open texels around it, or of all its open
+    texels where none is near (an island the visor covered nearly whole, as
+    the brow wedge, takes the level of every island's open texels)."""
+    lum = image @ LUMA
+    out = image.copy()
+    keys = np.unique(label[occlusion > 0])
+    everywhere = np.isin(label, keys) & (occlusion == 0)
+    for key in keys:
+        m = label == key
+        clear, shaded = m & (occlusion == 0), m & (occlusion > 0)
+        if clear.sum() < shaded.sum():
+            target = np.full(lum.shape, lum[everywhere].mean())
+        else:
+            # Far from any open texel: the island's open level.
+            near = blur(clear.astype(float), UNSHADE_REACH)
+            target = np.where(near > 0.02, masked_blur(lum, clear, UNSHADE_REACH), lum[clear].mean())
+        level = masked_blur(lum, shaded, 6)
+        gain = np.clip(target / np.maximum(level, 1e-3), 1, UNSHADE_GAIN)
+        weight = np.clip(occlusion / UNSHADE_FULL, 0, 1)
+        lift = 1 + (gain - 1) * weight
+        out[shaded] = np.clip(image[shaded] * lift[shaded][:, None], 0, 1)
+    return out
 
 
 def polygon_mask(faces, uv, keep, size):
@@ -394,6 +508,40 @@ def through_holes(holes, faces, uv, p):
     return out
 
 
+def inner_window(holes, faces, uv, p):
+    """The plate's inner face behind the holes, as circles (x, y, radius in
+    texels): the plate is a hollow box 2.3 to 2.6 cm thick, so a hole only
+    cut straight through shows the inner face at any slant. Points every
+    WINDOW_STEP texels over the holes' area grown by one spacing, through to
+    the inner face as the holes are."""
+    centres = np.array([(x, y) for x, y, _ in holes])
+    spacing = np.median([np.sort(np.hypot(*(centres - c).T))[1] for c in centres])
+    x0, y0 = np.maximum(centres.min(0) - spacing, GRILLE[:2])
+    x1, y1 = np.minimum(centres.max(0) + spacing, GRILLE[2:])
+    points = [(x, y, WINDOW_STEP * 0.75) for y in np.arange(y0, y1, WINDOW_STEP) for x in np.arange(x0, x1, WINDOW_STEP)]
+    return through_holes(points, faces, uv, p)
+
+
+def mip_chain(rgb, holes, window):
+    """The texture's mip levels, down to 1 x 1: colour averaged; alpha (0 or
+    1, alpha-tested) clear where the window covers half a texel, and at as
+    many texels as keep the holes' share, those whose blocks held the most of
+    them, so the grille stays open at a distance (an average would close its
+    holes from the fourth level)."""
+    share = holes.mean()
+    levels = [np.dstack([rgb, 1.0 - (holes | window)])]
+    colour, hole, open_ = rgb, holes.astype(float), window.astype(float)
+    half = lambda a: a.reshape(a.shape[0] // 2, 2, a.shape[1] // 2, 2, *a.shape[2:]).mean((1, 3))
+    while colour.shape[0] > 1 or colour.shape[1] > 1:
+        colour, hole, open_ = half(colour), half(hole), half(open_)
+        clear = open_ >= 0.5
+        n = int(round(share * hole.size))
+        if n:
+            clear.flat[np.argsort(-hole, axis=None, kind='stable')[:n]] = True
+        levels.append(np.dstack([colour, 1.0 - clear]))
+    return levels
+
+
 def open_holes(alpha, holes):
     ys, xs = np.mgrid[0:alpha.shape[0], 0:alpha.shape[1]] + 0.5
     for x, y, r in holes:
@@ -427,12 +575,27 @@ def main():
     for name, (v, _) in ISLANDS.items():
         m = label == island[v]
         print(f'{name}: {m.sum()} texels, luminance {np.mean(rgb[m] @ LUMA):.3f} -> {np.mean(out[m] @ LUMA):.3f}')
+    # The rest of the shell under the raised visor (the islands above are
+    # lifted whole).
+    occlusion = visor_occlusion(faces, uv, p, island, (w, h))
+    relit = np.isin(label, [island[v] for v, _ in ISLANDS.values()])
+    rest = np.where(relit, 0, occlusion)
+    shaded = rest > 0
+    before = out.copy()
+    out = unshade(out, rest, label)
+    print(f'the rest of the shell under the raised visor: {shaded.sum()} texels, luminance '
+          f'{np.mean(before[shaded] @ LUMA):.3f} -> {np.mean(out[shaded] @ LUMA):.3f}')
     # The other maps: the stems and slots out of them the same way; each
     # map's lower half is its native texels (relit), for the turned discs.
     nmap = np.asarray(Image.open(a.normal_map).convert('RGBA'), float) / 255
     normal = np.dstack([nmap[..., 3] * 2 - 1, nmap[..., 1] * 2 - 1])
     rough = np.asarray(Image.open(a.roughness_map).convert('RGB'), float) / 255
     fres = np.asarray(Image.open(a.fresnel_map).convert('RGB'), float) / 255
+    shaded = occlusion > 0
+    for name, image in (('roughness', rough), ('fresnel', fres)):
+        before = image[shaded] @ LUMA
+        image[:] = unshade(image, occlusion, label)
+        print(f'{name} under the raised visor: {shaded.sum()} texels, {before.mean():.3f} -> {np.mean(image[shaded] @ LUMA):.3f}')
     maps = [(out, False), (normal, True), (rough, False), (fres, False)]
     assert all(m.shape[:2] == (h, w) for m, _ in maps), 'the maps are not all of one size'
     plan = plan_stems(faces, uv, slot_walls(faces, p, island))
@@ -442,15 +605,17 @@ def main():
     print(f'tab stems and slots painted out: {len(plan[0])} texels of each map')
     out, normal, rough, fres = (np.concatenate([image, b]) for (image, _), b in zip(maps, below))
     holes = grille_holes(rgb)
-    inner = through_holes(holes, faces, uv, p)
-    alpha = np.ones((h, w))
-    open_holes(alpha, holes + inner)
-    alpha = np.concatenate([alpha, np.ones((h, w))])
-    print(f'grille: {len(holes)} holes open on the outer face (radius {np.mean([r for *_, r in holes]):.1f} texels) '
-          f'and on the inner face (radius {np.mean([r for *_, r in inner]):.1f}); {int((alpha == 0).sum())} texels clear')
+    window = inner_window(holes, faces, uv, p)
+    hole_alpha, window_alpha = np.ones((2 * h, w)), np.ones((2 * h, w))
+    open_holes(hole_alpha, holes)
+    open_holes(window_alpha, window)
+    print(f'grille: {len(holes)} holes open on the outer face (radius {np.mean([r for *_, r in holes]):.1f} texels, '
+          f'{int((hole_alpha == 0).sum())} texels), the inner face open behind them ({int((window_alpha == 0).sum())} texels)')
     a.output.parent.mkdir(parents=True, exist_ok=True)
-    rgba = np.dstack([out, alpha])
-    Image.fromarray((rgba * 255 + 0.5).astype(np.uint8), 'RGBA').save(a.output)
+    chain = mip_chain(out, hole_alpha == 0, window_alpha == 0)
+    for k, level in enumerate(chain):
+        path = a.output if k == 0 else a.output.with_name(f'{a.output.stem}-mip{k}{a.output.suffix}')
+        Image.fromarray((np.clip(level, 0, 1) * 255 + 0.5).astype(np.uint8), 'RGBA').save(path)
     xy = np.clip(normal, -1, 1)
     z = np.sqrt(np.clip(1 - (xy ** 2).sum(-1), 0, 1))
     rgb_n = np.dstack([xy[..., 0] * 0.5 + 0.5, xy[..., 1] * 0.5 + 0.5, z * 0.5 + 0.5])
@@ -458,7 +623,7 @@ def main():
     Image.fromarray((np.clip(rough, 0, 1) * 255 + 0.5).astype(np.uint8), 'RGB').save(a.roughness_output)
     Image.fromarray((np.clip(fres, 0, 1) * 255 + 0.5).astype(np.uint8), 'RGB').save(a.fresnel_output)
     if a.compare:
-        Image.fromarray((np.vstack([rgb, (out * alpha[..., None])[:h]]) * 255 + 0.5).astype(np.uint8)).save(a.compare)
+        Image.fromarray((np.vstack([rgb, (out * chain[0][..., 3:])[:h]]) * 255 + 0.5).astype(np.uint8)).save(a.compare)
     print('wrote', a.output, a.normal_output, a.roughness_output, a.fresnel_output)
 
 

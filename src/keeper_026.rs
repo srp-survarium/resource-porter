@@ -26,7 +26,7 @@ use std::{
 };
 
 pub const PACK_ID: &str = "keeper-closed";
-pub const PACK_VERSION: &str = "5";
+pub const PACK_VERSION: &str = "6";
 /// Free in the stock dictionary and every Skhid patch and pack (1800-1811
 /// are the STK2 ports, 1815/1816 are planned for the STK2 stalker suit).
 pub const DICT_ID: i32 = 1820;
@@ -706,8 +706,33 @@ fn add_file(files: &Path, path: &str, bytes: &[u8], operations: &mut Vec<Operati
     Ok(())
 }
 
+/// The diffuse as DXT5 with its mip levels as the texture script made them
+/// (`<name>-mip<k>.png` beside it, down to 1 x 1: the grille's holes kept
+/// open at each, which ImageMagick's own levels would average shut).
+fn diffuse_dds(source: &Path, output: &Path) -> Result<()> {
+    let stem = source.file_stem().and_then(|s| s.to_str()).context("the diffuse's name")?;
+    let levels: Vec<PathBuf> = (1..)
+        .map(|k| source.with_file_name(format!("{stem}-mip{k}.png")))
+        .take_while(|p| p.exists())
+        .collect();
+    ensure!(levels.len() == 10, "{} mip levels beside {} (a 1024 x 1024 texture has 10)", levels.len(), source.display());
+    let result = std::process::Command::new("magick")
+        .args(["-define", "dds:compression=dxt5", "-define", "dds:mipmaps=fromlist"])
+        .arg(source)
+        .args(&levels)
+        .arg(output)
+        .output()
+        .context("starting ImageMagick")?;
+    ensure!(
+        result.status.success(),
+        "ImageMagick failed: {}",
+        String::from_utf8_lossy(&result.stderr).trim()
+    );
+    Ok(())
+}
+
 /// The helmet's own maps, made by `scripts/keeper-closed-026-texture.py`:
-/// the diffuse (RGBA, the grille's holes clear), the normal map (a TGA, X in
+/// the diffuse (RGBA, the grille's holes clear; its mip levels beside it), the normal map (a TGA, X in
 /// red and Y in green), the roughness and the fresnel.
 pub struct Maps {
     pub diffuse: PathBuf,
@@ -754,7 +779,11 @@ pub fn build(
         (&maps.fresnel, "_fmap", C::Dxt1, false),
     ] {
         let dds = work.join(format!("map{suffix}.dds"));
-        crate::armor::convert_texture(source, &dds, compression)?;
+        if suffix.is_empty() {
+            diffuse_dds(source, &dds)?;
+        } else {
+            crate::armor::convert_texture(source, &dds, compression)?;
+        }
         let name = format!("{TEXTURE}{suffix}");
         let texture = crate::duty_026::texture_dds(&fs::read(&dds)?, &name, srgb)?;
         add_file(output, &format!("{name}.dds"), &texture, &mut operations)?;
