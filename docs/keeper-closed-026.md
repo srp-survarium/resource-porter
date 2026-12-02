@@ -51,7 +51,10 @@ standing on the side. Version 2:
   the arm's root that lay in the slot (turned with the visor) stand above
   it, and are lowered onto it: only how far out they stand changes, so
   nothing opens (version 3 pulled the stem in to the round part and cut a
-  hole: the shell does not reach under the stem). The native tabs'
+  hole: the shell does not reach under the stem). The slot's opening the
+  arm went in by (the shell's open edges there, a loop of 9 through the
+  slot's points and the stem's tip, which the arm's root closed) is capped
+  by a fan of triangles on the shell's points and texels. The native tabs'
   triangles stay as the fill of their old footprint, on copies of their
   vertices, with their own texels, in which the stem and the slot's notch
   are painted out (below); the turned copy covers the round part. The
