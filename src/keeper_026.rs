@@ -7,11 +7,11 @@
 //! to 0.28d (0.31a2 and 0.46c2 recompress it, and 0.31a2 gives
 //! `edge_helmet_5` another model). The visor is its own UV islands of the
 //! one surface, hinged on the two teardrop tabs of the shell's side band.
-//! Closed, the visor and the tabs turn down about the tabs' screws and the
-//! plate slides down and forward until its grille is on the native head's
-//! eyes (the arms lengthen); the tabs' old place is filled with the hinge
-//! disc's dark metal, a flap closes the gap between the plate and the brow,
-//! and the helmet has its own diffuse texture without the darkness the raised
+//! Closed, the visor and the hinge discs turn down about the tabs' screws and
+//! the plate slides down and forward until its grille is on the native head's
+//! eyes (the arms lengthen); the turned discs cover their old place, a hub of
+//! the disc's dark metal, a flap closes the gap between the plate and the
+//! brow, and the helmet has its own texture without the darkness the raised
 //! visor baked into the parts it covered (`scripts/keeper-closed-026-texture.py`).
 use crate::content_pack::{AtlasIcon, Operation, PackManifest, patch::base_layers, value};
 use crate::{BinaryConfig, ConfigValue as V, NamedValue, ResourceDb};
@@ -26,7 +26,7 @@ use std::{
 };
 
 pub const PACK_ID: &str = "keeper-closed";
-pub const PACK_VERSION: &str = "4";
+pub const PACK_VERSION: &str = "5";
 /// Free in the stock dictionary and every Skhid patch and pack (1800-1811
 /// are the STK2 ports, 1815/1816 are planned for the STK2 stalker suit).
 pub const DICT_ID: i32 = 1820;
@@ -89,10 +89,8 @@ const VISOR_MIN_Y: f32 = 1.735;
 const VISOR_VERTICES: usize = 130;
 const VISOR_TRIANGLES: usize = 138;
 /// The teardrop tabs the visor's arms end in, on the right (+x) and left
-/// sides, vertex for mirrored vertex: the outline (the first
-/// [`TAB_OUTLINE`]) and the inside; the screw is [`SCREWS`]. They share their
-/// outline with the shell's hinge disc, so the turned tabs are a copy; the
-/// native tabs' triangles become the fill of their old place.
+/// sides, vertex for mirrored vertex: the outline (the first ten) and the
+/// inside; the screw is [`SCREWS`]. They are the shell's, on its hinge discs.
 const RIGHT_TAB: [u16; 18] = [
     155, 153, 146, 148, 150, 152, 158, 160, 161, 173, 154, 168, 165, 163, 164, 166, 167, 169,
 ];
@@ -100,30 +98,19 @@ const LEFT_TAB: [u16; 18] = [
     481, 480, 473, 474, 476, 478, 484, 487, 485, 498, 479, 495, 490, 492, 491, 493, 494, 496,
 ];
 const SCREWS: [u16; 2] = [163, 492];
-const TAB_OUTLINE: usize = 10;
-const TAB_TRIANGLES: usize = 46;
-/// The turned copy of a tab sits this far outside the native one.
-const TAB_OFFSET: f32 = 0.001;
-/// The fill of a tab's old place: flat at this |x| inside its outline, drawn
-/// with the tab's own texels, the stem the raised visor's arm stood on
-/// painted out of them by `scripts/keeper-closed-026-texture.py`. (The
-/// stem's outline cannot be pulled in to the round part: the shell does not
-/// reach under it, its tip was open to the arm.)
-const FILL_X: f32 = 0.111;
-/// A tab's outline points farther than this from its screw (m) are its stem.
-const STEM_FROM: f32 = 0.019;
-/// The shell's ring around a hinge disc: its vertices this far from the
-/// screw (m) are the disc's rim, where its cone meets the shell.
-const RIM_FROM: f32 = 0.0305;
-const RIM_TO: f32 = 0.035;
-/// The shell's open edges within this of a screw (m) are the slot's opening
-/// the arm went in by: this many, one loop a side.
-const CAP_WITHIN: f32 = 0.06;
-const SLOT_EDGES: usize = 9;
-/// Texels no triangle reads (u, v, width, height): the turned tabs draw the
-/// right tab's texels scaled into them (the texture script copies them
-/// there, with the same mapping).
-const FREE_UV: [f32; 4] = [898.0 / 1024.0, 462.0 / 512.0, 40.0 / 1024.0, 50.0 / 512.0];
+/// The turned copy of a hinge sits this far outside the native one.
+const HINGE_OFFSET: f32 = 0.001;
+/// A hinge: the tab and the shell's points on the same side this near its
+/// screw (m) and this far out (|x|): the disc and its rim.
+const HINGE_WITHIN: f32 = 0.035;
+const HINGE_FROM_X: f32 = 0.095;
+/// The open edges of the shell without its hinges, this near a screw (m):
+/// one loop a side, round the disc's rim and the opening the raised visor's
+/// arm went into the shell by.
+const PATCH_WITHIN: f32 = 0.06;
+const PATCH_EDGES: usize = 14;
+/// The turned hinges' triangles (49 a side).
+const HINGE_TRIANGLES: usize = 98;
 /// The grille's holes are cut out of the texture's alpha: the material
 /// alpha-tests at this, and draws both sides (the turned visor shows faces
 /// the raised one hid from behind).
@@ -261,6 +248,34 @@ fn cross(a: [f32; 3], b: [f32; 3]) -> [f32; 3] {
     ]
 }
 
+/// The least-squares `w = c0 + c1 y + c2 z` through `points` ((y, z), w at
+/// `component`).
+fn affine_fit(points: &[([f32; 2], [f32; 2])], component: usize) -> [f32; 3] {
+    let mut m = [[0.0f64; 3]; 3];
+    let mut r = [0.0f64; 3];
+    for &([y, z], w) in points {
+        let row = [1.0, f64::from(y), f64::from(z)];
+        for i in 0..3 {
+            for j in 0..3 {
+                m[i][j] += row[i] * row[j];
+            }
+            r[i] += row[i] * f64::from(w[component]);
+        }
+    }
+    let det = |m: [[f64; 3]; 3]| {
+        m[0][0] * (m[1][1] * m[2][2] - m[1][2] * m[2][1]) - m[0][1] * (m[1][0] * m[2][2] - m[1][2] * m[2][0])
+            + m[0][2] * (m[1][0] * m[2][1] - m[1][1] * m[2][0])
+    };
+    let d = det(m);
+    [0, 1, 2].map(|k| {
+        let mut mk = m;
+        for i in 0..3 {
+            mk[i][k] = r[i];
+        }
+        (det(mk) / d) as f32
+    })
+}
+
 fn smoothstep(t: f32) -> f32 {
     let t = t.clamp(0.0, 1.0);
     t * t * (3.0 - 2.0 * t)
@@ -273,7 +288,7 @@ pub struct Closed {
     pub vertices: usize,
     pub indices: usize,
     pub visor_vertices: usize,
-    pub tab_triangles: usize,
+    pub hinge_triangles: usize,
     pub pivot: [f32; 2],
     /// The plate's slide (y, z) after the turn.
     pub slide: [f32; 2],
@@ -376,12 +391,6 @@ pub fn close_visor(native: &[u8], eye_y: f32) -> Result<Closed> {
         tab.iter().all(|&v| !visor[v]),
         "a tab vertex is in the visor islands"
     );
-    let is_tab_triangle = |t: &[usize; 3]| t.iter().all(|v| tab.contains(v));
-    let tab_triangles = triangles.iter().filter(|t| is_tab_triangle(t)).count();
-    ensure!(
-        tab_triangles == TAB_TRIANGLES,
-        "{tab_triangles} tab triangles"
-    );
 
     // The grille's centre, open: on the plate, where its texture is.
     let grille_open = triangles
@@ -426,100 +435,38 @@ pub fn close_visor(native: &[u8], eye_y: f32) -> Result<Closed> {
             set_f32(v, 8, z + w * slide[1]);
         }
     }
-    // The hub: the hinge disc is a cone about each screw, from the tab's
-    // round part down to the shell at its rim. The stem the raised visor's
-    // arm stood on, and the slot's walls it lay between, stand above it:
-    // they are lowered onto the cone (only how far out they stand changes,
-    // so nothing opens), and the hub is round all the way round.
+    // The hinges, turned with the visor on the screws: each disc as the
+    // native model has it (the tab, its stem, the slot's walls the arm's root
+    // lies between, the cone to the rim), a little outside its old place,
+    // drawn with the native texels in the texture's lower half.
     let yz = |p: [f32; 3], s: [f32; 3]| ((p[1] - s[1]).powi(2) + (p[2] - s[2]).powi(2)).sqrt();
-    let mut lowered = BTreeMap::new();
-    let mut root = 0;
-    for side in [&RIGHT_TAB, &LEFT_TAB] {
-        let sp = position(side[13].into());
-        let outline: Vec<usize> = side[..TAB_OUTLINE].iter().map(|&v| v.into()).collect();
-        let round: Vec<usize> = outline
-            .iter()
-            .copied()
-            .filter(|&v| yz(position(v), sp) <= STEM_FROM)
-            .collect();
-        let mean = |vs: &[usize], f: &dyn Fn(usize) -> f32| vs.iter().map(|&v| f(v)).sum::<f32>() / vs.len() as f32;
-        let (r0, x0) = (
-            mean(&round, &|v| yz(position(v), sp)),
-            mean(&round, &|v| position(v)[0].abs()),
-        );
-        let same_side = |v: usize| position(v)[0] * sp[0] > 0.0;
-        let rim: Vec<usize> = (0..n)
-            .filter(|&v| {
-                let d = yz(position(v), sp);
-                same_side(v) && !visor[v] && !tab.contains(&v) && (RIM_FROM..RIM_TO).contains(&d) && position(v)[0].abs() > 0.095
-            })
-            .collect();
-        ensure!(rim.len() >= 8, "{} hinge rim vertices", rim.len());
-        let (r1, x1) = (mean(&rim, &|v| yz(position(v), sp)), mean(&rim, &|v| position(v)[0].abs()));
-        let cone = |d: f32| x0 + (x1 - x0) * ((d - r0) / (r1 - r0)).clamp(0.0, 1.0);
-        let stem = outline.iter().copied().filter(|&v| yz(position(v), sp) > STEM_FROM);
-        let slot = (0..n).filter(|&v| {
+    let screws = SCREWS.map(|s| position(s.into()));
+    let hinge: BTreeSet<usize> = (0..n)
+        .filter(|&v| {
             let p = position(v);
-            same_side(v) && !visor[v] && !tab.contains(&v) && yz(p, sp) < RIM_FROM && p[0].abs() > cone(yz(p, sp))
-        });
-        for v in stem.chain(slot).collect::<Vec<_>>() {
-            let x = cone(yz(position(v), sp)) * sp[0].signum();
-            set_f32(&mut vertices[v], 0, x);
-            lowered.insert(v, x);
-        }
-        // The arm's root lay in the slot: turned with the visor, it would
-        // stand out of the disc's rim; it sinks into the hub as well.
-        for v in (0..n).filter(|&v| visor[v] && same_side(v)) {
-            let p = [0, 4, 8].map(|at| f32_at(&vertices[v], at));
-            let d = yz(p, sp);
-            if d < RIM_TO && p[0].abs() > cone(d) {
-                set_f32(&mut vertices[v], 0, cone(d) * sp[0].signum());
-                root += 1;
-            }
-        }
-    }
-    ensure!(lowered.len() == 14, "{} hinge vertices lowered, not 7 a side", lowered.len());
-    ensure!(root == 10, "{root} vertices of the arms' roots sunk, not 5 a side");
-    // The tabs' old place: their triangles on copies of their vertices,
-    // flat inside the outline, with their own texels (the texture script
-    // paints the stem out of them: the visor's arm stood on it).
-    let mut fill = BTreeMap::new();
-    for side in [&RIGHT_TAB, &LEFT_TAB] {
-        for (k, &v) in side.iter().enumerate() {
-            let v = usize::from(v);
-            let mut bytes = vertex(v).to_vec();
-            if let Some(&x) = lowered.get(&v) {
-                set_f32(&mut bytes, 0, x);
-            }
-            if k >= TAB_OUTLINE {
-                let x = f32_at(&bytes, 0);
-                set_f32(&mut bytes, 0, FILL_X * x.signum());
-            }
-            fill.insert(v, vertices.len());
-            vertices.push(bytes);
-        }
-    }
-    // The tabs, turned with the visor on the screws, drawn with the right
-    // tab's texels scaled into the free ones (the left tab mirrors it).
-    let right_uv: Vec<[f32; 2]> = RIGHT_TAB.iter().map(|&v| uv(v.into())).collect();
-    let low = [0, 1].map(|c| right_uv.iter().map(|t| t[c]).fold(f32::MAX, f32::min));
-    let high = [0, 1].map(|c| right_uv.iter().map(|t| t[c]).fold(f32::MIN, f32::max));
-    let scale = f32::min(FREE_UV[2] / (high[0] - low[0]), FREE_UV[3] / (high[1] - low[1]));
+            !visor[v]
+                && (tab.contains(&v)
+                    || screws.iter().any(|s| p[0] * s[0] > 0.0 && yz(p, *s) < HINGE_WITHIN && p[0].abs() > HINGE_FROM_X))
+        })
+        .collect();
+    let is_hinge = |t: &[usize; 3]| t.iter().all(|v| hinge.contains(v));
     let mut copy = BTreeMap::new();
-    for side in [&RIGHT_TAB, &LEFT_TAB] {
-        for (k, &v) in side.iter().enumerate() {
-            let v = usize::from(v);
-            let mut bytes = vertex(v).to_vec();
-            let x = f32_at(&bytes, 0);
-            set_f32(&mut bytes, 0, x + TAB_OFFSET * x.signum());
-            turn_vertex(&mut bytes, pivot, angle);
-            for c in 0..2 {
-                set_f32(&mut bytes, 28 + c * 4, FREE_UV[c] + (right_uv[k][c] - low[c]) * scale);
-            }
-            copy.insert(v, vertices.len());
-            vertices.push(bytes);
-        }
+    for &v in &hinge {
+        let mut bytes = vertex(v).to_vec();
+        let x = f32_at(&bytes, 0);
+        set_f32(&mut bytes, 0, x + HINGE_OFFSET * x.signum());
+        turn_vertex(&mut bytes, pivot, angle);
+        let t = f32_at(&bytes, 32);
+        set_f32(&mut bytes, 32, 1.0 + t);
+        copy.insert(v, vertices.len());
+        vertices.push(bytes);
     }
+    let copied: Vec<[usize; 3]> = triangles
+        .iter()
+        .filter(|t| is_hinge(t))
+        .map(|t| t.map(|v| copy[&v]))
+        .collect();
+    ensure!(copied.len() == HINGE_TRIANGLES, "{} hinge triangles turned", copied.len());
     // The flap, a strip of quads, wound as the native triangles (counter-
     // clockwise about the normal), normal up and forward.
     let template = vertex(0).to_vec();
@@ -564,15 +511,16 @@ pub fn close_visor(native: &[u8], eye_y: f32) -> Result<Closed> {
         flap.push([f1, b1, b0]);
     }
 
-    // The slot's opening: the arm went into the shell there, its root
-    // closing the shell's open edges (a loop through the slot's points and
-    // the stem's tip). The turned arm leaves it open; a fan caps it, on
-    // copies of the shell's points (as lowered) and their texels, about
-    // their middle.
+    // The hinges' old place, and the opening the raised visor's arm went
+    // into the shell by (its root closed it): a fan from the screw over the
+    // loop of the shell's open edges round them, at the shell's level (under
+    // the turned disc), drawn with the disc's texels as its tab maps them
+    // (the texture script paints the stem and the slot out of them), its
+    // normal the loop's plane's.
     let key = |i: usize| position(i).map(|c| (c * 1e5).round() as i64);
     let mut open: BTreeMap<([i64; 3], [i64; 3]), usize> = BTreeMap::new();
     let mut at_key: BTreeMap<[i64; 3], usize> = BTreeMap::new();
-    for t in triangles.iter().filter(|t| !visor[t[0]]) {
+    for t in triangles.iter().filter(|t| !visor[t[0]] && !is_hinge(t)) {
         for (a, b) in [(t[0], t[1]), (t[1], t[2]), (t[2], t[0])] {
             let (ka, kb) = (key(a), key(b));
             at_key.entry(ka).or_insert(a);
@@ -580,20 +528,19 @@ pub fn close_visor(native: &[u8], eye_y: f32) -> Result<Closed> {
             *open.entry(if ka < kb { (ka, kb) } else { (kb, ka) }).or_default() += 1;
         }
     }
-    let mut cap = Vec::new();
+    let mut patch = Vec::new();
     for side in [&RIGHT_TAB, &LEFT_TAB] {
         let sp = position(side[13].into());
         let near = |k: &[i64; 3]| {
             let p = position(at_key[k]);
-            p[0] * sp[0] > 0.0 && yz(p, sp) < CAP_WITHIN
+            p[0] * sp[0] > 0.0 && yz(p, sp) < PATCH_WITHIN && p[0].abs() > HINGE_FROM_X
         };
         let edges: Vec<([i64; 3], [i64; 3])> = open
             .iter()
             .filter(|&(e, &count)| count == 1 && near(&e.0) && near(&e.1))
             .map(|(e, _)| *e)
             .collect();
-        ensure!(edges.len() == SLOT_EDGES, "{} open edges at a hinge, not {SLOT_EDGES}", edges.len());
-        // The edges as one loop.
+        ensure!(edges.len() == PATCH_EDGES, "{} open edges at a hinge, not {PATCH_EDGES}", edges.len());
         let mut ring = vec![edges[0].0, edges[0].1];
         while ring.len() <= edges.len() {
             let (last, before) = (ring[ring.len() - 1], ring[ring.len() - 2]);
@@ -602,44 +549,60 @@ pub fn close_visor(native: &[u8], eye_y: f32) -> Result<Closed> {
                 .find_map(|&(a, b)| {
                     (a == last && b != before).then_some(b).or((b == last && a != before).then_some(a))
                 })
-                .context("the slot's open edges are not one loop")?;
+                .context("a hinge's open edges are not one loop")?;
             ring.push(next);
         }
-        ensure!(ring[0] == ring[edges.len()], "the slot's open edges are not one loop");
+        ensure!(ring[0] == ring[edges.len()], "a hinge's open edges are not one loop");
         ring.pop();
         let first = vertices.len();
         for k in &ring {
-            vertices.push(vertices[at_key[k]].clone());
+            vertices.push(vertex(at_key[k]).to_vec());
         }
-        let mut middle = vertices[first].clone();
-        for at in [0, 4, 8, 28, 32] {
-            let mean = ring.iter().map(|k| f32_at(&vertices[at_key[k]], at)).sum::<f32>() / ring.len() as f32;
-            set_f32(&mut middle, at, mean);
-        }
+        let ring_at: Vec<[f32; 3]> = ring.iter().map(|k| position(at_key[k])).collect();
+        let mut middle = vertex(side[13].into()).to_vec();
+        let x = ring_at.iter().map(|p| p[0].abs()).fold(f32::MAX, f32::min);
+        set_f32(&mut middle, 0, x * sp[0].signum());
         let centre = vertices.len();
         vertices.push(middle);
+        let tab_points: Vec<([f32; 2], [f32; 2])> = side
+            .iter()
+            .map(|&v| {
+                let p = position(v.into());
+                ([p[1] - sp[1], p[2] - sp[2]], uv(v.into()))
+            })
+            .collect();
+        let [fit_u, fit_v] = [0, 1].map(|c| affine_fit(&tab_points, c));
+        let mut normal = [0.0; 3];
+        for (i, a) in ring_at.iter().enumerate() {
+            let b = ring_at[(i + 1) % ring_at.len()];
+            for (k, c) in normal.iter_mut().zip(cross(*a, b)) {
+                *k += c;
+            }
+        }
+        let normal = unit(normal.map(|c| c * (normal[0] * sp[0]).signum()));
+        for v in &mut vertices[first..] {
+            let (dy, dz) = (f32_at(v, 4) - sp[1], f32_at(v, 8) - sp[2]);
+            set_f32(v, 28, fit_u[0] + fit_u[1] * dy + fit_u[2] * dz);
+            set_f32(v, 32, fit_v[0] + fit_v[1] * dy + fit_v[2] * dz);
+            pack_basis(&mut v[16..20], normal);
+        }
         for i in 0..ring.len() {
-            cap.push([centre, first + i, first + (i + 1) % ring.len()]);
+            patch.push([centre, first + i, first + (i + 1) % ring.len()]);
         }
     }
     let all: Vec<[usize; 3]> = triangles
         .iter()
-        .map(|t| {
-            if is_tab_triangle(t) {
-                t.map(|v| fill[&v])
-            } else {
-                *t
-            }
-        })
-        .chain(
-            triangles
-                .iter()
-                .filter(|t| is_tab_triangle(t))
-                .map(|t| t.map(|v| copy[&v])),
-        )
+        .filter(|t| !is_hinge(t))
+        .copied()
+        .chain(copied)
+        .chain(patch)
         .chain(flap)
-        .chain(cap)
         .collect();
+    // The texture is twice as high: the native texels below.
+    for v in &mut vertices {
+        let t = f32_at(v, 32);
+        set_f32(v, 32, t / 2.0);
+    }
     let count = vertices.len();
     ensure!(count <= usize::from(u16::MAX), "too many vertices");
     let mut mesh = Vec::with_capacity(24 + count * STRIDE + all.len() * 6);
@@ -662,7 +625,7 @@ pub fn close_visor(native: &[u8], eye_y: f32) -> Result<Closed> {
         vertices: count,
         indices: all.len() * 3,
         visor_vertices,
-        tab_triangles,
+        hinge_triangles: HINGE_TRIANGLES,
         pivot,
         slide,
         grille,
@@ -862,7 +825,7 @@ pub fn build(
                 );
                 let closed = close_visor(&bytes, eye_y)?;
                 println!(
-                    "visor: {} vertices turned {CLOSED_DEGREES} degrees about y {:.4}, z {:.4}, the plate slid y {:+.4}, z {:+.4}: grille centre at y {:.4} (eyes {eye_y:.4}), z {:.4}; {} tab triangles copied and filled; {} vertices, {} indices",
+                    "visor: {} vertices turned {CLOSED_DEGREES} degrees about y {:.4}, z {:.4}, the plate slid y {:+.4}, z {:+.4}: grille centre at y {:.4} (eyes {eye_y:.4}), z {:.4}; {} hinge triangles turned; {} vertices, {} indices",
                     closed.visor_vertices,
                     closed.pivot[0],
                     closed.pivot[1],
@@ -870,7 +833,7 @@ pub fn build(
                     closed.slide[1],
                     closed.grille[1],
                     closed.grille[2],
-                    closed.tab_triangles,
+                    closed.hinge_triangles,
                     closed.vertices,
                     closed.indices
                 );

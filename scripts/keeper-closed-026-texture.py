@@ -11,20 +11,20 @@ where a texel's surroundings are dark, lit metal cloned from the dome's lit
 middle (mirror-tiled, softened) takes over; brighter features (rims, edges)
 keep their own texels, lifted by a gain.
 
-The hinge tabs turn with the visor; their old place stays as the fill, with
-the tabs' own texels, so the stem the raised visor's arm stood on is painted
-out of them (the hinge disc continued around the screw, the slot past its
-edge). The turned tabs draw a scaled copy of the native right tab from free
-texels (`FREE`, the mapping of `src/keeper_026.rs`'s `FREE_UV`).
+The hinge discs turn with the visor; their old place stays as a hub under
+them, with the discs' own texels, so the stem the raised visor's arm stood on
+is painted out of them (the hinge disc continued around the screw, the slot
+past its edge). The texture is twice as high: the turned discs draw the
+native texels from its lower half.
 
 The grille's 32 holes are open: alpha 0 in each hole on the plate's outer
 face and where the hole goes through to its inner face (the material
 alpha-tests). Every other texel is the native one, opaque. Writes an RGBA
 PNG for `examples/build-keeper-closed-026.rs --diffuse`, and the helmet's own
 normal (TGA, X in red and Y in green, for DXT5nm), roughness and fresnel maps
-(PNG), the native ones with the stems, slots and the turned tabs' copy done
-the same way: the native maps keep the stem's bevels and shine, so the stem
-would still show in the light.
+(PNG), the native ones with the stems and slots done the same way (the native
+maps keep the stem's bevels and shine, so the stem would still show in the
+light), the native maps below.
 """
 import argparse
 import struct
@@ -58,9 +58,6 @@ RIM_FROM = 0.0305
 RIM_TO = 0.035
 # The hinge disc's radius around a screw (texels; its dark ring's black edge).
 DISC = 48
-# Texels no triangle reads (x, y, w, h of the 1024x512 texture): the turned
-# tabs' copy of the right tab, scaled to fit (src/keeper_026.rs FREE).
-FREE = (898, 462, 40, 50)
 SIZE = (1024, 512)
 # The grille's panel (texels) and its holes: dark round spots.
 GRILLE = (55, 160, 142, 350)
@@ -229,8 +226,8 @@ def plan_stems(faces, uv, walls):
     round part covers them. A texel takes the one at the same distance from
     the screw: on the disc, on the other side of the screw, else turned from
     there the least that is clear (the disc's rings are round); past the
-    disc's edge (the stem's tip), the nearest clear texel of its row (the
-    slot the stem lay in); else the nearest clear texel. The fill and the
+    disc's edge (the stem's tip), the nearest clear texel of its row towards
+    the band (the slot the stem lay in); else the nearest clear texel. The fill and the
     slot's walls draw these texels where the stem was. Returns (y, x, source
     x, source y, turn) arrays: the turn the source is at, about the screw,
     NaN for a texel past the disc (copied, not turned)."""
@@ -255,16 +252,17 @@ def plan_stems(faces, uv, walls):
             take = todo & inside & clear[iy, ix]
             src[take] = np.stack([sx[take], sy[take], np.full(take.sum(), turn)], 1)
             todo &= ~take
-        # Past the disc: the nearest clear texel of the same row (the bands
-        # above the disc run across).
+        # Past the disc: the nearest clear texel of the same row on the
+        # band's side (the side the stem leans to: the bands above the disc
+        # run across; the other is the dome's edge), else on the other. The
+        # left tab's texels mirror the right's.
+        side = 1 if uv[tab[1]][0] > uv[tab[SCREW]][0] else -1
         for k in np.nonzero(todo & ~inside)[0]:
             row = clear[ys[k]]
-            for step in range(1, 64):
-                for x in (xs[k] + step, xs[k] - step):
-                    if 0 <= x < SIZE[0] and row[x] and todo[k]:
-                        src[k] = (x + 0.5, ys[k] + 0.5, np.nan)
-                        todo[k] = False
-                if not todo[k]:
+            for x in [xs[k] + side * step for step in range(1, 64)] + [xs[k] - side * step for step in range(1, 64)]:
+                if 0 <= x < SIZE[0] and row[x]:
+                    src[k] = (x + 0.5, ys[k] + 0.5, np.nan)
+                    todo[k] = False
                     break
         offsets = sorted(((ox, oy) for oy in range(-64, 65) for ox in range(-64, 65)),
                          key=lambda o: o[0] ** 2 + o[1] ** 2)
@@ -297,27 +295,6 @@ def apply_plan(image, plan, normal=False):
         values = np.stack([c * vx + s_ * vy, -(-s_ * vx + c * vy)], 1)
         values[past] = 0
     image[ys, xs] = values
-
-
-def tab_copy_uv(uv):
-    """The mapping of the right tab's texels into FREE: (origin, scale) in UV,
-    as src/keeper_026.rs computes it."""
-    t = uv[list(TABS[0])]
-    low, span = t.min(0), t.max(0) - t.min(0)
-    room = np.array([FREE[2] / SIZE[0], FREE[3] / SIZE[1]])
-    scale = float(np.min(room / span))
-    return low, scale
-
-
-def copy_tab(out, native, uv):
-    """The native right tab, scaled into FREE (every texel of it, the margins
-    beyond the tab included, for DXT blocks and mip levels)."""
-    low, scale = tab_copy_uv(uv)
-    x0, y0, w, h = FREE
-    ys, xs = np.mgrid[y0:y0 + h, x0:x0 + w]
-    u = ((xs + 0.5) / SIZE[0] - x0 / SIZE[0]) / scale + low[0]
-    v = ((ys + 0.5) / SIZE[1] - y0 / SIZE[1]) / scale + low[1]
-    out[y0:y0 + h, x0:x0 + w] = sample(native, u * SIZE[0], v * SIZE[1])
 
 
 def components(mask):
@@ -450,26 +427,25 @@ def main():
     for name, (v, _) in ISLANDS.items():
         m = label == island[v]
         print(f'{name}: {m.sum()} texels, luminance {np.mean(rgb[m] @ LUMA):.3f} -> {np.mean(out[m] @ LUMA):.3f}')
-    # The other maps: the stems and slots out of them the same way, the
-    # turned tabs' copy in the free texels.
+    # The other maps: the stems and slots out of them the same way; each
+    # map's lower half is its native texels (relit), for the turned discs.
     nmap = np.asarray(Image.open(a.normal_map).convert('RGBA'), float) / 255
     normal = np.dstack([nmap[..., 3] * 2 - 1, nmap[..., 1] * 2 - 1])
-    native_normal = normal.copy()
     rough = np.asarray(Image.open(a.roughness_map).convert('RGB'), float) / 255
     fres = np.asarray(Image.open(a.fresnel_map).convert('RGB'), float) / 255
-    maps = [(out, rgb, False), (normal, native_normal, True), (rough, rough.copy(), False), (fres, fres.copy(), False)]
-    assert all(m.shape[:2] == (h, w) for m, _, _ in maps), 'the maps are not all of one size'
+    maps = [(out, False), (normal, True), (rough, False), (fres, False)]
+    assert all(m.shape[:2] == (h, w) for m, _ in maps), 'the maps are not all of one size'
     plan = plan_stems(faces, uv, slot_walls(faces, p, island))
-    for image, native, is_normal in maps:
+    below = [image.copy() for image, _ in maps]
+    for image, is_normal in maps:
         apply_plan(image, plan, normal=is_normal)
-        copy_tab(image, native, uv)
     print(f'tab stems and slots painted out: {len(plan[0])} texels of each map')
-    low, scale = tab_copy_uv(uv)
-    print(f'turned tabs: the right tab at {scale:.3f} of its size in texels {FREE}')
+    out, normal, rough, fres = (np.concatenate([image, b]) for (image, _), b in zip(maps, below))
     holes = grille_holes(rgb)
     inner = through_holes(holes, faces, uv, p)
     alpha = np.ones((h, w))
     open_holes(alpha, holes + inner)
+    alpha = np.concatenate([alpha, np.ones((h, w))])
     print(f'grille: {len(holes)} holes open on the outer face (radius {np.mean([r for *_, r in holes]):.1f} texels) '
           f'and on the inner face (radius {np.mean([r for *_, r in inner]):.1f}); {int((alpha == 0).sum())} texels clear')
     a.output.parent.mkdir(parents=True, exist_ok=True)
@@ -482,7 +458,7 @@ def main():
     Image.fromarray((np.clip(rough, 0, 1) * 255 + 0.5).astype(np.uint8), 'RGB').save(a.roughness_output)
     Image.fromarray((np.clip(fres, 0, 1) * 255 + 0.5).astype(np.uint8), 'RGB').save(a.fresnel_output)
     if a.compare:
-        Image.fromarray((np.vstack([rgb, out * alpha[..., None]]) * 255 + 0.5).astype(np.uint8)).save(a.compare)
+        Image.fromarray((np.vstack([rgb, (out * alpha[..., None])[:h]]) * 255 + 0.5).astype(np.uint8)).save(a.compare)
     print('wrote', a.output, a.normal_output, a.roughness_output, a.fresnel_output)
 
 

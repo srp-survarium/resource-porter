@@ -184,7 +184,8 @@ def main():
     ap.add_argument('--open-model', type=Path, required=True, help="the native surface's converted_model")
     ap.add_argument('--closed-model', type=Path, required=True, help="the pack's surface converted_model")
     ap.add_argument('--texture', type=Path, required=True, help='edge_assault_05_helmet.dds (or a PNG of it)')
-    ap.add_argument('--closed-texture', type=Path, help="the closed helmet's own diffuse (the pack's edge_assault_05_helmet_closed.dds)")
+    ap.add_argument('--closed-texture', type=Path, required=True,
+                    help="the closed helmet's own diffuse (the pack's edge_assault_05_helmet_closed.dds; its _nmap and _smap beside it)")
     ap.add_argument('--normal-map', type=Path, required=True, help='edge_assault_05_helmet_nmap.dds')
     ap.add_argument('--specular-map', type=Path, required=True, help='edge_assault_05_helmet_smap.dds')
     ap.add_argument('--lobby-swf', type=Path, required=True, help='the lobby movie players have now')
@@ -194,12 +195,13 @@ def main():
     a.work.mkdir(parents=True, exist_ok=True)
     reference = native_icon(a.lobby_swf)
     rgba = lambda path: np.asarray(Image.open(path).convert('RGBA'), float) / 255
-    normals = rgba(a.normal_map)
-    texture = (rgba(a.texture)[:, :, :3], np.dstack([normals[:, :, 3] * 2 - 1, normals[:, :, 1] * 2 - 1]),
-               rgba(a.specular_map)[:, :, 0])
-    open_mesh = load_mesh(a.open_model, texture)
-    closed_texture = (rgba(a.closed_texture)[:, :, :3],) + texture[1:] if a.closed_texture else texture
-    closed_mesh = load_mesh(a.closed_model, closed_texture)
+    def maps(diffuse, normal, specular):
+        normals = rgba(normal)
+        return (rgba(diffuse)[:, :, :3], np.dstack([normals[:, :, 3] * 2 - 1, normals[:, :, 1] * 2 - 1]),
+                rgba(specular)[:, :, 0])
+    open_mesh = load_mesh(a.open_model, maps(a.texture, a.normal_map, a.specular_map))
+    beside = lambda suffix: a.closed_texture.with_name(a.closed_texture.stem + suffix + a.closed_texture.suffix)
+    closed_mesh = load_mesh(a.closed_model, maps(a.closed_texture, beside('_nmap'), beside('_smap')))
 
     # The native icon's camera: the best silhouette over yaw, pitch and
     # framing (the icon's own margins), searched coarse then fine.
