@@ -63,6 +63,37 @@ Accounts saved with the v15 suit in the back slot lose it from that slot at
 load (srp `Account::repair`: the item no longer fits slot 3). It stays in
 the inventory and is re-equipped in the torso slot.
 
+### A neck under the helmet (pack exo-helmet-neck, 2026-12-02)
+
+With `remove_head_model` the helmet hides the native neck too, which every
+stock collar is made around; STK2 put the neck on the exoskeleton's body.
+Over any other torso nothing was between the helmet's rim (1.523 m at the
+throat, 1.56-1.59 m at the sides and back) and the collar: a hole under the
+chin, at the throat's sides and, from below, into the helmet. The owner
+(2026-12-02) asked for a proper neck, in cloth if one exists.
+
+Zubr's balaclava head (`renesanse_novice_combat_head`) is that cloth: the
+stock helmets that hide the head (`renesanse_helmet_4`, `_6`) bring it as
+their neck. `src/exo_helmet_neck_026.rs` (`cargo run --release --example
+build-exo-helmet-neck-026 -- --base-db … --base-patch … --output
+packs/exo-helmet-neck-1`, the base rows of skhid-srp's
+`release/content.tsv`) takes its triangles up to 4 cm above the helmet's rim
+(the lowest point of the helmet in each 5-degree sector about the native
+neck's axis), which leaves the knit neck and the jaw's underside, not the
+face; every vertex the shell is within 5 mm of, or outside, moves in along
+the horizontal ray from the axis to 5 mm inside the shell (14 of 88). The
+vertices keep their skin (Neck, Head), normals and UVs, the model the head's
+material, bind pose and skeleton: `ported/<suit>_026/exo_helmet_knit_neck`,
+which each helmet item draws as an additional model (hidden in first person
+with the helmet). It reaches 1.435 m at the throat, as under Zubr.
+
+Nothing of the exoskeleton's pieces changes. On the full exoskeleton the
+neck is inside the body's collar: renders of both suits from 48 directions
+(above to 60 degrees below) differ in no pixel. Over the 59 other torsos,
+rays from the neck's axis (horizontal, 20 and 40 degrees down, 1 cm and 10
+degrees apart) that passed through everything on 40 of them pass through
+none.
+
 ## Statistics
 
 | Property | Body | Helmet | Set |
