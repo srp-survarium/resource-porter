@@ -84,8 +84,8 @@ python3 -I scripts/keeper-closed-026-texture.py \
 # ImageMagick runs sandboxed in the working folder: run from a folder that
 # holds both the texture and the pack.
 cargo run --release --example build-keeper-closed-026 -- \
-    --base-db RETAIL/resources.db --base-patch …patch_12 --base-patch …patch_14 \
-    --base-patch …patch_17 --diffuse work/diffuse.png --output packs/keeper-closed-2
+    --base-db RETAIL/resources.db --base-patch …patch_12 … --base-patch …patch_24 \
+    --diffuse work/diffuse.png --output packs/keeper-closed-2
 python3 -I scripts/render-keeper-closed-026-icon.py \
     --open-model <native edge_assault_05_helmet_s/converted_model> \
     --closed-model packs/keeper-closed-2/files/models/character/human/edge/edge_assault_05_helmet_closed.skinned_model/render/edge_assault_05_helmet_s/converted_model \
@@ -95,6 +95,11 @@ python3 -I scripts/render-keeper-closed-026-icon.py \
     --output packs/keeper-closed-2/icons/r14c06.png --work icon-work
 vostok-port pack check --pack packs/keeper-closed-2 --base-db … --base-patch …
 ```
+
+The base patches are skhid-srp's `base` rows of `release/content.tsv` (12, 14, 17, 19
+to 24). The pack copies the native item config as the base has it: patch 21
+spells `stamina_regeneration_speed_modifier` right. The Python scripts need
+numpy and Pillow; the porter's dev shell has no Python.
 
 The icon script finds the camera of the native helmet's icon (`[15, 3]`) by
 its silhouette, grades its render of the open helmet to that icon's

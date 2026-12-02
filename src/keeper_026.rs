@@ -58,7 +58,9 @@ const NATIVE_MATERIAL: &str =
     "material_instances/characters/human/edge_assault_05/edge_assault_05_helmet.material";
 
 const NATIVE_ITEM: &str = "gameplay/items/armour/helmet/edge_helmet_5.options";
-const NATIVE_ITEM_SHA256: &str = "c91595a42cb40a16d6b2968bb4b1a637ec6f4d72fd7e1fe15f095ca1c7bdb655";
+/// The native config as the base has it: the stock one with patch 21's spelling of
+/// `stamina_regeneration_speed_modifier`.
+const NATIVE_ITEM_SHA256: &str = "ec20edcfcd1fe6d3d732f6f3226ff45c926864daaf4a4ee7d174dc672e43574b";
 const NATIVE_MODEL: &str = "models/character/human/edge/edge_assault_05_helmet.skinned_model";
 const SURFACE: &str = "edge_assault_05_helmet_s";
 const NATIVE_SURFACE_SHA256: &str =
@@ -627,7 +629,7 @@ pub fn build(
     let native_item = db.read(NATIVE_ITEM)?;
     ensure!(
         sha256_hex(&native_item) == NATIVE_ITEM_SHA256,
-        "{NATIVE_ITEM} is not the stock config"
+        "{NATIVE_ITEM} is not the base's config"
     );
     let mut operations = Vec::new();
     let eye_y = eye_height(&db.read(HEAD_BIND_POSE)?)?;
@@ -788,6 +790,7 @@ pub fn build(
             col: ICON.1,
             source: format!("icons/r{:02}c{:02}.png", ICON.0, ICON.1),
             premultiplied: false,
+            replaces_sha256: None,
         }],
     });
 
