@@ -18,7 +18,7 @@ rim and underside and the two arms, all above the brow (y > 1.735) and in
 front (z > 0). Its arms end in the two teardrop tabs of the shell's side
 band, each on a screw (vertices 163 and 492, y 1.7235, z 0.0117): the hinge.
 
-## The closed pose (pack version 3)
+## The closed pose (pack version 4)
 
 Version 1 only turned the visor 58 degrees about the screws. The owner saw
 three faults: the grille sat over the forehead, not the eyes; the front of
@@ -42,24 +42,37 @@ standing on the side. Version 2:
   inside the plate's top to under the brow, in the dome's lit metal.
 * **The hinge.** The tabs turn with the visor (a copy, 1 mm outside), drawn
   with the right tab's texels scaled (0.64) into texels no triangle reads
-  (`FREE_UV`, 898, 462, 40 x 50 of the 1024 x 512 texture). Each tab's stem,
-  the three outline points more than 19 mm from its screw where the raised
-  visor's arm stood (4.3 cm out and 1 cm proud of the shell), is pulled in to
-  the round part along its own direction, its texture coordinates by the same
-  fraction, on the vertices the shell shares: the hinge disc closes around
-  the screw. The native tabs' triangles stay as the fill of the round part,
-  on copies of their vertices flat inside the outline, with their own
-  texels; the turned copy covers them. Version 2 kept the stem's outline,
-  and the owner saw it standing where the raised visor left it.
+  (`FREE_UV`, 898, 462, 40 x 50 of the 1024 x 512 texture). Their old place
+  becomes a round hub. The hinge disc is a cone about the screw, from the
+  tab's round part (11.4 mm out) down to the shell at its rim (about 33 mm
+  from the screw); the stem the raised visor's arm stood on (the tab's
+  outline points beyond 19 mm, 4.3 cm out at the tip), the slot's walls it
+  lay between (the shell points within 30.5 mm standing above the cone) and
+  the arm's root that lay in the slot (turned with the visor) stand above
+  it, and are lowered onto it: only how far out they stand changes, so
+  nothing opens (version 3 pulled the stem in to the round part and cut a
+  hole: the shell does not reach under the stem). The native tabs'
+  triangles stay as the fill of their old footprint, on copies of their
+  vertices, with their own texels, in which the stem and the slot's notch
+  are painted out (below); the turned copy covers the round part. The
+  owner's reviews: version 2 left the stem standing where the raised visor
+  had it, version 3 a hole, and the hinge has to be a symmetric hub.
 * **The baked darkness.** The helmet has its own diffuse texture,
   `textures/character/human/edge_assault_05/edge_assault_05_helmet_closed`
   (DXT5, the native options but the format), and its own material naming
   it. `scripts/keeper-closed-026-texture.py` makes it from the native one:
   the dome, the brow wedge, the visor's underside and the arms' inner faces
   are lifted to the shell's lit level (lit metal cloned from the dome's
-  middle where they were dark, a gain elsewhere); the stems' texels are the
-  hinge disc continued around the screw (the disc's triangles reach over
-  them now), and the free texels hold the turned tabs' copy.
+  middle where they were dark, a gain elsewhere); the stems' and the slot
+  walls' texels are the hinge disc continued around the screw (from the
+  other side of it, the disc's rings being round; past its rim, the slot's
+  paint softened), and the free texels hold the turned tabs' copy. The
+  helmet has its own normal, roughness and fresnel maps too
+  (`..._closed_nmap`, `_smap`, `_fmap`, the native options), the native ones
+  with the same changes: their stem's bevels and shine would show it in the
+  light. A normal taken from a turned texel is turned back by that angle
+  (the native normal map's X runs along +u, Y along -v, as its rim shows);
+  past the rim it is flat.
 * **The grille, open.** The grille's 32 holes (3.7 texels across on the
   plate's outer face) have alpha 0 there and where each goes through to the
   inner face, along the outer face's normal (the plate is a hollow box 2.3 to
@@ -68,8 +81,7 @@ standing on the side. Version 2:
   character) and draws both sides (`two_sided`): the turned visor shows faces
   the raised one only showed from the front, such as the plate's top rim.
 
-Nothing else changes: the normal, specular and fresnel maps are the native
-ones (the turned tabs' copy reads them at the free texels, flat there), and the model's other files are copied as they are but its settings,
+Nothing else changes: and the model's other files are copied as they are but its settings,
 which name the new material.
 
 ## The item
@@ -95,20 +107,24 @@ show through it (the Keeper mask by 45 mm).
 ```
 python3 -I scripts/keeper-closed-026-texture.py \
     --model <native edge_assault_05_helmet_s/converted_model> \
-    --texture …/edge_assault_05_helmet.dds --output work/diffuse.png
+    --texture …/edge_assault_05_helmet.dds --normal-map …_nmap.dds \
+    --roughness-map …_smap.dds --fresnel-map …_fmap.dds \
+    --output work/diffuse.png --normal-output work/normal.tga \
+    --roughness-output work/roughness.png --fresnel-output work/fresnel.png
 # ImageMagick runs sandboxed in the working folder: run from a folder that
 # holds both the texture and the pack.
 cargo run --release --example build-keeper-closed-026 -- \
     --base-db RETAIL/resources.db --base-patch …patch_12 … --base-patch …patch_24 \
-    --diffuse work/diffuse.png --output packs/keeper-closed-2
+    --diffuse work/diffuse.png --normal work/normal.tga --roughness work/roughness.png \
+    --fresnel work/fresnel.png --output packs/keeper-closed-4
 python3 -I scripts/render-keeper-closed-026-icon.py \
     --open-model <native edge_assault_05_helmet_s/converted_model> \
-    --closed-model packs/keeper-closed-2/files/models/character/human/edge/edge_assault_05_helmet_closed.skinned_model/render/edge_assault_05_helmet_s/converted_model \
+    --closed-model packs/keeper-closed-4/files/models/character/human/edge/edge_assault_05_helmet_closed.skinned_model/render/edge_assault_05_helmet_s/converted_model \
     --texture …/edge_assault_05_helmet.dds --normal-map …_nmap.dds --specular-map …_smap.dds \
-    --closed-texture packs/keeper-closed-2/files/textures/character/human/edge_assault_05/edge_assault_05_helmet_closed.dds \
+    --closed-texture packs/keeper-closed-4/files/textures/character/human/edge_assault_05/edge_assault_05_helmet_closed.dds \
     --lobby-swf <flash_movies/lobby_menu.swf players have> \
-    --output packs/keeper-closed-2/icons/r14c06.png --work icon-work
-vostok-port pack check --pack packs/keeper-closed-2 --base-db … --base-patch …
+    --output packs/keeper-closed-4/icons/r14c06.png --work icon-work
+vostok-port pack check --pack packs/keeper-closed-4 --base-db … --base-patch …
 ```
 
 The base patches are skhid-srp's `base` rows of `release/content.tsv` (12, 14, 17, 19

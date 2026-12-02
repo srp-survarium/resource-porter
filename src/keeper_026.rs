@@ -26,7 +26,7 @@ use std::{
 };
 
 pub const PACK_ID: &str = "keeper-closed";
-pub const PACK_VERSION: &str = "3";
+pub const PACK_VERSION: &str = "4";
 /// Free in the stock dictionary and every Skhid patch and pack (1800-1811
 /// are the STK2 ports, 1815/1816 are planned for the STK2 stalker suit).
 pub const DICT_ID: i32 = 1820;
@@ -105,13 +105,17 @@ const TAB_TRIANGLES: usize = 46;
 /// The turned copy of a tab sits this far outside the native one.
 const TAB_OFFSET: f32 = 0.001;
 /// The fill of a tab's old place: flat at this |x| inside its outline, drawn
-/// with the tab's own texels (the stem painted out of them by
-/// `scripts/keeper-closed-026-texture.py`).
+/// with the tab's own texels, the stem the raised visor's arm stood on
+/// painted out of them by `scripts/keeper-closed-026-texture.py`. (The
+/// stem's outline cannot be pulled in to the round part: the shell does not
+/// reach under it, its tip was open to the arm.)
 const FILL_X: f32 = 0.111;
-/// A tab's outline points farther than this from its screw (m) are its stem,
-/// where the raised visor's arm stood: they are pulled in to the farthest of
-/// the round part's, position and texture alike.
+/// A tab's outline points farther than this from its screw (m) are its stem.
 const STEM_FROM: f32 = 0.019;
+/// The shell's ring around a hinge disc: its vertices this far from the
+/// screw (m) are the disc's rim, where its cone meets the shell.
+const RIM_FROM: f32 = 0.0305;
+const RIM_TO: f32 = 0.035;
 /// Texels no triangle reads (u, v, width, height): the turned tabs draw the
 /// right tab's texels scaled into them (the texture script copies them
 /// there, with the same mapping).
@@ -418,51 +422,71 @@ pub fn close_visor(native: &[u8], eye_y: f32) -> Result<Closed> {
             set_f32(v, 8, z + w * slide[1]);
         }
     }
-    // The stems: each tab's outline points beyond its round part are pulled
-    // in to it along their own direction from the screw, the texture by the
-    // same fraction (the mapping is affine on the tab), on the vertices the
-    // shell shares, so the hinge disc closes around the screw.
-    let mut stems = BTreeMap::new();
+    // The hub: the hinge disc is a cone about each screw, from the tab's
+    // round part down to the shell at its rim. The stem the raised visor's
+    // arm stood on, and the slot's walls it lay between, stand above it:
+    // they are lowered onto the cone (only how far out they stand changes,
+    // so nothing opens), and the hub is round all the way round.
+    let yz = |p: [f32; 3], s: [f32; 3]| ((p[1] - s[1]).powi(2) + (p[2] - s[2]).powi(2)).sqrt();
+    let mut lowered = BTreeMap::new();
+    let mut root = 0;
     for side in [&RIGHT_TAB, &LEFT_TAB] {
-        let s = usize::from(side[13]);
-        let (sp, su) = (position(s), uv(s));
-        let distance = |v: usize| {
+        let sp = position(side[13].into());
+        let outline: Vec<usize> = side[..TAB_OUTLINE].iter().map(|&v| v.into()).collect();
+        let round: Vec<usize> = outline
+            .iter()
+            .copied()
+            .filter(|&v| yz(position(v), sp) <= STEM_FROM)
+            .collect();
+        let mean = |vs: &[usize], f: &dyn Fn(usize) -> f32| vs.iter().map(|&v| f(v)).sum::<f32>() / vs.len() as f32;
+        let (r0, x0) = (
+            mean(&round, &|v| yz(position(v), sp)),
+            mean(&round, &|v| position(v)[0].abs()),
+        );
+        let same_side = |v: usize| position(v)[0] * sp[0] > 0.0;
+        let rim: Vec<usize> = (0..n)
+            .filter(|&v| {
+                let d = yz(position(v), sp);
+                same_side(v) && !visor[v] && !tab.contains(&v) && (RIM_FROM..RIM_TO).contains(&d) && position(v)[0].abs() > 0.095
+            })
+            .collect();
+        ensure!(rim.len() >= 8, "{} hinge rim vertices", rim.len());
+        let (r1, x1) = (mean(&rim, &|v| yz(position(v), sp)), mean(&rim, &|v| position(v)[0].abs()));
+        let cone = |d: f32| x0 + (x1 - x0) * ((d - r0) / (r1 - r0)).clamp(0.0, 1.0);
+        let stem = outline.iter().copied().filter(|&v| yz(position(v), sp) > STEM_FROM);
+        let slot = (0..n).filter(|&v| {
             let p = position(v);
-            ((p[1] - sp[1]).powi(2) + (p[2] - sp[2]).powi(2)).sqrt()
-        };
-        let outline = side[..TAB_OUTLINE].iter().map(|&v| usize::from(v));
-        let round = outline
-            .clone()
-            .map(distance)
-            .filter(|&d| d <= STEM_FROM)
-            .fold(0.0, f32::max);
-        let round_x = outline
-            .clone()
-            .filter(|&v| distance(v) <= STEM_FROM)
-            .map(|v| position(v)[0].abs())
-            .sum::<f32>()
-            / outline.clone().filter(|&v| distance(v) <= STEM_FROM).count() as f32;
-        for v in outline.filter(|&v| distance(v) > STEM_FROM) {
-            let (p, t) = (position(v), uv(v));
-            let f = round / distance(v);
-            let mut bytes = vertex(v).to_vec();
-            set_f32(&mut bytes, 0, round_x * sp[0].signum());
-            set_f32(&mut bytes, 4, sp[1] + (p[1] - sp[1]) * f);
-            set_f32(&mut bytes, 8, sp[2] + (p[2] - sp[2]) * f);
-            set_f32(&mut bytes, 28, su[0] + (t[0] - su[0]) * f);
-            set_f32(&mut bytes, 32, su[1] + (t[1] - su[1]) * f);
-            vertices[v].copy_from_slice(&bytes);
-            stems.insert(v, bytes);
+            same_side(v) && !visor[v] && !tab.contains(&v) && yz(p, sp) < RIM_FROM && p[0].abs() > cone(yz(p, sp))
+        });
+        for v in stem.chain(slot).collect::<Vec<_>>() {
+            let x = cone(yz(position(v), sp)) * sp[0].signum();
+            set_f32(&mut vertices[v], 0, x);
+            lowered.insert(v, x);
+        }
+        // The arm's root lay in the slot: turned with the visor, it would
+        // stand out of the disc's rim; it sinks into the hub as well.
+        for v in (0..n).filter(|&v| visor[v] && same_side(v)) {
+            let p = [0, 4, 8].map(|at| f32_at(&vertices[v], at));
+            let d = yz(p, sp);
+            if d < RIM_TO && p[0].abs() > cone(d) {
+                set_f32(&mut vertices[v], 0, cone(d) * sp[0].signum());
+                root += 1;
+            }
         }
     }
-    ensure!(stems.len() == 6, "{} stem points, not three a tab", stems.len());
+    ensure!(lowered.len() == 14, "{} hinge vertices lowered, not 7 a side", lowered.len());
+    ensure!(root == 10, "{root} vertices of the arms' roots sunk, not 5 a side");
     // The tabs' old place: their triangles on copies of their vertices,
-    // flat inside the outline, with their own texels.
+    // flat inside the outline, with their own texels (the texture script
+    // paints the stem out of them: the visor's arm stood on it).
     let mut fill = BTreeMap::new();
     for side in [&RIGHT_TAB, &LEFT_TAB] {
         for (k, &v) in side.iter().enumerate() {
             let v = usize::from(v);
-            let mut bytes = stems.get(&v).cloned().unwrap_or_else(|| vertex(v).to_vec());
+            let mut bytes = vertex(v).to_vec();
+            if let Some(&x) = lowered.get(&v) {
+                set_f32(&mut bytes, 0, x);
+            }
             if k >= TAB_OUTLINE {
                 let x = f32_at(&bytes, 0);
                 set_f32(&mut bytes, 0, FILL_X * x.signum());
@@ -656,14 +680,23 @@ fn add_file(files: &Path, path: &str, bytes: &[u8], operations: &mut Vec<Operati
     Ok(())
 }
 
-/// Writes the pack to `output` (`pack.json`, `files/`). `diffuse` is the
-/// helmet's own diffuse texture (an image ImageMagick reads), made by
-/// `scripts/keeper-closed-026-texture.py`; the icon, `icons/r14c06.png`, is
-/// rendered from the pack's model by `scripts/render-keeper-closed-026-icon.py`.
+/// The helmet's own maps, made by `scripts/keeper-closed-026-texture.py`:
+/// the diffuse (RGBA, the grille's holes clear), the normal map (a TGA, X in
+/// red and Y in green), the roughness and the fresnel.
+pub struct Maps {
+    pub diffuse: PathBuf,
+    pub normal: PathBuf,
+    pub roughness: PathBuf,
+    pub fresnel: PathBuf,
+}
+
+/// Writes the pack to `output` (`pack.json`, `files/`) with the helmet's own
+/// `maps`; the icon, `icons/r14c06.png`, is rendered from the pack's model by
+/// `scripts/render-keeper-closed-026-icon.py`.
 pub fn build(
     base_db: &Path,
     base_patches: &[PathBuf],
-    diffuse: &Path,
+    maps: &Maps,
     output: &Path,
 ) -> Result<()> {
     ensure!(
@@ -687,11 +720,28 @@ pub fn build(
     // The texture and the material that names it.
     let work = output.join("work");
     fs::create_dir_all(&work)?;
-    let dds = work.join("diffuse.dds");
-    crate::armor::convert_texture(diffuse, &dds, crate::manifest::TextureCompression::Dxt5)?;
-    let texture = crate::duty_026::texture_dds(&fs::read(&dds)?, TEXTURE, true)?;
+    use crate::manifest::TextureCompression as C;
+    for (source, suffix, compression, srgb) in [
+        (&maps.diffuse, "", C::Dxt5, true),
+        (&maps.normal, "_nmap", C::Dxt5Normal, false),
+        (&maps.roughness, "_smap", C::Dxt1, false),
+        (&maps.fresnel, "_fmap", C::Dxt1, false),
+    ] {
+        let dds = work.join(format!("map{suffix}.dds"));
+        crate::armor::convert_texture(source, &dds, compression)?;
+        let name = format!("{TEXTURE}{suffix}");
+        let texture = crate::duty_026::texture_dds(&fs::read(&dds)?, &name, srgb)?;
+        add_file(output, &format!("{name}.dds"), &texture, &mut operations)?;
+        if !suffix.is_empty() {
+            add_file(
+                output,
+                &format!("{name}.options"),
+                &db.read(&format!("{NATIVE_TEXTURE}{suffix}.options"))?,
+                &mut operations,
+            )?;
+        }
+    }
     fs::remove_dir_all(&work)?;
-    add_file(output, &format!("{TEXTURE}.dds"), &texture, &mut operations)?;
     let mut options = BinaryConfig::parse(&db.read(&format!("{NATIVE_TEXTURE}.options"))?)?;
     ensure!(
         value::value_at(&options.root, "options.format") == Some(&V::String("DXT1".into())),
@@ -717,7 +767,12 @@ pub fn build(
         diffuse_key,
         V::String(TEXTURE.trim_start_matches("textures/").into()),
     )?;
+    let texture_name = |suffix: &str| V::String(format!("{TEXTURE}{suffix}").trim_start_matches("textures/").into());
+    let native_name = |suffix: &str| V::String(format!("{NATIVE_TEXTURE}{suffix}").trim_start_matches("textures/").into());
     for (key, from, to) in [
+        ("texture_normal", native_name("_nmap"), texture_name("_nmap")),
+        ("texture_roughness", native_name("_smap"), texture_name("_smap")),
+        ("texture_fresnel", native_name("_fmap"), texture_name("_fmap")),
         ("two_sided", V::Boolean(false), V::Boolean(true)),
         ("use_alpha_test", V::Boolean(false), V::Boolean(true)),
         ("alpha_ref", V::Float(0.25), V::Float(ALPHA_REF)),
