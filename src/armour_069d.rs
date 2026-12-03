@@ -29,13 +29,23 @@
 //!   `max_texture_size` by their own mips, a DXT5 colour map as DXT1 (0.26g's
 //!   character colour maps carry no alpha), the options of the template's
 //!   map of the same role.
+//! - **Camouflage maps.** The maps the game derives from a diffuse map's
+//!   name for a camouflage ([`CAMOUFLAGE_MAPS`]: the bake's mask `_aoac` and
+//!   the part's own `_camo`, `_camo_nmap`, `_camo_smap`): no material names
+//!   them, so each one the donor's albedo has goes beside the converted
+//!   diffuse, in the same conversion. Without its `_aoac` a vest or trousers
+//!   take no camouflage at all (the bake leaves the surface plain).
 //! - **Fit.** A back piece is measured against every stock torso that leaves
 //!   the back slot free ([`fit_back`]) and must sink into none of them more
-//!   than the native back pieces do.
+//!   than the native back pieces do. A recoloured piece of a 0.69d set (the
+//!   Snow-20 is the Sniper set in snow) must have the very vertices and
+//!   triangles of the 0.69d model it recolours ([`same_geometry`]). A mask is
+//!   fitted onto the native head as the face-wear masks are
+//!   ([`crate::face_items_069d::fit_surface`]).
 //!
 //! What the item is (its config, level, price, texts, icon) is not this
 //! builder's: the pack that ships the models writes it.
-use crate::face_items_069d::same_rig_for;
+use crate::face_items_069d::{Fitting, fit_surface, same_rig_for};
 use crate::manifest::BuiltFile;
 use crate::mask_fit::{Mesh, closest_on_triangle, cross, dot, parse_mesh, read_u32, sub};
 use crate::outfit_026::Writer;
@@ -46,7 +56,7 @@ use crate::{BinaryConfig, ConfigValue as V, NamedValue, ResourceDb};
 use anyhow::{Context, Result, bail, ensure};
 use serde::{Deserialize, Serialize};
 use serde_json::json;
-use std::collections::{BTreeSet, HashMap};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::fs;
 use std::path::{Path, PathBuf};
 
@@ -74,7 +84,8 @@ impl Manifest {
     }
 }
 
-/// One 0.69d piece.
+/// One 0.69d model of a piece (an item may draw several: a vest's three
+/// lengths).
 #[derive(Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Piece {
@@ -84,18 +95,27 @@ pub struct Piece {
     pub model: String,
     /// A native model of the same slot, under `models/`.
     pub template_model: String,
-    /// The native material the piece's materials start from, under
-    /// `material_instances/`, without `.material`.
-    pub template_material: String,
+    /// Each 0.69d material the model draws, under `material_instances/`
+    /// without `.material`, and the native material it starts from. Pieces
+    /// sharing a material give it the same template.
+    pub materials: BTreeMap<String, String>,
     pub fit: Fit,
 }
 
 /// What a piece is measured against.
-#[derive(Clone, Copy, Debug, Deserialize, PartialEq, Eq)]
-#[serde(rename_all = "snake_case")]
+#[derive(Clone, Debug, Deserialize, PartialEq, Eq)]
+#[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
 pub enum Fit {
     /// Worn on the back: against the stock torsos ([`fit_back`]).
     Back,
+    /// A recolour of another 0.69d model (`model`, under `models/`): the
+    /// same surfaces with the same vertices and triangles
+    /// ([`same_geometry`]).
+    SameAs { model: String },
+    /// A mask, fitted onto the native head
+    /// ([`crate::face_items_069d::fit_surface`]); `covers_helmet` when a
+    /// rigid part over the skull keeps it from going under a helmet.
+    Mask { covers_helmet: bool },
 }
 
 /// The gloss range a 0.69d smoothness map is drawn in: the G-buffer writes
@@ -146,18 +166,49 @@ impl Map {
         }
     }
 
-    fn srgb(self) -> bool {
-        self == Self::Albedo
-    }
-
-    /// The block format 0.26g's character maps of this role use.
-    fn four_cc(self) -> &'static [u8; 4] {
+    /// How 0.26g's character maps of this role are stored.
+    fn format(self) -> Format {
         match self {
-            Self::Normal => b"DXT5",
-            _ => b"DXT1",
+            Self::Albedo => Format::COLOUR,
+            Self::Normal => Format::NORMAL,
+            Self::Smoothness | Self::Metalness => Format::LINEAR,
         }
     }
 }
+
+/// A map's block format and colour space in 0.26g.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct Format {
+    four_cc: &'static [u8; 4],
+    srgb: bool,
+}
+
+impl Format {
+    const COLOUR: Self = Self {
+        four_cc: b"DXT1",
+        srgb: true,
+    };
+    const LINEAR: Self = Self {
+        four_cc: b"DXT1",
+        srgb: false,
+    };
+    const NORMAL: Self = Self {
+        four_cc: b"DXT5",
+        srgb: false,
+    };
+}
+
+/// The maps the game derives from a diffuse map's name for a camouflage
+/// (`camouflage_decal_texture_type_baker_cook`, 0.26g): the bake's mask, and
+/// the part's own camouflage colours, normal and gloss that a camouflage
+/// layer without a name of its own takes. Their formats are those of the
+/// released vests' maps (`renesance_combat_torso_aoac` and the others).
+const CAMOUFLAGE_MAPS: [(&str, Format); 4] = [
+    ("_aoac", Format::LINEAR),
+    ("_camo", Format::COLOUR),
+    ("_camo_nmap", Format::NORMAL),
+    ("_camo_smap", Format::LINEAR),
+];
 
 const STAGE: &str = "material.g_stage.effect";
 /// The 0.69d fuzziness and the matching 0.26g fields (the same names).
@@ -279,7 +330,7 @@ fn dxt5_to_dxt1(payload: &[u8]) -> Result<Vec<u8>> {
 
 /// A donor map in the native container: down to `max` by its mips, in the
 /// role's format.
-fn convert_texture(bytes: &[u8], label: &str, map: Map, max: u32) -> Result<Vec<u8>> {
+fn convert_texture(bytes: &[u8], label: &str, format: Format, max: u32) -> Result<Vec<u8>> {
     let mut info = parse_dds(bytes, label)?;
     let block = block_bytes(&info.four_cc)?;
     let mut at = 128;
@@ -296,7 +347,7 @@ fn convert_texture(bytes: &[u8], label: &str, map: Map, max: u32) -> Result<Vec<
     let payload = bytes
         .get(at..at + chain)
         .with_context(|| format!("{label}: shorter than its mips"))?;
-    let (four_cc, payload) = match (&info.four_cc, map.four_cc()) {
+    let (four_cc, payload) = match (&info.four_cc, format.four_cc) {
         (have, want) if have == want => (*want, payload.to_vec()),
         (b"DXT5", b"DXT1") => (*b"DXT1", dxt5_to_dxt1(payload)?),
         (have, want) => bail!(
@@ -311,7 +362,45 @@ fn convert_texture(bytes: &[u8], label: &str, map: Map, max: u32) -> Result<Vec<
     out[28..32].copy_from_slice(&info.mip_levels.to_le_bytes());
     out[84..88].copy_from_slice(&four_cc);
     out.extend_from_slice(&payload);
-    crate::duty_026::texture_dds(&out, label, map.srgb())
+    crate::duty_026::texture_dds(&out, label, format.srgb)
+}
+
+/// 0.26g's diffuse of a 0.69d albedo: albedo x (1 - metalness), in DXT1 at
+/// the albedo's size. 0.69d draws a metallic texel's albedo as the colour of
+/// its reflection and gives it no diffuse light; drawn as 0.26g's diffuse,
+/// metal came out as bright as the albedo (the Snow-20 vest's plates white,
+/// where 0.69d shows them dark). ImageMagick (`magick`) composites and encodes.
+fn diffuse_from_albedo(albedo: &Path, metalness: &Path, work: &Path, label: &str) -> Result<Vec<u8>> {
+    let info = parse_dds(
+        &fs::read(albedo).with_context(|| format!("0.69d {label}"))?,
+        label,
+    )?;
+    fs::create_dir_all(work)?;
+    let out = work.join("diffuse.dds");
+    let result = std::process::Command::new("magick")
+        .arg(albedo)
+        // A DXT5 albedo's alpha is no transparency 0.26g draws: composited
+        // with it, the colour under its clear texels was lost (white straps).
+        .args(["-alpha", "off"])
+        .arg("(")
+        .arg(metalness)
+        .args(["-resize", &format!("{}x{}!", info.width, info.height)])
+        .args(["-channel", "R", "-separate", "+channel", "-negate"])
+        .arg(")")
+        .args(["-compose", "Multiply", "-composite", "-alpha", "off"])
+        .args(["-define", "dds:compression=dxt1"])
+        .arg(&out)
+        .output()
+        .context("starting ImageMagick; install `magick` or enter the repository Nix shell")?;
+    ensure!(
+        result.status.success(),
+        "{label}: ImageMagick failed with {}: {}",
+        result.status,
+        String::from_utf8_lossy(&result.stderr).trim()
+    );
+    let bytes = fs::read(&out)?;
+    fs::remove_file(&out)?;
+    Ok(bytes)
 }
 
 /// Native-convention bounds of converted vertices: half a turn about the up
@@ -333,24 +422,21 @@ struct Surface {
     donor_properties: BinaryConfig,
 }
 
-/// The piece's LOD0 surfaces in the four-bone layout; each may be skinned
-/// only to bones that bind where `native_pose` binds them.
-fn convert_surfaces(source: &Path, piece: &Piece, native_pose: &[u8]) -> Result<Vec<Surface>> {
-    let root = format!("models/{}.skinned_model", piece.model);
-    let settings = source_config(source, &format!("{root}/settings"))?;
+/// A 0.69d model's LOD0 surfaces: each name and its material's.
+fn lod0_surfaces(source: &Path, model: &str) -> Result<Vec<(String, String)>> {
+    let settings = source_config(source, &format!("models/{model}.skinned_model/settings"))?;
     let Some(V::Indexed(lod0)) = settings
         .root
         .named("lod_hierrarchy")
         .and_then(|l| l.named("LOD0"))
         .and_then(|l| l.named("surfaces"))
     else {
-        bail!("{}: no LOD0 surfaces", piece.model);
+        bail!("{model}: no LOD0 surfaces");
     };
-    let donor_pose = fs::read(source.join(format!("{root}/render/bind_pose")))?;
     let mut out = vec![];
     for name in lod0 {
         let V::String(name) = name else {
-            bail!("{}: a LOD0 surface is not a name", piece.model);
+            bail!("{model}: a LOD0 surface is not a name");
         };
         let Some(V::String(material)) = settings
             .root
@@ -358,12 +444,66 @@ fn convert_surfaces(source: &Path, piece: &Piece, native_pose: &[u8]) -> Result<
             .and_then(|m| m.named(name))
             .and_then(|m| m.named("material_name"))
         else {
-            bail!("{}: surface {name} has no material", piece.model);
+            bail!("{model}: surface {name} has no material");
         };
+        out.push((name.clone(), material.clone()));
+    }
+    ensure!(!out.is_empty(), "{model}: no LOD0 surface");
+    Ok(out)
+}
+
+fn donor_surface(source: &Path, model: &str, name: &str) -> Result<crate::v069d_skinned::Surface> {
+    let label = format!("{model} {name}");
+    let raw = fs::read(source.join(format!(
+        "models/{model}.skinned_model/render/{name}/converted_model"
+    )))
+    .with_context(|| label.clone())?;
+    parse_069d(&raw, &label)
+}
+
+/// Whether `model` has the surfaces of `reference` (two 0.69d models) with
+/// the same vertices (position, skin, basis, UV) and triangles: a recolour,
+/// which only its materials tell apart. Returns the vertex count.
+pub fn same_geometry(source: &Path, model: &str, reference: &str) -> Result<usize> {
+    let names = |m: &str| -> Result<Vec<String>> {
+        Ok(lod0_surfaces(source, m)?.into_iter().map(|(n, _)| n).collect())
+    };
+    let surfaces = names(model)?;
+    ensure!(
+        surfaces == names(reference)?,
+        "{model}: LOD0 surfaces {surfaces:?}, {reference} has others"
+    );
+    let mut vertices = 0;
+    for name in &surfaces {
+        let (a, b) = (donor_surface(source, model, name)?, donor_surface(source, reference, name)?);
+        ensure!(
+            a.vertices == b.vertices && a.indices == b.indices,
+            "{model} {name}: not the vertices and triangles of {reference}"
+        );
+        vertices += a.vertices.len();
+    }
+    Ok(vertices)
+}
+
+/// The piece's LOD0 surfaces in the four-bone layout; each may be skinned
+/// only to bones that bind where `native_pose` binds them. A mask's is
+/// fitted onto the native head.
+fn convert_surfaces(
+    target: &mut ResourceDb,
+    source: &Path,
+    piece: &Piece,
+    native_pose: &[u8],
+) -> Result<Vec<Surface>> {
+    let root = format!("models/{}.skinned_model", piece.model);
+    let donor_pose = fs::read(source.join(format!("{root}/render/bind_pose")))?;
+    let lod0 = lod0_surfaces(source, &piece.model)?;
+    if let Fit::Mask { .. } = piece.fit {
+        ensure!(lod0.len() == 1, "{}: a mask draws one surface", piece.model);
+    }
+    let mut out = vec![];
+    for (name, material) in lod0 {
         let label = format!("{} {name}", piece.model);
-        let donor = fs::read(source.join(format!("{root}/render/{name}/converted_model")))
-            .with_context(|| label.clone())?;
-        let parsed = parse_069d(&donor, &label)?;
+        let parsed = donor_surface(source, &piece.model, &name)?;
         let used: BTreeSet<usize> = parsed
             .vertices
             .iter()
@@ -372,22 +512,76 @@ fn convert_surfaces(source: &Path, piece: &Piece, native_pose: &[u8]) -> Result<
             .map(|(&b, _)| usize::from(b))
             .collect();
         same_rig_for(&donor_pose, native_pose, &label, Some(&used))?;
+        let bytes = match piece.fit {
+            Fit::Mask { covers_helmet } => fit_surface(
+                target,
+                source,
+                &Fitting {
+                    label: &piece.item,
+                    model: &piece.model,
+                    surface: &name,
+                    dark_rim: None,
+                    covers_helmet,
+                },
+                None,
+            )?,
+            Fit::Back | Fit::SameAs { .. } => to_026_four_bone(&parsed)?,
+        };
         out.push(Surface {
             name: name.clone(),
-            bytes: to_026_four_bone(&parsed)?,
-            material: material.clone(),
+            bytes,
+            material,
             donor_properties: source_config(
                 source,
                 &format!("{root}/render/{name}/export_properties"),
             )?,
         });
     }
-    ensure!(!out.is_empty(), "{}: no LOD0 surface", piece.model);
     Ok(out)
 }
 
+/// The donor's camouflage maps of its albedo `texture` ([`CAMOUFLAGE_MAPS`]),
+/// converted beside the diffuse at the same size, each with the options of
+/// the template diffuse's map of the same suffix. The names that are none of
+/// the donor's are left out; a donor map the template has no options for
+/// stops the build (no released map of that role to copy them from).
+fn camouflage_maps(
+    out: &Writer<'_>,
+    target: &mut ResourceDb,
+    inputs: &MaterialInputs<'_>,
+    texture: &str,
+    template_texture: &str,
+    files: &mut Vec<BuiltFile>,
+) -> Result<Vec<String>> {
+    let mut written = vec![];
+    for (suffix, format) in CAMOUFLAGE_MAPS {
+        let name = format!("{texture}{suffix}");
+        let dds = format!("textures/{name}.dds");
+        let source = inputs.source.join(&dds);
+        if !source.exists() {
+            continue;
+        }
+        ensure!(!target.contains(&dds), "{dds} is in the released game");
+        let bytes = fs::read(&source).with_context(|| format!("0.69d {dds}"))?;
+        out.raw(
+            &dds,
+            &convert_texture(&bytes, &dds, format, inputs.max_texture_size)?,
+            files,
+        )?;
+        let template = format!("textures/{template_texture}{suffix}.options");
+        ensure!(
+            target.contains(&template),
+            "{dds}: the template's diffuse {template_texture} has no {suffix} map to take options from"
+        );
+        let options = parse_config(target, &template, "template camouflage map options")?;
+        out.config(&format!("textures/{name}.options"), &options, files)?;
+        written.push(name);
+    }
+    Ok(written)
+}
+
 /// What a material conversion did, for the record.
-#[derive(Debug, Serialize)]
+#[derive(Clone, Debug, Serialize)]
 pub struct MaterialRecord {
     pub material: String,
     pub template: String,
@@ -403,13 +597,14 @@ struct MaterialInputs<'a> {
     released: &'a BTreeSet<BTreeSet<String>>,
 }
 
-/// One donor material as a native one, its maps written beside it.
+/// One donor material as a native one (from `template`), its maps written
+/// beside it.
 fn convert_material(
     out: &Writer<'_>,
     target: &mut ResourceDb,
     inputs: &MaterialInputs<'_>,
     name: &str,
-    piece: &Piece,
+    template: &str,
     files: &mut Vec<BuiltFile>,
 ) -> Result<MaterialRecord> {
     let MaterialInputs {
@@ -421,9 +616,16 @@ fn convert_material(
     ensure!(!target.contains(&path), "{path} is in the released game");
     let donor = source_config(source, &path)?;
     let donor_effect = effect(&donor)?.clone();
-    let template_path = format!("material_instances/{}.material", piece.template_material);
+    let template_path = format!("material_instances/{template}.material");
     let mut material = parse_config(target, &template_path, "template material")?;
     let template_effect = effect(&material)?.clone();
+    let metalness = text(&donor_effect, Map::Metalness.donor().0)
+        .with_context(|| format!("{name}: no {}", Map::Metalness.donor().0))?;
+    let work = out
+        .overlay
+        .parent()
+        .context("an overlay without a folder above it")?
+        .join("work");
     let mut textures = vec![];
     for map in Map::ALL {
         let (donor_key, donor_switch) = map.donor();
@@ -442,10 +644,19 @@ fn convert_material(
             .with_context(|| format!("{template_path}: no {native_key}"))?;
         let dds = format!("textures/{texture}.dds");
         ensure!(!target.contains(&dds), "{dds} is in the released game");
-        let bytes = fs::read(source.join(&dds)).with_context(|| format!("0.69d {dds}"))?;
+        let bytes = if map == Map::Albedo {
+            diffuse_from_albedo(
+                &source.join(&dds),
+                &source.join(format!("textures/{metalness}.dds")),
+                &work,
+                &dds,
+            )?
+        } else {
+            fs::read(source.join(&dds)).with_context(|| format!("0.69d {dds}"))?
+        };
         out.raw(
             &dds,
-            &convert_texture(&bytes, &dds, map, max_texture_size)?,
+            &convert_texture(&bytes, &dds, map.format(), max_texture_size)?,
             files,
         )?;
         let options = parse_config(
@@ -459,7 +670,13 @@ fn convert_material(
             &format!("{STAGE}.{native_key}.value"),
             V::String(texture.clone()),
         )?;
+        let camouflage = if map == Map::Albedo {
+            camouflage_maps(out, target, inputs, &texture, &template_texture, files)?
+        } else {
+            vec![]
+        };
         textures.push(texture);
+        textures.extend(camouflage);
     }
     for (key, value) in [
         ("constant_roughness_min", GLOSS.0),
@@ -473,6 +690,19 @@ fn convert_material(
             V::Float(value),
         )?;
     }
+    // Drawn from both sides as the donor is (a net of shreds): 0.69d says so
+    // on its g_stage or its effect, 0.26g on the effect.
+    let two_sided = flag(&donor_effect, "two_sided")
+        || donor
+            .root
+            .named("material")
+            .and_then(|m| m.named("g_stage"))
+            .is_some_and(|g| flag(g, "two_sided"));
+    set(
+        &mut material,
+        &format!("{STAGE}.two_sided.value"),
+        V::Boolean(two_sided),
+    )?;
     let fuzzy = flag(&donor_effect, "use_fuzziness");
     set(
         &mut material,
@@ -515,7 +745,7 @@ fn convert_material(
     out.config(&path, &material, files)?;
     Ok(MaterialRecord {
         material: name.to_owned(),
-        template: piece.template_material.clone(),
+        template: template.to_owned(),
         switches: on.into_iter().collect(),
         textures,
     })
@@ -890,6 +1120,17 @@ pub fn fit_back(
     Ok(out)
 }
 
+/// What a piece was measured against, and how it did.
+#[derive(Debug, Serialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum FitRecord {
+    Back { torsos: Vec<TorsoFit> },
+    /// The same vertices and triangles as this 0.69d model.
+    SameAs { model: String },
+    /// Fitted onto the native head, and through the game's poses.
+    Mask { covers_helmet: bool },
+}
+
 /// What the builder made of a piece.
 #[derive(Debug, Serialize)]
 pub struct PieceRecord {
@@ -898,7 +1139,7 @@ pub struct PieceRecord {
     pub surfaces: Vec<String>,
     pub vertices: usize,
     pub materials: Vec<MaterialRecord>,
-    pub fit: Vec<TorsoFit>,
+    pub fit: FitRecord,
 }
 
 /// Builds the manifest's pieces into `output` (`overlay/`,
@@ -927,56 +1168,76 @@ pub fn build(
     };
     let mut files = vec![];
     let mut records = vec![];
-    let mut materials = BTreeSet::new();
+    // Each material converted once, from its one template.
+    let mut materials: BTreeMap<String, MaterialRecord> = BTreeMap::new();
     for piece in &manifest.pieces {
         let native_pose = target.read(&format!(
             "models/{}.skinned_model/render/bind_pose",
             piece.template_model
         ))?;
-        let surfaces = convert_surfaces(source, piece, &native_pose)?;
+        let surfaces = convert_surfaces(&mut target, source, piece, &native_pose)?;
+        let drawn: BTreeSet<&String> = surfaces.iter().map(|s| &s.material).collect();
+        ensure!(
+            drawn == piece.materials.keys().collect(),
+            "{}: draws {drawn:?}, the manifest names {:?}",
+            piece.model,
+            piece.materials.keys()
+        );
         let mut piece_materials = vec![];
-        for name in surfaces
-            .iter()
-            .map(|s| s.material.clone())
-            .collect::<BTreeSet<_>>()
-        {
-            ensure!(
-                materials.insert(name.clone()),
-                "material {name} is used by two pieces"
-            );
-            piece_materials.push(convert_material(
-                &out,
-                &mut target,
-                &inputs,
-                &name,
-                piece,
-                &mut files,
-            )?);
+        for (name, template) in &piece.materials {
+            if let Some(done) = materials.get(name) {
+                ensure!(
+                    &done.template == template,
+                    "material {name} has two templates: {} and {template}",
+                    done.template
+                );
+            } else {
+                let record =
+                    convert_material(&out, &mut target, &inputs, name, template, &mut files)?;
+                materials.insert(name.clone(), record);
+            }
+            piece_materials.push(materials[name].clone());
         }
         model_files(&out, &mut target, source, piece, &surfaces, &mut files)?;
         let mut points = vec![];
         for surface in &surfaces {
             points.extend(surface_mesh(&surface.bytes, &surface.name)?.positions);
         }
-        let fit = match piece.fit {
-            Fit::Back => fit_back(&reference, &piece.item, &points)?,
+        let fit = match &piece.fit {
+            Fit::Back => {
+                let torsos = fit_back(&reference, &piece.item, &points)?;
+                let above_median = torsos.iter().filter(|f| f.share > f.native_median).count();
+                let worst = torsos
+                    .iter()
+                    .max_by(|a, b| a.share.total_cmp(&b.share))
+                    .context("no torso measured")?;
+                println!(
+                    "{} ({}): {} surfaces, {} vertices; sunk into {} torsos above the native median, at most {:.1} % ({}; native up to {:.1} %)",
+                    piece.item,
+                    piece.model,
+                    surfaces.len(),
+                    points.len(),
+                    above_median,
+                    worst.share * 100.0,
+                    worst.torso,
+                    worst.native_max * 100.0
+                );
+                FitRecord::Back { torsos }
+            }
+            Fit::SameAs { model } => {
+                let vertices = same_geometry(source, &piece.model, model)?;
+                println!(
+                    "{} ({}): {} surfaces, {vertices} vertices, the vertices and triangles of {model}",
+                    piece.item,
+                    piece.model,
+                    surfaces.len()
+                );
+                FitRecord::SameAs {
+                    model: model.clone(),
+                }
+            }
+            &Fit::Mask { covers_helmet } => FitRecord::Mask { covers_helmet },
         };
-        let above_median = fit.iter().filter(|f| f.share > f.native_median).count();
-        let worst = fit
-            .iter()
-            .max_by(|a, b| a.share.total_cmp(&b.share))
-            .context("no torso measured")?;
-        println!(
-            "{} ({}): {} surfaces, {} vertices; sunk into {} torsos above the native median, at most {:.1} % ({}; native up to {:.1} %)",
-            piece.item,
-            piece.model,
-            surfaces.len(),
-            points.len(),
-            above_median,
-            worst.share * 100.0,
-            worst.torso,
-            worst.native_max * 100.0
-        );
         records.push(PieceRecord {
             item: piece.item.clone(),
             model: piece.model.clone(),
@@ -985,6 +1246,10 @@ pub fn build(
             materials: piece_materials,
             fit,
         });
+    }
+    // The diffuse maps' intermediate files (diffuse_from_albedo).
+    if output.join("work").exists() {
+        fs::remove_dir_all(output.join("work"))?;
     }
     files.sort_by(|a, b| a.path.cmp(&b.path));
     crate::weapon::reject_duplicate_outputs(&files)?;
@@ -1010,6 +1275,166 @@ pub fn build(
         records.len(),
         files.len()
     );
+    Ok(records)
+}
+
+/// The camouflage maps of released vests and trousers whose donor had none
+/// (`ports/survarium-069d-camo-maps-to-026g.json`): each names a diffuse map
+/// the released game has and 0.69d ships with its camouflage maps at the same
+/// path, a surface that draws it in both builds (whose UVs must be the same:
+/// the mask then fits, however the two paintings differ), and the native
+/// diffuse whose maps' options they take.
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct CamouflageManifest {
+    pub asset_id: String,
+    pub textures: Vec<CamouflageTexture>,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct CamouflageTexture {
+    /// The diffuse map, under `textures/`, without `.dds`.
+    pub texture: String,
+    /// A model under `models/` (without `.skinned_model`) that both builds
+    /// ship, and its surface that draws the map.
+    pub model: String,
+    pub surface: String,
+    /// A native diffuse whose camouflage maps' options these take.
+    pub template: String,
+}
+
+impl CamouflageManifest {
+    pub fn load(path: &Path) -> Result<Self> {
+        let manifest: Self = serde_json::from_slice(&fs::read(path)?)
+            .with_context(|| format!("reading {}", path.display()))?;
+        ensure!(!manifest.textures.is_empty(), "{}: no textures", path.display());
+        Ok(manifest)
+    }
+}
+
+/// A 0.26g skinned surface's UVs (the last 8 bytes of each vertex) and
+/// indices.
+fn uvs_026(raw: &[u8], label: &str) -> Result<(Vec<[f32; 2]>, Vec<u8>)> {
+    let read = |at: usize| -> Result<u32> {
+        Ok(u32::from_le_bytes(
+            raw.get(at..at + 4).with_context(|| format!("{label}: truncated"))?.try_into()?,
+        ))
+    };
+    ensure!(read(0)? == 3, "{label}: no vertex chunk");
+    let (size, count) = (read(4)? as usize, read(8)? as usize);
+    ensure!(count > 0 && (size - 4) % count == 0, "{label}: odd vertex chunk");
+    let stride = (size - 4) / count;
+    let mut uv = Vec::with_capacity(count);
+    for v in 0..count {
+        let at = 12 + v * stride + stride - 8;
+        uv.push([f32::from_bits(read(at)?), f32::from_bits(read(at + 4)?)]);
+    }
+    let at = 8 + size;
+    ensure!(read(at)? == 4, "{label}: no index chunk");
+    let indices = raw
+        .get(at + 12..at + 12 + 2 * read(at + 8)? as usize)
+        .with_context(|| format!("{label}: truncated indices"))?
+        .to_vec();
+    Ok((uv, indices))
+}
+
+/// The largest UV difference between the released surface and 0.69d's of
+/// the same model, which must have the same vertices in the same triangles.
+fn uv_difference(released: &[u8], donor: &crate::v069d_skinned::Surface, label: &str) -> Result<f32> {
+    let (ours, our_indices) = uvs_026(released, label)?;
+    let (theirs, their_indices) = uvs_026(&to_026_four_bone(donor)?, label)?;
+    ensure!(
+        ours.len() == theirs.len() && our_indices == their_indices,
+        "{label}: the released surface and 0.69d's are other meshes"
+    );
+    Ok(ours
+        .iter()
+        .zip(&theirs)
+        .map(|(a, b)| (a[0] - b[0]).abs().max((a[1] - b[1]).abs()))
+        .fold(0.0, f32::max))
+}
+
+/// How far a UV may move for 0.69d's mask to fit: a texel of the 1024 maps
+/// 0.26g's characters draw (the builds store UVs at different precisions).
+pub const SAME_UV: f32 = 1.0 / 1024.0;
+
+/// What [`build_camouflage_maps`] made of one texture.
+#[derive(Debug, Serialize)]
+pub struct CamouflageRecord {
+    pub texture: String,
+    pub template: String,
+    /// The surface checked, and its largest UV difference (see [`SAME_UV`]).
+    pub surface: String,
+    pub uv_difference: f32,
+    pub maps: Vec<String>,
+}
+
+/// The camouflage maps 0.69d ships beside each manifest texture, converted to
+/// the released diffuse's size as [`camouflage_maps`] converts a ported
+/// piece's: for the released vests and trousers whose donor had no maps (a
+/// camouflage on them showed nothing). `source` holds 0.69d's maps and the
+/// manifest's surfaces at their archive paths.
+pub fn build_camouflage_maps(
+    manifest: &CamouflageManifest,
+    source: &Path,
+    db: &Path,
+    patches: &[PathBuf],
+    output: &Path,
+) -> Result<Vec<CamouflageRecord>> {
+    crate::weapon::prepare_empty_output(output)?;
+    let overlay = output.join("overlay");
+    let out = Writer {
+        overlay: &overlay,
+        tag: "Camouflage-069d",
+    };
+    let mut target = crate::novice_026::game_view(db, patches)?;
+    let mut files = vec![];
+    let mut records = vec![];
+    for entry in &manifest.textures {
+        let dds = format!("textures/{}.dds", entry.texture);
+        let released = target.read(&dds).with_context(|| format!("{dds}: not in the released game"))?;
+        let size = parse_dds(&released, &dds)?;
+        let surface = format!(
+            "models/{}.skinned_model/render/{}/converted_model",
+            entry.model, entry.surface
+        );
+        let label = format!("{} {}", entry.model, entry.surface);
+        let ours = target.read(&surface).with_context(|| format!("{surface}: not in the released game"))?;
+        let difference = uv_difference(&ours, &donor_surface(source, &entry.model, &entry.surface)?, &label)?;
+        ensure!(
+            difference <= SAME_UV,
+            "{label}: UVs {difference} away from 0.69d's: its mask does not fit {dds}"
+        );
+        let inputs = MaterialInputs {
+            source,
+            max_texture_size: size.width.max(size.height),
+            released: &BTreeSet::new(),
+        };
+        let maps = camouflage_maps(&out, &mut target, &inputs, &entry.texture, &entry.template, &mut files)?;
+        ensure!(maps.iter().any(|m| m.ends_with("_aoac")), "{dds}: 0.69d has no _aoac beside it");
+        println!("{}: {} (UVs within {difference})", entry.texture, maps.join(", "));
+        records.push(CamouflageRecord {
+            texture: entry.texture.clone(),
+            template: entry.template.clone(),
+            surface: label,
+            uv_difference: difference,
+            maps,
+        });
+    }
+    files.sort_by(|a, b| a.path.cmp(&b.path));
+    crate::weapon::reject_duplicate_outputs(&files)?;
+    fs::write(
+        output.join("port-manifest.json"),
+        serde_json::to_vec_pretty(&json!({
+            "format_version": 1,
+            "asset_id": manifest.asset_id,
+            "donor_build": "0.69d",
+            "target_build": "0.26g",
+            "files": files,
+        }))?,
+    )?;
+    fs::write(output.join("camouflage-report.json"), serde_json::to_vec_pretty(&records)?)?;
     Ok(records)
 }
 
@@ -1066,7 +1491,7 @@ mod tests {
     #[test]
     fn large_maps_shrink_by_their_own_mips() {
         let source = dds(64, 64, 5, b"DXT1");
-        let out = convert_texture(&source, "test", Map::Smoothness, 32).unwrap();
+        let out = convert_texture(&source, "test", Map::Smoothness.format(), 32).unwrap();
         let info = parse_dds(&out, "out").unwrap();
         assert_eq!((info.width, info.height), (32, 32));
         // 32 down to 4: four levels; the first is the source's second.
@@ -1080,11 +1505,43 @@ mod tests {
     #[test]
     fn a_dxt5_colour_map_becomes_dxt1_and_a_normal_map_must_be_dxt5() {
         let source = dds(16, 16, 3, b"DXT5");
-        let out = convert_texture(&source, "test", Map::Albedo, 1024).unwrap();
+        let out = convert_texture(&source, "test", Map::Albedo.format(), 1024).unwrap();
         assert_eq!(&out[84..88], b"DXT1");
         assert_eq!(out.len(), 128 + (16 + 4 + 1) * 8 + 1);
         assert_eq!(*out.last().unwrap(), 1);
-        assert!(convert_texture(&dds(16, 16, 3, b"DXT1"), "test", Map::Normal, 1024).is_err());
+        assert!(convert_texture(&dds(16, 16, 3, b"DXT1"), "test", Map::Normal.format(), 1024).is_err());
+    }
+
+    #[test]
+    fn a_surfaces_uvs_are_its_vertices_last_eight_bytes() {
+        let mut raw = vec![];
+        for v in [3u32, 4 + 2 * 16, 2] {
+            raw.extend_from_slice(&v.to_le_bytes());
+        }
+        for (u, v) in [(0.25f32, 0.5f32), (1.0, 0.0)] {
+            raw.extend_from_slice(&[0; 8]);
+            raw.extend_from_slice(&u.to_le_bytes());
+            raw.extend_from_slice(&v.to_le_bytes());
+        }
+        for v in [4u32, 4 + 4, 2] {
+            raw.extend_from_slice(&v.to_le_bytes());
+        }
+        raw.extend_from_slice(&[0, 0, 1, 0]);
+        let (uv, indices) = uvs_026(&raw, "test").unwrap();
+        assert_eq!(uv, [[0.25, 0.5], [1.0, 0.0]]);
+        assert_eq!(indices, [0, 0, 1, 0]);
+    }
+
+    #[test]
+    fn camouflage_maps_keep_the_released_formats() {
+        // A 0.69d vest's mask at 1024x2048 goes down to the diffuse's 512x1024.
+        let mask = convert_texture(&dds(1024, 2048, 3, b"DXT1"), "aoac", CAMOUFLAGE_MAPS[0].1, 1024).unwrap();
+        let info = parse_dds(&mask, "aoac").unwrap();
+        assert_eq!((info.width, info.height, &info.four_cc), (512, 1024, b"DXT1"));
+        // The part's camouflage normal stays a normal map's DXT5; a DXT1 one is refused.
+        assert!(convert_texture(&dds(16, 16, 3, b"DXT5"), "camo_nmap", CAMOUFLAGE_MAPS[2].1, 1024).is_ok());
+        assert!(convert_texture(&dds(16, 16, 3, b"DXT1"), "camo_nmap", CAMOUFLAGE_MAPS[2].1, 1024).is_err());
+        assert_eq!(CAMOUFLAGE_MAPS.map(|(suffix, _)| suffix), ["_aoac", "_camo", "_camo_nmap", "_camo_smap"]);
     }
 
     #[test]
@@ -1124,18 +1581,26 @@ mod tests {
 
     #[test]
     fn a_manifest_names_its_fit() {
-        let manifest: Manifest = serde_json::from_str(
-            r#"{"asset_id": "a", "max_texture_size": 1024, "pieces": [{"item": "i", "model": "m",
-               "template_model": "t", "template_material": "tm", "fit": "back"}]}"#,
-        )
-        .unwrap();
-        assert_eq!(manifest.pieces[0].fit, Fit::Back);
-        assert!(
-            serde_json::from_str::<Manifest>(
-                r#"{"asset_id": "a", "max_texture_size": 1024, "pieces": [{"item": "i", "model": "m",
-                   "template_model": "t", "template_material": "tm", "fit": "head"}]}"#
-            )
-            .is_err()
+        let piece = |fit: &str| {
+            serde_json::from_str::<Manifest>(&format!(
+                r#"{{"asset_id": "a", "max_texture_size": 1024, "pieces": [{{"item": "i", "model": "m",
+                   "template_model": "t", "materials": {{"dm": "tm"}}, "fit": {fit}}}]}}"#
+            ))
+            .map(|m| m.pieces.into_iter().next().unwrap().fit)
+        };
+        assert_eq!(piece(r#"{"kind": "back"}"#).unwrap(), Fit::Back);
+        assert_eq!(
+            piece(r#"{"kind": "same_as", "model": "r"}"#).unwrap(),
+            Fit::SameAs { model: "r".into() }
         );
+        assert_eq!(
+            piece(r#"{"kind": "mask", "covers_helmet": true}"#).unwrap(),
+            Fit::Mask { covers_helmet: true }
+        );
+        // A recolour names what it recolours; a mask says whether it covers
+        // the helmet; no other kind.
+        assert!(piece(r#"{"kind": "same_as"}"#).is_err());
+        assert!(piece(r#"{"kind": "mask"}"#).is_err());
+        assert!(piece(r#"{"kind": "head"}"#).is_err());
     }
 }
