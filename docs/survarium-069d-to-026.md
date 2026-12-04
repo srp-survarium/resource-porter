@@ -339,6 +339,44 @@ vostok-port pack from-bundle --base-db "$TARGET_026_DB" --base-patch ... \
     adds `constant_emissive * multiplier * texture` unlit, so the colour goes linear and
     the multiplier into the scene's scale (the notebook's screen: 0.295).
 
+  The camp's light by the rules of interior lighting (lobby-camp-069@24; `window_lights`,
+  `indirect`, `ambient_occlusion`, `exposure_ev`). 0.69d lit the room with probes and painted
+  ambient lights only: no light comes through its windows, so its probes carry the daylight,
+  boosted (the room probe 1.8, the three window-recess probes 4, 6 and 20, whose boxes glow
+  around the openings at 4378..17910 cd/m^2 off white against the room's 324), and the room
+  reads evenly lit, without depth. So:
+  * each opening is a light (`WindowLight`): a spot half its width outside the pane, aimed in
+    and down, casting shadows; its luminous intensity the opening's area times the luminance it
+    looks out on (the outdoor probe's irradiance over pi facing out: 7243 cd/m^2 for the side
+    windows), through 0.69d's spot formula into the scene's scale;
+  * the interior probes keep the donor's SH (its direction) at the level the split-flux rule
+    gives (`Indirect`): `E = Phi rho / (S (1 - rho))`, `Phi` the windows' flux `sum(pi L A)`
+    (93 500 lm), `rho` 0.4, `S` the room probe box's surface (149 m^2): 133 cd/m^2 off white;
+  * the ambient occlusion 0.69d's (`ssao_intensity` 4, `ssao_radius` 1, as Rudnya's; the
+    lobby's environment has neither field) for skhid's exe patch 240;
+  * lit for EV 9 (`exposure_ev`), half a stop brighter than the donor's fixed 9.5, so the
+    characters stay as readable as before with the room's level lowered.
+
+  camp @25 keeps @24's window lights and bounce and answers the owner's look at @24 ("inside is
+  lit nicely, outside too bright", the shades white, the far wall lit as a box, the warm colours
+  lost):
+  * `drop_painted_fills` and `painted_folder` (`environment_and_lights/light/`): 0.69d's painted room
+    light is left out, its adding lights (the chandelier's two 20 lux spheres burnt the shades and
+    arms white; the back window's x50 fill lit the window wall as a flat box) and the darkening
+    strips that balanced them; the contact shadows under things (`shadows/`) stay;
+  * `indirect` with the room's `albedo` (its wallpaper, ceiling plaster and parquet textures,
+    linear, by area: 0.486, 0.326, 0.164, luma 0.348) and its `surface` (126 m^2, the room's
+    collision box): the bounce per channel `Phi_c rho_c / (S (1 - rho_c))`, a yellow room's warm
+    light between its walls;
+  * `native_tone`: the classic lobby's eye adaptation, curve, bloom, god rays and blue shift, as
+    @18 had, in place of 0.69d's fixed exposure and its curve (which darkened the midtones and
+    muddied the warm colours);
+  * `exterior`: the sun, the sky, the outdoor probes (their diffuse light and reflections) and
+    the outdoor ambient lights take `2^stops E_room / E_out` (the room's mean irradiance against
+    the sun and sky on a horizontal surface): at 4 stops x 0.19; the outdoor probes' sky light
+    desaturated to 0.15 (the earlier camp's, under its warm sun). The window lights keep the
+    uncompressed outdoor luminance.
+
   `exclude_models` leaves out the New Year snow of volume 72's project;
   `native_materials` draws its window panes (`water/glass_water`) with 0.26's
   `tiled/window/glass`.

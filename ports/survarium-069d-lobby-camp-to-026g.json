@@ -30,6 +30,123 @@
       }
     ],
     "probes": "donor_light",
+    "window_lights": [
+      {
+        "name": "left_near",
+        "centre": [
+          -2.3,
+          1.55,
+          1.74
+        ],
+        "outward": [
+          -1,
+          0,
+          0
+        ],
+        "size": [
+          1.0,
+          1.3
+        ],
+        "tilt": 30,
+        "range": 4.5,
+        "probe": "environment_and_lights/outdoor/environment_probe"
+      },
+      {
+        "name": "left_far",
+        "centre": [
+          -2.3,
+          1.55,
+          4.73
+        ],
+        "outward": [
+          -1,
+          0,
+          0
+        ],
+        "size": [
+          1.0,
+          1.3
+        ],
+        "tilt": 30,
+        "range": 4.5,
+        "probe": "environment_and_lights/outdoor/environment_probe"
+      },
+      {
+        "name": "back",
+        "centre": [
+          -0.46,
+          1.6,
+          -2.1
+        ],
+        "outward": [
+          0,
+          0,
+          -1
+        ],
+        "size": [
+          1.1,
+          1.4
+        ],
+        "tilt": 20,
+        "range": 8.0,
+        "probe": "environment_and_lights/outdoor/environment_probe"
+      }
+    ],
+    "ambient_occlusion": [
+      4.0,
+      1.0
+    ],
+    "indirect": {
+      "room": "environment_and_lights/room_probe",
+      "probes": [
+        "environment_and_lights/room_probe",
+        "environment_and_lights/environment_probe",
+        "environment_and_lights/environment_probe(1)",
+        "environment_and_lights/environment_probe(2)"
+      ],
+      "reflectance": 0.4,
+      "albedo": [0.486, 0.326, 0.164],
+      "surface": 126
+    },
+    "exposure_ev": 9.0,
+    "glowing_surfaces": [
+      {
+        "model": "props/electric/lustra_patina",
+        "surface": "lustra_patina_plafon_s",
+        "material": "props/electric/lustra_patina_frame",
+        "colour": [
+          1.0,
+          0.95,
+          0.88
+        ],
+        "multiplier": 1.5,
+        "near": [
+          [
+            -0.24,
+            -0.456,
+            -0.14
+          ],
+          [
+            0.24,
+            -0.456,
+            -0.14
+          ]
+        ],
+        "radius": 0.2
+      }
+    ],
+    "native_tone": true,
+    "drop_painted_fills": true,
+    "painted_folder": "environment_and_lights/light/",
+    "exterior": {
+      "stops": 4,
+      "probes": [
+        "env_and_lights/probes/global",
+        "environment_and_lights/outdoor/environment_probe"
+      ],
+      "lights": "environment_and_lights/outdoor/",
+      "saturation": 0.15
+    },
     "exclude_models": [
       "level/new_year_event/",
       "generic/modular/terrain/snow/"
