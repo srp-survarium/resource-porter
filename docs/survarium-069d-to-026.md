@@ -339,6 +339,24 @@ vostok-port pack from-bundle --base-db "$TARGET_026_DB" --base-patch ... \
     adds `constant_emissive * multiplier * texture` unlit, so the colour goes linear and
     the multiplier into the scene's scale (the notebook's screen: 0.295).
 
+  The camp's light by the rules of interior lighting (lobby-camp-069@24; `window_lights`,
+  `indirect`, `ambient_occlusion`, `exposure_ev`). 0.69d lit the room with probes and painted
+  ambient lights only: no light comes through its windows, so its probes carry the daylight,
+  boosted (the room probe 1.8, the three window-recess probes 4, 6 and 20, whose boxes glow
+  around the openings at 4378..17910 cd/m^2 off white against the room's 324), and the room
+  reads evenly lit, without depth. So:
+  * each opening is a light (`WindowLight`): a spot half its width outside the pane, aimed in
+    and down, casting shadows; its luminous intensity the opening's area times the luminance it
+    looks out on (the outdoor probe's irradiance over pi facing out: 7243 cd/m^2 for the side
+    windows), through 0.69d's spot formula into the scene's scale;
+  * the interior probes keep the donor's SH (its direction) at the level the split-flux rule
+    gives (`Indirect`): `E = Phi rho / (S (1 - rho))`, `Phi` the windows' flux `sum(pi L A)`
+    (93 500 lm), `rho` 0.4, `S` the room probe box's surface (149 m^2): 133 cd/m^2 off white;
+  * the ambient occlusion 0.69d's (`ssao_intensity` 4, `ssao_radius` 1, as Rudnya's; the
+    lobby's environment has neither field) for skhid's exe patch 240;
+  * lit for EV 9 (`exposure_ev`), half a stop brighter than the donor's fixed 9.5, so the
+    characters stay as readable as before with the room's level lowered.
+
   `exclude_models` leaves out the New Year snow of volume 72's project;
   `native_materials` draws its window panes (`water/glass_water`) with 0.26's
   `tiled/window/glass`.
