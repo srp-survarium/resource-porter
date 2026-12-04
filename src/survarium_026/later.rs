@@ -436,6 +436,25 @@ pub struct LobbySpec {
     /// (max_auto_exposure_value): one EV lower doubles every light.
     #[serde(default)]
     pub exposure_ev: Option<f32>,
+    /// The template's own exposure, tone curve and post-process (0.26g's eye
+    /// adaptation and curve, its bloom, god rays and blue shift, no grading
+    /// table) in place of 0.69d's fixed exposure profile and curve.
+    #[serde(default)]
+    pub native_tone: bool,
+    /// The donor's painted fills inside the room (its adding ambient lights and
+    /// the ones that brighten the probe light under them) left out: they stood in
+    /// for the daylight the window lights and the bounce now give. Its darkening
+    /// ones (contact shadows) stay.
+    #[serde(default)]
+    pub drop_painted_fills: bool,
+    /// The donor's folder of painted room light (its fills and the darkening
+    /// strips that balanced them along the window walls), left out whole with
+    /// `drop_painted_fills`; the contact shadows under things are elsewhere.
+    #[serde(default)]
+    pub painted_folder: Option<String>,
+    /// The outside's light compressed toward the room's (`Exterior`).
+    #[serde(default)]
+    pub exterior: Option<Exterior>,
     /// Environment fields set after the conversion, by eye against the
     /// donor's screenshots (0.26 has no 0.69d exposure or tone curve):
     /// numbers become floats, 3 or 4 numbers a vector.
@@ -488,6 +507,42 @@ pub struct Indirect {
     /// The probes that light the room's interior.
     pub probes: Vec<String>,
     pub reflectance: f32,
+    /// The room's mean albedo per channel (linear, its surfaces' diffuse
+    /// textures weighted by their area): the bounce takes `rho_c / (1 - rho_c)`
+    /// in each channel, so a yellow room's light between its walls is warm.
+    /// None: `reflectance` in every channel, the donor probes' own colour.
+    #[serde(default)]
+    pub albedo: Option<[f32; 3]>,
+    /// The room's surface (m^2), in place of its probe box's.
+    #[serde(default)]
+    pub surface: Option<f32>,
+}
+
+/// The outside of a room lit for its inside. Daylight outside is about 100
+/// times the light inside a room (the sun and sky on a horizontal surface
+/// against the room's mean irradiance, `Indirect`'s flux over the room's
+/// surface and its bounce); a view out of the window at the room's exposure is
+/// white. The sun, the sky (0.26g's follows the sun's intensity) and the named
+/// outdoor probes and ambient lights take `k = 2^stops E_room / E_out`, so the
+/// sunlit outside sits `stops` above the room's mean. The window lights keep
+/// the uncompressed outdoor luminance (they are worked out before).
+#[derive(Clone, Deserialize, serde::Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct Exterior {
+    pub stops: f32,
+    /// The outdoor probes (the map-wide sphere, a copy of the largest, is `env_and_lights/probes/global`).
+    pub probes: Vec<String>,
+    /// Ambient lights whose full name starts so are outdoor ones.
+    pub lights: String,
+    /// The outdoor probes' diffuse light toward its luminance by this much (1:
+    /// the donor's blue sky light; the Room's earlier look had 0.15, under its
+    /// warm sun).
+    #[serde(default = "one")]
+    pub saturation: f32,
+}
+
+fn one() -> f32 {
+    1.0
 }
 
 /// A window of a donor-lit lobby as a light. 0.69d lit its rooms by probes and
@@ -3817,6 +3872,8 @@ pub fn convert_scene(
                 let tone = super::tone::Tone::read(donor_environment)?;
                 let exposure = tone.exposure(port.exposure_marker()?);
                 let like = environment.named("properties").and_then(|p| string(p, "color_grading_texture")).context("the template environment has no colour grading texture")?.to_owned();
+                let native_tone = matches!(port, Port::Lobby(LobbySpec { native_tone: true, .. }));
+                if !native_tone {
                 // 0.26g keeps the field as an integer (a whole marker).
                 environment.set_path("properties.mie_fog_base_height", ConfigValue::Integer(exposure.marker as i32))?;
                 environment.set_path("properties.use_color_grading_texture", ConfigValue::Boolean(true))?;
@@ -3846,6 +3903,9 @@ pub fn convert_scene(
                 let template_rays = environment.named("properties").and_then(|p| real(p, "god_rays_intensity")).unwrap_or(0.0);
                 environment.set_path("properties.god_rays_intensity", ConfigValue::Float(0.0))?;
                 notes.push(format!("god rays: none (the template's god_rays_intensity was {template_rays}; 0.69d's light shafts, {}, have no 0.26 program)", real(donor_environment, "light_shaft_intensity").unwrap_or(0.0)));
+                } else {
+                    notes.push(format!("tone: the template's own (0.26g's eye adaptation and curve, its bloom, god rays and blue shift, no grading table: {} off), not 0.69d's", like));
+                }
                 // Ambient occlusion: 0.69d's own fields, for exe patch 240's
                 // program (`ao_fields`), not the template's.
                 let template_ao = |field| environment.named("properties").and_then(|p| real(p, field)).unwrap_or(0.0);
@@ -3873,7 +3933,7 @@ pub fn convert_scene(
                         "ambient occlusion: ao_saturation {saturation}, ao_radius {radius}: 0.69d's ssao_intensity / 4 and ssao_radius, which skhid-srp exe patch 240 draws as 0.69d does (the template's were {template_saturation} and {template_radius})"
                     ));
                 }
-                notes.push(format!(
+                if !native_tone { notes.push(format!(
                     "tone: 0.69d's exposure range EV {} to {} as exposure profile marker {} (mie_fog_base_height), floor {:.6}, ceiling {:.6}, key {:.4} (resource-porter's lighting pack draws it: its exposure_profiles row); its {}curve {:?} as the scene's own colour grading texture; no blue shift",
                     tone.min_ev,
                     tone.max_ev,
@@ -3883,8 +3943,10 @@ pub fn convert_scene(
                     exposure.key,
                     if tone.grading.is_some() { "colour grading and " } else { "" },
                     tone.curve
-                ));
-                scene_tone = Some(SceneTone { tone, exposure, like });
+                )); }
+                if !native_tone {
+                    scene_tone = Some(SceneTone { tone, exposure, like });
+                }
             }
             Some((scale, ev))
         }
@@ -4013,6 +4075,16 @@ pub fn convert_scene(
                 side_width: 0.5,
             };
             let mut lit = donor_lighting(&donor_probe_objects, donor_objects, area.as_ref(), map_wide, scale)?;
+            // The outdoor probes' reflections take `exterior`'s factor too (set on the probe objects below).
+            let mut exterior_reflections: Option<(f32, Vec<String>)> = None;
+            // The windows' light from the outdoor luminance as the donor has it (before `exterior`).
+            if let Port::Lobby(l) = port {
+                for w in &l.window_lights {
+                    let (light, note) = window_light(w, &lit.volumes)?;
+                    notes.push(note);
+                    extra_lights.push(light);
+                }
+            }
             if let Port::Lobby(LobbySpec { indirect: Some(ind), window_lights, .. }) = port {
                 let flux: f32 = window_lights
                     .iter()
@@ -4020,17 +4092,89 @@ pub fn convert_scene(
                     .sum::<Result<f32>>()?;
                 let room = lit.volumes.iter().find(|v| v.full_name == ind.room).with_context(|| format!("no probe {}", ind.room))?;
                 let Shape::Box { half } = room.volume.shape else { bail!("{}: the room probe is not a box", ind.room) };
-                let surface = 8.0 * (half[0] * half[1] + half[1] * half[2] + half[0] * half[2]);
-                let rho = ind.reflectance;
+                let surface = ind.surface.unwrap_or(8.0 * (half[0] * half[1] + half[1] * half[2] + half[0] * half[2]));
+                let rho = ind.albedo.map_or(ind.reflectance, luma);
                 let target = flux * rho / (surface * (1.0 - rho)) / std::f32::consts::PI;
+                // Per channel with the room's albedo, at the same luminance: rho_c / (1 - rho_c).
+                let tint = ind.albedo.map(|a| {
+                    let t = a.map(|r| r / (1.0 - r));
+                    let y = luma(t);
+                    t.map(|c| c / y)
+                });
                 for v in lit.volumes.iter_mut().filter(|v| ind.probes.contains(&v.full_name)) {
                     let mean = luma(v.probe.sh[0]) * 0.282_094_78 * v.probe.diffuse_scale();
                     let before = v.probe.multiplier;
                     v.probe.multiplier *= target / mean.max(1e-6);
+                    if let Some(t) = tint {
+                        // The probe's colour (band 0) becomes the bounce's, its direction kept.
+                        let c0 = v.probe.sh[0];
+                        let y0 = luma(c0).max(1e-6);
+                        let gain: [f32; 3] = std::array::from_fn(|i| t[i] * y0 / c0[i].max(1e-6));
+                        for c in v.probe.sh.iter_mut() {
+                            *c = std::array::from_fn(|i| c[i] * gain[i]);
+                        }
+                        let k = y0 / luma(v.probe.sh[0]).max(1e-6);
+                        for c in v.probe.sh.iter_mut() {
+                            *c = c.map(|x| x * k);
+                        }
+                    }
                     notes.push(format!(
                         "indirect: {} at {target:.0} cd/m^2 off white (its mean was {mean:.0}; multiplier {before} -> {:.3}): {flux:.0} lm through the windows, reflectance {rho}, {surface:.0} m^2 of room",
                         v.full_name, v.probe.multiplier
                     ));
+                }
+                if let Port::Lobby(LobbySpec { exterior: Some(ext), .. }) = port {
+                    // The room's mean irradiance over pi (direct from the windows and its bounce) and
+                    // the outside's on a horizontal surface (the sun at its elevation and the sky above).
+                    let room_white = flux / (surface * (1.0 - rho)) / std::f32::consts::PI;
+                    let sun = scene_sun.as_ref().context("no sun")?.radiance;
+                    let outdoor = lit.volumes.iter().find(|v| ext.probes.contains(&v.full_name)).context("no outdoor probe")?;
+                    let sky_white = luma(outdoor.probe.sh_eval([0.0, 1.0, 0.0])) * outdoor.probe.diffuse_scale();
+                    let sun_white = luma(sun) / scale.0 * elevation.to_radians().sin();
+                    let k = (2f32.powf(ext.stops) * room_white / (sun_white + sky_white)).min(1.0);
+                    exterior_reflections = Some((k, ext.probes.clone()));
+                    for v in lit.volumes.iter_mut().filter(|v| ext.probes.contains(&v.full_name)) {
+                        v.probe.multiplier *= k;
+                        for c in v.probe.sh.iter_mut() {
+                            let y = luma(*c);
+                            *c = c.map(|x| y + (x - y) * ext.saturation);
+                        }
+                    }
+                    let mut dimmed = 0;
+                    for (name, light) in lit.lights.iter_mut().filter(|(n, _)| n.starts_with(&ext.lights)) {
+                        if light.intensity > 1.0 {
+                            light.intensity = 1.0 + (light.intensity - 1.0) * k;
+                            dimmed += 1;
+                        }
+                        let _ = name;
+                    }
+                    let env = objects.iter_mut().find(|o| kind(o) == "environment").context("no environment")?;
+                    let sun_intensity = env.named("properties").and_then(|p| real(p, "sun_intensity")).context("sun_intensity")?;
+                    env.set_path("properties.sun_intensity", ConfigValue::Float(sun_intensity * k))?;
+                    if let Some(s) = scene_sun.as_mut() {
+                        s.radiance = s.radiance.map(|c| c * k);
+                    }
+                    notes.push(format!(
+                        "exterior: the sun, the sky (0.26g's follows the sun) and the outdoor probes {:?} and {dimmed} outdoor ambient lights x {k:.4}: the outside {} stops above the room ({:.0} cd/m^2 off white sunlit and under the sky, {room_white:.0} in the room); sun_intensity {sun_intensity:.2} -> {:.2}",
+                        ext.probes, ext.stops, sun_white + sky_white, sun_intensity * k
+                    ));
+                }
+                if matches!(port, Port::Lobby(LobbySpec { drop_painted_fills: true, .. })) {
+                    let outdoor = match port {
+                        Port::Lobby(LobbySpec { exterior: Some(e), .. }) => e.lights.clone(),
+                        _ => "environment_and_lights/outdoor/".into(),
+                    };
+                    let before = lit.lights.len();
+                    let folder = match port {
+                        Port::Lobby(LobbySpec { painted_folder: Some(f), .. }) => Some(f.clone()),
+                        _ => None,
+                    };
+                    let painted = |n: &str, l: &super::lighting::NativeLight| {
+                        !n.starts_with(&outdoor) && (l.intensity > 1.0 || folder.as_ref().is_some_and(|f| n.starts_with(f.as_str())))
+                    };
+                    let dropped: Vec<String> = lit.lights.iter().filter(|(n, l)| painted(n, l)).map(|(n, _)| n.clone()).collect();
+                    lit.lights.retain(|(n, l)| !painted(n, l));
+                    notes.push(format!("painted fills left out ({} of {before}; the window lights and the bounce give that light): {dropped:?}", dropped.len()));
                 }
             }
             // 0.26 draws probes largest first, each over the ones
@@ -4075,11 +4219,12 @@ pub fn convert_scene(
                 objects.push(a);
                 count("ambient_light");
             }
-            if let Port::Lobby(l) = port {
-                for w in &l.window_lights {
-                    let (light, note) = window_light(w, &lit.volumes)?;
-                    notes.push(note);
-                    extra_lights.push(light);
+            if let Some((k, names)) = &exterior_reflections {
+                for o in objects.iter_mut().filter(|o| kind(o) == "environment_probe") {
+                    if string(o, "full_name").is_some_and(|n| names.iter().any(|m| m == n)) {
+                        let m = real(o, "specular_multiplier").unwrap_or(1.0);
+                        o.set_path("specular_multiplier", ConfigValue::Float(m * k))?;
+                    }
                 }
             }
             notes.push(format!(

@@ -104,9 +104,49 @@
         "environment_and_lights/environment_probe(1)",
         "environment_and_lights/environment_probe(2)"
       ],
-      "reflectance": 0.4
+      "reflectance": 0.4,
+      "albedo": [0.486, 0.326, 0.164],
+      "surface": 126
     },
     "exposure_ev": 9.0,
+    "glowing_surfaces": [
+      {
+        "model": "props/electric/lustra_patina",
+        "surface": "lustra_patina_plafon_s",
+        "material": "props/electric/lustra_patina_frame",
+        "colour": [
+          1.0,
+          0.95,
+          0.88
+        ],
+        "multiplier": 1.5,
+        "near": [
+          [
+            -0.24,
+            -0.456,
+            -0.14
+          ],
+          [
+            0.24,
+            -0.456,
+            -0.14
+          ]
+        ],
+        "radius": 0.2
+      }
+    ],
+    "native_tone": true,
+    "drop_painted_fills": true,
+    "painted_folder": "environment_and_lights/light/",
+    "exterior": {
+      "stops": 4,
+      "probes": [
+        "env_and_lights/probes/global",
+        "environment_and_lights/outdoor/environment_probe"
+      ],
+      "lights": "environment_and_lights/outdoor/",
+      "saturation": 0.15
+    },
     "exclude_models": [
       "level/new_year_event/",
       "generic/modular/terrain/snow/"
