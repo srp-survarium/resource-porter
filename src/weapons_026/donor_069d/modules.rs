@@ -971,6 +971,30 @@ pub(super) fn live_points(target: &mut ResourceDb, model: &str) -> Result<Vec<[f
     Ok(out)
 }
 
+/// A live model's LOD0 vertices whose first bone is `bone` (its index in the live bind pose):
+/// 0.26g's skinned vertices of one to four influences all hold the first index at byte 12.
+pub(super) fn live_bone_points(target: &mut ResourceDb, model: &str, bone: u8) -> Result<Vec<[f32; 3]>> {
+    let settings = parse_config(target, &format!("{model}/settings"), "live model settings")?.root;
+    let mut out = vec![];
+    for surface in list(get(&settings, "lod_hierrarchy.LOD0.surfaces")) {
+        let surface = string_of(Some(surface))?;
+        let bytes = target.read(&format!("{model}/render/{surface}/converted_model"))?;
+        let word = |at: usize| -> Result<u32> {
+            Ok(u32::from_le_bytes(bytes.get(at..at + 4).context("truncated mesh")?.try_into()?))
+        };
+        ensure!(word(0)? == 3, "{model}: {surface}: no vertex chunk first");
+        let (size, n) = (word(4)? as usize, word(8)? as usize);
+        ensure!(n > 0 && (size - 4) % n == 0 && bytes.len() >= 12 + n * ((size - 4) / n), "{model}: {surface}: vertex chunk");
+        let stride = (size - 4) / n;
+        for v in bytes[12..12 + n * stride].chunks_exact(stride) {
+            if v[12] == bone {
+                out.push([0, 4, 8].map(|o| f32::from_le_bytes(v[o..o + 4].try_into().unwrap())));
+            }
+        }
+    }
+    Ok(out)
+}
+
 /// The sidecar's built-in parts of `item` (`Gun069::fixed`): each a suppressor 0.69d0 links
 /// to the gun (or to its base item), in a slot it attaches to.
 fn check_fixed(catalog: &Catalog, item: &str, fixed: &[(String, String)]) -> Result<()> {

@@ -209,7 +209,8 @@ pub struct Composed {
 /// which they lie closer is the bone's (the median distance from their vertices). A bone
 /// with no module of the gun's own is decided by the body's vertices it carries: they take
 /// the live seat, at their place from the live bone as 0.69d0 has them from its own, when
-/// they lie at least twice as close to the live mesh there (the Vityaz's magazine, which
+/// they land there on the live model's own part on that bone ([`ON_LIVE_PART_MM`]) and at
+/// least twice as close as at 0.69d0's (the Vityaz's magazine, which
 /// 0.69d0 binds 15 cm ahead of the well and its clips take back; our clips leave the bone at
 /// its bind place, so it hung under the handguard). A bone with neither keeps 0.69d0's seat,
 /// as the mesh around it does.
@@ -225,6 +226,12 @@ pub struct Seat {
     /// How far apart the two seats put the bone's locators, mm (the largest).
     pub apart_mm: f32,
 }
+
+/// How close the body's own part must come to the live model's part on the same bone, at the
+/// live seat, to take it (median gap, mm): the parts the rule moves land on 0.69d0's copy of
+/// the live part (0.00002 mm) or a shell of another shape (7 mm); a part 0.69d0 made otherwise
+/// stays 0.1 m off either way.
+const ON_LIVE_PART_MM: f32 = 10.0;
 
 /// A remodel's body as 0.69d0 skins it, for its seats: its surfaces' vertices on 0.69d0's
 /// bones, and each donor bone's live bone.
@@ -839,9 +846,12 @@ impl Donor069 {
         };
         for (bone, apart_mm) in apart {
             // The gun's own parts on this bone, laid on the live mesh both ways: its baked
-            // modules decide; with none, the body's vertices the bone carries, and those take
-            // the live seat only where they lie at least twice as close there (a part 0.69d0
-            // shaped otherwise, the Uzi's magazine, keeps 0.69d0's).
+            // modules decide; with none, the body's vertices the bone carries, against the live
+            // model's own part on that bone: they take the live seat only where they land on it
+            // there (median within ON_LIVE_PART_MM) and at least twice as close as at 0.69d0's
+            // (a part 0.69d0 shaped otherwise, the Uzi's magazine or the SPAS-12's tube cap,
+            // keeps 0.69d0's; so does one the live model has none of, the SPAS-12's loose shell,
+            // which our clips would carry to where the MP-153's hides).
             let (mut at_theirs, mut at_ours) = (vec![], vec![]);
             for module in modules.iter().filter(|m| m.baked) {
                 let Some(place) = all.iter().position(|x| x.name == module.locator && x.bone == bone) else {
@@ -860,7 +870,9 @@ impl Donor069 {
             }
             let mut gaps_mm = gaps(&at_theirs, &at_ours);
             let mut live = gaps_mm.is_some_and(|(theirs, ours)| ours < theirs);
-            if gaps_mm.is_none() {
+            let index = u8::try_from(ship.iter().position(|(n, _)| *n == bone).context("seat bone")?)?;
+            let live_part = modules::live_bone_points(target, live_model, index)?;
+            if gaps_mm.is_none() && !live_part.is_empty() {
                 for d in body.carried().filter(|d| body.live_name(*d, ship) == bone) {
                     let (theirs, ours) = body.frames(d, bind, ship);
                     let rebound = theirs.inverse().then(&ours);
@@ -869,8 +881,10 @@ impl Donor069 {
                         at_ours.push(rebound.apply(p).map(|c| c as f32));
                     }
                 }
-                gaps_mm = gaps(&at_theirs, &at_ours);
-                live = gaps_mm.is_some_and(|(theirs, ours)| 2.0 * ours < theirs);
+                gaps_mm = (!at_theirs.is_empty()).then(|| {
+                    (fit::median_gap_mm(&at_theirs, &live_part), fit::median_gap_mm(&at_ours, &live_part))
+                });
+                live = gaps_mm.is_some_and(|(theirs, ours)| ours < ON_LIVE_PART_MM && 2.0 * ours < theirs);
             }
             seats.push(Seat {
                 bone,
