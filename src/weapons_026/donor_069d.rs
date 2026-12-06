@@ -196,8 +196,9 @@ pub struct Composed {
     seats: Vec<Seat>,
 }
 
-/// Where the locators of one bone are seated on a remodel's live rig, when the live rig
-/// binds the bone otherwise than 0.69d0 (over 0.5 mm at a locator).
+/// Where the locators and the body's own vertices of one bone are seated on a remodel's live
+/// rig, when the live rig binds the bone otherwise than 0.69d0 (over 0.5 mm at a locator, or
+/// at 10 cm from a bone that carries vertices of the body).
 ///
 /// A remodel's mesh is 0.69d0's, laid on the live mesh by the gun's shift, and a part must
 /// sit on it as on the live gun. 0.69d0's place for a part is `locator x its bone`, and the
@@ -206,7 +207,12 @@ pub struct Composed {
 /// ahead of 0.69d0's. Neither rig is right for every bone, so the live mesh decides: the
 /// gun's own parts on that bone are laid on the live mesh both ways, and the seat under
 /// which they lie closer is the bone's (the median distance from their vertices). A bone
-/// with no part of the gun's own keeps 0.69d0's seat, as the mesh around it does.
+/// with no module of the gun's own is decided by the body's vertices it carries: they take
+/// the live seat, at their place from the live bone as 0.69d0 has them from its own, when
+/// they lie at least twice as close to the live mesh there (the Vityaz's magazine, which
+/// 0.69d0 binds 15 cm ahead of the well and its clips take back; our clips leave the bone at
+/// its bind place, so it hung under the handguard). A bone with neither keeps 0.69d0's seat,
+/// as the mesh around it does.
 #[derive(Clone, Debug, Serialize)]
 pub struct Seat {
     /// The bone, by its live name.
@@ -218,6 +224,42 @@ pub struct Seat {
     pub gaps_mm: Option<(f32, f32)>,
     /// How far apart the two seats put the bone's locators, mm (the largest).
     pub apart_mm: f32,
+}
+
+/// A remodel's body as 0.69d0 skins it, for its seats: its surfaces' vertices on 0.69d0's
+/// bones, and each donor bone's live bone.
+struct BodyBones<'a> {
+    meshes: &'a [(String, Skinned, String)],
+    bone_of: &'a [u32],
+    /// Whether a donor bone has a live bone of its own (by name or `bone_map`) that the live rig
+    /// binds otherwise (over 0.5 mm at 10 cm from it, before the gun's shift).
+    rebinds: &'a [bool],
+}
+
+impl BodyBones<'_> {
+    /// The donor bones the live rig binds otherwise that carry vertices of the body.
+    fn carried(&self) -> impl Iterator<Item = usize> + '_ {
+        (0..self.bone_of.len()).filter(|&d| self.rebinds[d] && self.positions(d).next().is_some())
+    }
+
+    fn live_name<'s>(&self, d: usize, ship: &'s [(String, BindFrame)]) -> &'s str {
+        &ship[self.bone_of[d] as usize].0
+    }
+
+    /// The bone's bind frame in 0.69d0's rig and its live bone's.
+    fn frames(&self, d: usize, bind: &[(String, BindFrame)], ship: &[(String, BindFrame)]) -> (modules::Frame, modules::Frame) {
+        let frame = |f: &BindFrame| modules::Frame::of(f.rotation, f.translation);
+        (frame(&bind[d].1), frame(&ship[self.bone_of[d] as usize].1))
+    }
+
+    /// The body's vertices on donor bone `d`, at 0.69d0's place (mesh space, no shift).
+    fn positions(&self, d: usize) -> impl Iterator<Item = [f64; 3]> + '_ {
+        self.meshes.iter().flat_map(move |(_, mesh, _)| {
+            (0..mesh.vertices.len())
+                .filter(move |&i| mesh.bone(i) as usize == d)
+                .map(move |i| mesh.position(i).map(f64::from))
+        })
+    }
 }
 
 /// The donor sidecar of a 0.69d0 port (`ports/donor-weapons-*.json`).
@@ -735,8 +777,8 @@ impl Donor069 {
     }
 
     /// Seats a remodel's 0.69d0 locators (`all`, already on the live bones; `donor`, the same
-    /// as 0.69d0 has them) on the live rig: see [`Seat`]. Returns the bones the rigs bind
-    /// otherwise.
+    /// as 0.69d0 has them) and its body's own vertices (`body`) on the live rig: see [`Seat`].
+    /// Returns the bones the rigs bind otherwise.
     #[allow(clippy::too_many_arguments)]
     fn seat(
         &mut self,
@@ -744,6 +786,7 @@ impl Donor069 {
         modules: &[PlacedModule],
         donor: &[Locator],
         all: &mut [Locator],
+        body: &BodyBones,
         bind: &[(String, BindFrame)],
         ship: &[(String, BindFrame)],
         live_model: &str,
@@ -764,24 +807,44 @@ impl Donor069 {
                 _ => None,
             });
         }
+        // The bones the rigs bind otherwise: a locator's (over 0.5 mm at it, the shift with it),
+        // or a live bone that a donor bone carrying the body's own vertices is bound otherwise
+        // than ([`BodyBones`]; a bone only 0.69d0 has rides on the body where 0.69d0 places it).
+        let mut apart: Vec<(String, f32)> = vec![];
+        let mut widen = |bone: &str, mm: f32| match apart.iter_mut().find(|(b, _)| b == bone) {
+            Some((_, at)) => *at = at.max(mm),
+            None => apart.push((bone.to_owned(), mm)),
+        };
+        for (at, l) in all.iter().enumerate() {
+            if let Some((theirs, ours, _)) = &both[at] {
+                let mm = (theirs.apart(ours) * 1000.0) as f32;
+                if mm > 0.5 {
+                    widen(&l.bone, mm);
+                }
+            }
+        }
+        for d in body.carried() {
+            let (theirs, ours) = body.frames(d, bind, ship);
+            widen(body.live_name(d, ship), (theirs.apart(&ours) * 1000.0) as f32);
+        }
         let mut seats: Vec<Seat> = vec![];
         let live_mesh = modules::live_points(target, live_model)?;
-        for (at, l) in all.iter().enumerate() {
-            let Some((theirs, ours, _)) = &both[at] else {
-                continue;
-            };
-            let apart_mm = (theirs.apart(ours) * 1000.0) as f32;
-            if apart_mm <= 0.5 {
-                continue;
-            }
-            if let Some(seat) = seats.iter_mut().find(|s| s.bone == l.bone) {
-                seat.apart_mm = seat.apart_mm.max(apart_mm);
-                continue;
-            }
-            // The gun's own parts on this bone, laid on the live mesh both ways.
+        let gaps = |at_theirs: &[[f32; 3]], at_ours: &[[f32; 3]]| {
+            (!at_theirs.is_empty()).then(|| {
+                (
+                    fit::median_gap_mm(at_theirs, &live_mesh),
+                    fit::median_gap_mm(at_ours, &live_mesh),
+                )
+            })
+        };
+        for (bone, apart_mm) in apart {
+            // The gun's own parts on this bone, laid on the live mesh both ways: its baked
+            // modules decide; with none, the body's vertices the bone carries, and those take
+            // the live seat only where they lie at least twice as close there (a part 0.69d0
+            // shaped otherwise, the Uzi's magazine, keeps 0.69d0's).
             let (mut at_theirs, mut at_ours) = (vec![], vec![]);
             for module in modules.iter().filter(|m| m.baked) {
-                let Some(place) = all.iter().position(|x| x.name == module.locator && x.bone == l.bone) else {
+                let Some(place) = all.iter().position(|x| x.name == module.locator && x.bone == bone) else {
                     continue;
                 };
                 let Some((theirs, ours, _)) = &both[place] else {
@@ -795,15 +858,23 @@ impl Donor069 {
                     }
                 }
             }
-            let gaps_mm = (!at_theirs.is_empty()).then(|| {
-                (
-                    fit::median_gap_mm(&at_theirs, &live_mesh),
-                    fit::median_gap_mm(&at_ours, &live_mesh),
-                )
-            });
+            let mut gaps_mm = gaps(&at_theirs, &at_ours);
+            let mut live = gaps_mm.is_some_and(|(theirs, ours)| ours < theirs);
+            if gaps_mm.is_none() {
+                for d in body.carried().filter(|d| body.live_name(*d, ship) == bone) {
+                    let (theirs, ours) = body.frames(d, bind, ship);
+                    let rebound = theirs.inverse().then(&ours);
+                    for p in body.positions(d) {
+                        at_theirs.push(shift.apply(p).map(|c| c as f32));
+                        at_ours.push(rebound.apply(p).map(|c| c as f32));
+                    }
+                }
+                gaps_mm = gaps(&at_theirs, &at_ours);
+                live = gaps_mm.is_some_and(|(theirs, ours)| 2.0 * ours < theirs);
+            }
             seats.push(Seat {
-                bone: l.bone.clone(),
-                live: gaps_mm.is_some_and(|(theirs, ours)| ours < theirs),
+                bone,
+                live,
                 gaps_mm,
                 apart_mm,
             });
@@ -1041,6 +1112,8 @@ impl Donor069 {
         let donor_locators = all.clone();
         // On a live rig, each donor bone's live bone (`Gun069::bone_map`); else each its own.
         let mut bone_of: Vec<u32> = (0..bind.len() as u32).collect();
+        // Whether a donor bone has a live bone of its own; one that has none rides on the body.
+        let mut own_bone = vec![true; bind.len()];
         if let Rig::Live(model) = &gun.rig {
             let live: Vec<String> = bind_pose(&target.read(&format!("{model}/render/bind_pose"))?)?
                 .into_iter()
@@ -1052,11 +1125,9 @@ impl Donor069 {
                 .context("the live rig has no offset bone")?;
             for (i, (name, _)) in bind.iter().enumerate() {
                 let want = gun.bone_map.get(name).unwrap_or(name);
-                bone_of[i] = if i == 0 {
-                    0
-                } else {
-                    live.iter().position(|n| n == want).unwrap_or(offset) as u32
-                };
+                let found = live.iter().position(|n| n == want);
+                own_bone[i] = i == 0 || found.is_some();
+                bone_of[i] = if i == 0 { 0 } else { found.unwrap_or(offset) as u32 };
             }
             // (a locator on no donor bone, the AK-12's hand locators', is the live model's anyway)
             for l in &mut all {
@@ -1089,11 +1160,35 @@ impl Donor069 {
         };
         let ship_bones = bind_pose(&ship_bind)?;
         let modules = self.placed_modules(item, gun)?;
-        // A remodel's locators are seated on the live rig by what lies on the live mesh
-        // (`seat`); a port's stay as they are (its shift is none).
+        // The body's own surfaces, on 0.69d0's bones and at 0.69d0's place until seated.
+        let settings = db_config(&mut self.db, &format!("{root}/settings"))?;
+        let mut surfaces: Vec<(String, Skinned, String)> = vec![];
+        for surface in list(get(&settings, "lod_hierrarchy.LOD0.surfaces")) {
+            let surface = string_of(Some(surface))?;
+            let material = string_of(get(
+                &settings,
+                &format!("material_settings.{surface}.material_name"),
+            ))?;
+            let bytes = self
+                .db
+                .read(&format!("{root}/render/{surface}/converted_model"))?;
+            let mesh = convert::skinned_069_to_026(&bytes, bind.len())?;
+            surfaces.push((surface.into(), mesh, material.into()));
+        }
+        let frame = |f: &BindFrame| modules::Frame::of(f.rotation, f.translation);
+        let rebinds: Vec<bool> = (0..bind.len())
+            .map(|d| own_bone[d] && frame(&bind[d].1).apart(&frame(&ship_bones[bone_of[d] as usize].1)) > 0.0005)
+            .collect();
+        // A remodel's locators and the body's vertices are seated on the live rig by what lies
+        // on the live mesh (`seat`); a port's stay as they are (its shift is none).
         let seats = match (&gun.rig, &gun.model_path) {
             (Rig::Live(live), Some(_)) => {
-                self.seat(gun, &modules, &donor_locators, &mut all, &bind, &ship_bones, live, target)?
+                let body = BodyBones {
+                    meshes: &surfaces,
+                    bone_of: &bone_of,
+                    rebinds: &rebinds,
+                };
+                self.seat(gun, &modules, &donor_locators, &mut all, &body, &bind, &ship_bones, live, target)?
             }
             _ => {
                 let shift = mesh_from_bind(gun.offset);
@@ -1111,30 +1206,34 @@ impl Donor069 {
                 .find(|l| l.name == name)
                 .with_context(|| format!("{item} has no {name} locator"))
         };
-        let settings = db_config(&mut self.db, &format!("{root}/settings"))?;
-        let mut surfaces: Vec<(String, Skinned, String)> = vec![];
-        let mut attach: Vec<AttachPoint> = vec![];
-        for surface in list(get(&settings, "lod_hierrarchy.LOD0.surfaces")) {
-            let surface = string_of(Some(surface))?;
-            let material = string_of(get(
-                &settings,
-                &format!("material_settings.{surface}.material_name"),
-            ))?;
-            let bytes = self
-                .db
-                .read(&format!("{root}/render/{surface}/converted_model"))?;
-            let mut mesh = convert::skinned_069_to_026(&bytes, bind.len())?;
+        // Each vertex on its live bone: laid on the live mesh by the gun's shift, or, on a bone
+        // whose seat is the live one, at its place from that bone as 0.69d0 has it from its own
+        // (the Vityaz's magazine, which 0.69d0 binds 15 cm ahead of the well, its clips taking
+        // it back). The body measured for the shift is 0.69d0's as it is.
+        let measure = matches!(body, Body::Measure);
+        let rebound: Vec<Option<modules::Frame>> = (0..bind.len())
+            .map(|d| {
+                let seat = seats.iter().find(|s| s.live && s.bone == ship_bones[bone_of[d] as usize].0);
+                (!measure && rebinds[d] && seat.is_some()).then(|| frame(&bind[d].1).inverse().then(&frame(&ship_bones[bone_of[d] as usize].1)))
+            })
+            .collect();
+        for (_, mesh, _) in &mut surfaces {
             for v in &mut mesh.vertices {
-                let b = u32::from_le_bytes(v[12..16].try_into()?);
-                v[12..16].copy_from_slice(&bone_of[b as usize].to_le_bytes());
-                for k in 0..3 {
-                    let at = 4 * k;
-                    let p = f32::from_le_bytes(v[at..at + 4].try_into()?) + gun.offset[k];
-                    v[at..at + 4].copy_from_slice(&p.to_le_bytes());
+                let d = u32::from_le_bytes(v[12..16].try_into()?) as usize;
+                match &rebound[d] {
+                    Some(frame) => convert::move_vertex(v, &frame.r, frame.t),
+                    None => {
+                        for k in 0..3 {
+                            let at = 4 * k;
+                            let p = f32::from_le_bytes(v[at..at + 4].try_into()?) + gun.offset[k];
+                            v[at..at + 4].copy_from_slice(&p.to_le_bytes());
+                        }
+                    }
                 }
+                v[12..16].copy_from_slice(&bone_of[d].to_le_bytes());
             }
-            surfaces.push((surface.into(), mesh, material.into()));
         }
+        let mut attach: Vec<AttachPoint> = vec![];
         for module in &modules {
             let loc = find(&module.locator)?;
             if !module.baked {

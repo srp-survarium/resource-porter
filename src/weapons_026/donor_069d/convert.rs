@@ -299,6 +299,24 @@ pub fn static_069_to_skinned(
     Ok(out)
 }
 
+/// Moves a 0.26g skinned vertex through a rigid frame (row vectors: `p x rotation +
+/// translation`), its packed basis turned with it and each word's top byte kept.
+pub fn move_vertex(v: &mut [u8; SKINNED_026], rotation: &[[f64; 3]; 3], translation: [f64; 3]) {
+    let turn = |p: [f64; 3]| -> [f64; 3] { std::array::from_fn(|c| (0..3).map(|r| p[r] * rotation[r][c]).sum()) };
+    let p = turn([0, 4, 8].map(|o| f64::from(f32::from_le_bytes(v[o..o + 4].try_into().unwrap()))));
+    for k in 0..3 {
+        v[4 * k..4 * k + 4].copy_from_slice(&((p[k] + translation[k]) as f32).to_le_bytes());
+    }
+    for at in [16, 20, 24] {
+        let word = u32::from_le_bytes(v[at..at + 4].try_into().unwrap());
+        let unpack = |shift: u32| f64::from((word >> shift) & 0xff) / 127.5 - 1.0;
+        let n = turn([unpack(16), unpack(8), unpack(0)]);
+        let pack = |c: f64| (((c.clamp(-1.0, 1.0) + 1.0) * 127.5).round() as u32).min(255);
+        let word = (word & 0xff00_0000) | pack(n[0]) << 16 | pack(n[1]) << 8 | pack(n[2]);
+        v[at..at + 4].copy_from_slice(&word.to_le_bytes());
+    }
+}
+
 /// A packed basis float (`(x << 16 | y << 8 | z) / 2^24`, each byte a
 /// component in `[-1, 1]` as `127.5 * (c + 1)`) turned by `turn`.
 fn turn_basis(value: f32, turn: &impl Fn([f32; 3]) -> [f32; 3]) -> Result<f32> {
