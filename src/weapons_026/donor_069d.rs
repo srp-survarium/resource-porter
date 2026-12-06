@@ -1423,6 +1423,19 @@ impl Donor069 {
                 }
             }
         }
+        // A surface 0.69d0 draws in its forward stage alone (the A-545 "NY 2018" garland's
+        // glowing lamp glass) has no material of ours (a weapon's is the AK-12's deferred one):
+        // left out of both bodies, named in the record's `left_out`.
+        let mut kept = Vec::with_capacity(surfaces.len());
+        for (surface, mesh, material) in surfaces {
+            let source = db_config(&mut self.db, &format!("material_instances/{material}.material"))?;
+            if get(&source, "material.g_stage.effect").is_none() {
+                self.left_out.insert(format!("{item}:{surface}"));
+                continue;
+            }
+            kept.push((surface, mesh, material));
+        }
+        let mut surfaces = kept;
         // The materials, each at its final name (compose_material: 0.69d0's, or its own where
         // 0.26g has another file at that path).
         for (_, _, material) in &mut surfaces {

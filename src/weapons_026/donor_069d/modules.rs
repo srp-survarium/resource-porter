@@ -68,13 +68,36 @@ pub const LIMIT: f64 = 0.0005;
 /// its turn), which no picture shows.
 pub const HAND_LIMIT: f64 = 0.003;
 
-/// A live weapon item of the sidecar: `items.tsv`'s row.
+/// An item the table has a gun record for: a live weapon (`items.tsv`'s row) or a paint of one
+/// (`--paints`).
 #[derive(Clone, Debug)]
 pub struct LiveItem {
     /// Its name in the dictionary.
     pub name: String,
-    /// Its 0.69d0 item (the sidecar's key).
+    /// Its 0.69d0 item (the sidecar's key): the body the record draws.
     pub donor_item: String,
+    pub kind: ItemKind,
+}
+
+#[derive(Clone, Debug)]
+pub enum ItemKind {
+    /// A weapon item of the players' dictionary: its dict id and config are read there.
+    Weapon,
+    /// A camouflage item that dresses a weapon item as another 0.69d0 item (one of 0.69d0's
+    /// paints of that gun): its record is keyed by the camouflage's own dict id, which the
+    /// players' dictionary does not have yet, and takes the weapon's config (its clips, its
+    /// aimed pose) and the weapon's released scope pairs.
+    Paint { dict: u16, weapon: String },
+}
+
+impl LiveItem {
+    /// The weapon item whose config and released scope pairs the record takes.
+    pub fn weapon(&self) -> &str {
+        match &self.kind {
+            ItemKind::Weapon => &self.name,
+            ItemKind::Paint { weapon, .. } => weapon,
+        }
+    }
 }
 
 /// `items.tsv`: a live item, its config, its live model, its 0.69d0 item and
@@ -89,6 +112,34 @@ pub fn read_items(path: &Path) -> Result<Vec<LiveItem>> {
             Ok(LiveItem {
                 name: cols[0].into(),
                 donor_item: cols[3].into(),
+                kind: ItemKind::Weapon,
+            })
+        })
+        .collect()
+}
+
+/// The paints (skhid-srp's scripts/weapon-own-camo/camouflages.tsv): a header line `id name
+/// weapon body`, then a camouflage item a line: its dict id, its name, the weapon item it goes on
+/// and the 0.69d0 item that is that weapon in its paint (a gun of the sidecar). `#` comments.
+pub fn read_paints(path: &Path) -> Result<Vec<LiveItem>> {
+    let text = fs::read_to_string(path).with_context(|| format!("reading {}", path.display()))?;
+    let mut lines = text.lines().filter(|l| !l.is_empty() && !l.starts_with('#'));
+    ensure!(
+        lines.next() == Some("id\tname\tweapon\tbody"),
+        "{}: the header is not id, name, weapon, body",
+        path.display()
+    );
+    let mut seen = BTreeSet::new();
+    lines
+        .map(|l| {
+            let cols: Vec<&str> = l.split('\t').collect();
+            ensure!(cols.len() == 4, "{}: a row of {} columns: {l}", path.display(), cols.len());
+            let dict: u16 = cols[0].parse().with_context(|| format!("{}: dict id {}", path.display(), cols[0]))?;
+            ensure!(dict != 0 && seen.insert(dict), "{}: dict id {dict} twice or zero", path.display());
+            Ok(LiveItem {
+                name: cols[1].into(),
+                donor_item: cols[3].into(),
+                kind: ItemKind::Paint { dict, weapon: cols[2].into() },
             })
         })
         .collect()
@@ -301,6 +352,8 @@ pub struct Report {
     pub guns: BTreeMap<String, GunReport>,
     /// By live item: its dict id and its 0.69d0 item.
     pub items: BTreeMap<String, (u16, String)>,
+    /// By paint (`--paints`): its camouflage item's dict id and its 0.69d0 item.
+    pub paints: BTreeMap<String, (u16, String)>,
     /// Modules 0.69d0 sells that have no item of ours (no row in the ids).
     pub without_item: BTreeSet<String>,
     /// Module surfaces left out (`<model>:<surface>`): a lens or a reticle with no material
@@ -1515,9 +1568,28 @@ pub fn port_modules(
             fits_like = base.to_owned();
             plan = plan::plan(&catalog, item, &own, &catalog.linked(base), gun.replaceable_suppressor.as_deref(), &offered)?;
         }
+        // A paint's body (one no weapon item draws) whose own links give other fits than its
+        // weapon's takes the weapon's links: srp checks a fit by the weapon (the Glock 17
+        // "Moonlight", whose own links give none of the Glock's muzzle devices and sights).
+        let drawn_by_weapon = items.iter().any(|i| matches!(i.kind, ItemKind::Weapon) && i.donor_item == *item);
+        let host = items.iter().find_map(|i| match &i.kind {
+            ItemKind::Paint { weapon, .. } if i.donor_item == *item && !drawn_by_weapon => items
+                .iter()
+                .find(|w| matches!(w.kind, ItemKind::Weapon) && w.name == *weapon)
+                .map(|w| w.donor_item.clone()),
+            _ => None,
+        });
+        if let Some(host) = host {
+            let like = plan::plan(&catalog, item, &own, &catalog.linked(&host), gun.replaceable_suppressor.as_deref(), &offered)?;
+            let set = |fits: &[plan::Fit]| fits.iter().map(|f| f.module.clone()).collect::<BTreeSet<_>>();
+            if set(&like.fits) != set(&plan.fits) {
+                plan = like;
+                fits_like = host;
+            }
+        }
         // The released pairs its own links do not give and its base gun's do (legacy.rs, 1).
         if let Some(base) = base_of(&catalog, item).filter(|base| *base != fits_like) {
-            let lives: Vec<&str> = items.iter().filter(|i| i.donor_item == *item).map(|i| i.name.as_str()).collect();
+            let lives: Vec<&str> = items.iter().filter(|i| i.donor_item == *item).map(LiveItem::weapon).collect();
             let like = plan::plan(&catalog, item, &own, &catalog.linked(base), gun.replaceable_suppressor.as_deref(), &offered)?;
             for pair in released.iter().filter(|r| lives.contains(&r.weapon.as_str())) {
                 let Some((module, _)) = ids.iter().find(|(_, id)| **id == pair.scope) else {
@@ -1556,7 +1628,7 @@ pub fn port_modules(
         }
         // The released pairs no link gives whose optic names a slot the gun itself has free (the
         // PSO-1 on the Saiga-12's dovetail): in that slot by 0.69d0's rules (legacy.rs, 1b).
-        let lives: Vec<&str> = items.iter().filter(|i| i.donor_item == *item).map(|i| i.name.as_str()).collect();
+        let lives: Vec<&str> = items.iter().filter(|i| i.donor_item == *item).map(LiveItem::weapon).collect();
         for pair in released.iter().filter(|r| lives.contains(&r.weapon.as_str())) {
             let Some((module, _)) = ids.iter().find(|(_, id)| **id == pair.scope) else {
                 continue;
@@ -1655,6 +1727,27 @@ pub fn port_modules(
         }
     }
 
+    // A paint whose fits are its weapon's takes the weapon's record's (`fits_of`): srp checks a fit
+    // by the weapon. (A body a live weapon item draws too keeps its own rule.)
+    for live in items {
+        let ItemKind::Paint { weapon, .. } = &live.kind else {
+            continue;
+        };
+        let host = items
+            .iter()
+            .find(|i| matches!(i.kind, ItemKind::Weapon) && i.name == *weapon)
+            .with_context(|| format!("{}: no weapon item {weapon} in the items", live.name))?;
+        let drawn_by_weapon = items.iter().any(|i| matches!(i.kind, ItemKind::Weapon) && i.donor_item == live.donor_item);
+        if !drawn_by_weapon
+            && host.donor_item != live.donor_item
+            && fit_sets.contains_key(&host.donor_item)
+            && fit_sets.get(&host.donor_item) == fit_sets.get(&live.donor_item)
+            && let Some(b) = built.iter_mut().find(|b| b.item == live.donor_item)
+        {
+            b.fits_like.clone_from(&host.donor_item);
+        }
+    }
+
     // The table's rows.
     let maker = ModuleMaker {
         ids,
@@ -1677,7 +1770,15 @@ pub fn port_modules(
             continue;
         };
         let b = &built[built_at];
-        let (dict, config_path) = dict_row(&live.name)?;
+        let (dict, config_path) = match &live.kind {
+            ItemKind::Weapon => dict_row(&live.name)?,
+            ItemKind::Paint { dict, weapon } => {
+                if let Ok((had, _)) = dict_row(&live.name) {
+                    ensure!(had == *dict, "{}: the players' dictionary has it as {had}, not {dict}", live.name);
+                }
+                (*dict, dict_row(weapon)?.1)
+            }
+        };
         let config = parse_config(&mut target, &config_path, "weapon config")?.root;
         let item = &b.item;
         let model_path = b.gun.model_path.as_deref().unwrap_or_default();
@@ -1782,7 +1883,7 @@ pub fn port_modules(
         // A premium item takes its base gun's fits: the base's record, when it is a gun of ours.
         let base = items
             .iter()
-            .find(|i| i.donor_item == b.fits_like && b.fits_like != *item)
+            .find(|i| matches!(i.kind, ItemKind::Weapon) && i.donor_item == b.fits_like && b.fits_like != *item)
             .and_then(|i| gun_at.get(&i.name).copied());
         if b.fits_like != *item && base.is_some() {
             gun.fits_of = base;
@@ -1827,7 +1928,7 @@ pub fn port_modules(
             named.push(slot_id(&fit.slot)?);
         }
         let mut own_legacy = BTreeSet::new();
-        for pair in released.iter().filter(|r| r.weapon == live.name && !have.contains(&r.scope)) {
+        for pair in released.iter().filter(|r| r.weapon == live.weapon() && !have.contains(&r.scope)) {
             let placed = (|| -> Result<legacy::Placed> {
                 let (module, _) = ids
                     .iter()
@@ -2006,7 +2107,16 @@ pub fn port_modules(
                 (b.item, report)
             })
             .collect(),
-        items: report_items,
+        items: report_items
+            .iter()
+            .filter(|(name, _)| items.iter().any(|i| i.name == **name && matches!(i.kind, ItemKind::Weapon)))
+            .map(|(name, v)| (name.clone(), v.clone()))
+            .collect(),
+        paints: report_items
+            .iter()
+            .filter(|(name, _)| items.iter().any(|i| i.name == **name && matches!(i.kind, ItemKind::Paint { .. })))
+            .map(|(name, v)| (name.clone(), v.clone()))
+            .collect(),
         without_item,
         left_out: donor.left_out.clone(),
         missing_locators: maker.missing.borrow().clone(),

@@ -270,6 +270,11 @@ enum Command {
         /// The live items of the sidecar's guns (items.tsv beside it).
         #[arg(long)]
         items: PathBuf,
+        /// Camouflage items that dress a live weapon as one of 0.69d0's paints of it (skhid-srp's
+        /// scripts/weapon-own-camo/camouflages.tsv): a gun record each, keyed by its own dict id,
+        /// after the live items'.
+        #[arg(long)]
+        paints: Option<PathBuf>,
         /// The fitted modules' dict ids (skhid-srp's scripts/weapon-modules/ids.tsv).
         #[arg(long)]
         ids: PathBuf,
@@ -1374,6 +1379,7 @@ fn main() -> Result<()> {
             id,
             donor_spec,
             items,
+            paints,
             ids,
             only,
             released,
@@ -1389,10 +1395,14 @@ fn main() -> Result<()> {
             modules::refuse_typed_offsets(&spec)?;
             let mut layers = vec![target_db];
             layers.extend(target_patch);
+            let mut items = modules::read_items(&items)?;
+            if let Some(paints) = paints {
+                items.extend(modules::read_paints(&paints)?);
+            }
             let report = modules::port_modules(
                 &id,
                 &spec,
-                &modules::read_items(&items)?,
+                &items,
                 &modules::read_ids(&ids)?,
                 &only,
                 &released,
