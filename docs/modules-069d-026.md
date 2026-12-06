@@ -60,6 +60,19 @@ A gun is a base mesh with slots; every other part is a module in a slot, its own
 
 `cargo run --example plan-modules-069d -- <game.options> <sidecar>` prints every gun's plan.
 
+## Paints (`--paints`)
+
+`--paints <camouflages.tsv>` (skhid-srp's `scripts/weapon-own-camo`, a header `id name weapon body`)
+gives camouflage items that dress a live weapon as one of 0.69d0's paints of it (the `body`, a gun of
+the sidecar). Each gets a gun record of its own, keyed by the camouflage's dict id (the players'
+dictionary need not have it), after the live items': the body's bare model, its stock parts, the
+weapon's config (its aimed pose) and the weapon's released scope pairs, and the weapon's record's
+fits (`fits_of`) when the sets are the same. A paint's body that no weapon item draws and whose own
+links give other fits than its weapon's is planned with the weapon's links (the game draws a fit by
+the paint's record; skhid-srp accepts it by the weapon's). The record lists them under `paints`, apart
+from `items`. A body surface whose material has no deferred stage (a decoration's glowing lamp glass)
+is left out of both bodies and named in `left_out`.
+
 ## The two bodies (`donor_069d.rs`, `Body`)
 
 - `whole`, at the sidecar's `model_path`: the gun with every own part its body shows, as
