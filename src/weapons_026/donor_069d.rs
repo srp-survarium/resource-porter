@@ -1693,11 +1693,17 @@ impl Donor069 {
     }
 
     /// The material a plain part's surface `name` of paint `item` draws: the material of the
-    /// paint's surface that is the same (`repaint::same`), else one made in the look of the
+    /// paint's surface that is the same (`repaint::same`), its own when every surface of the paint's
+    /// part draws that one too, else one made in the look of the
     /// paint's surfaces where they lie ([`repaint::transfer`]), at `weapons/remodel_069/<item>/<name>`.
     fn look(&mut self, item: &str, name: &str, mesh: &Skinned, material: &str, sources: &[(Skinned, String, bool)]) -> Result<String> {
         if let Some((_, theirs, _)) = sources.iter().find(|(m, _, cover)| !cover && repaint::same(m, mesh)) {
             return Ok(theirs.clone());
+        }
+        // The paint's surfaces in the plain part's own material: the same paint (the TOZ-122
+        // "Leather"'s model, which differs from the plain one only under its leather).
+        if sources.iter().all(|(_, theirs, cover)| *cover || theirs == material) {
+            return Ok(material.to_owned());
         }
         let made = format!("weapons/remodel_069/{item}/{name}");
         if !self.repainted.contains_key(&made) {
