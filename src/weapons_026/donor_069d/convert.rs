@@ -521,10 +521,41 @@ pub fn tga_rgba(w: usize, h: usize, px: &[[u8; 4]]) -> Result<Vec<u8>> {
     Ok(out)
 }
 
-/// The top mip of a DXT1 or DXT5 DDS as RGBA pixels (DXT1's alpha 255; a DXT5 block's colour as
+/// A DDS pixel format's flag: uncompressed RGB.
+const DDPF_RGB: u32 = 0x40;
+
+/// Pixels as an uncompressed 32-bit DDS (B, G, R, A in memory; no mips): a map made here, read
+/// back by [`decode_dds`] where a donor's DXT map would be.
+pub fn rgba_dds(w: usize, h: usize, px: &[[u8; 4]]) -> Vec<u8> {
+    let mut out = vec![0u8; 128];
+    out[..4].copy_from_slice(b"DDS ");
+    let put = |out: &mut Vec<u8>, at: usize, v: u32| out[at..at + 4].copy_from_slice(&v.to_le_bytes());
+    put(&mut out, 4, 124);
+    put(&mut out, 8, 0x100f); // caps, height, width, pitch, pixel format
+    put(&mut out, 12, h as u32);
+    put(&mut out, 16, w as u32);
+    put(&mut out, 20, 4 * w as u32);
+    put(&mut out, 76, 32);
+    put(&mut out, 80, DDPF_RGB | 0x1); // and alpha pixels
+    put(&mut out, 88, 32);
+    put(&mut out, 92, 0x00ff_0000);
+    put(&mut out, 96, 0x0000_ff00);
+    put(&mut out, 100, 0x0000_00ff);
+    put(&mut out, 104, 0xff00_0000);
+    put(&mut out, 108, 0x1000);
+    out.extend(px.iter().flat_map(|p| [p[2], p[1], p[0], p[3]]));
+    out
+}
+
+/// The top mip of a DXT1 or DXT5 DDS (or of [`rgba_dds`]'s) as RGBA pixels (DXT1's alpha 255; a DXT5 block's colour as
 /// DXT1's four-colour mode, its alpha from the interpolated alpha block): `(width, height, pixels)`.
 pub fn decode_dds(bytes: &[u8]) -> Result<(usize, usize, Vec<[u8; 4]>)> {
     ensure!(bytes.len() >= 128 && &bytes[..4] == b"DDS ", "not a DDS");
+    if u32_at(bytes, 80)? & DDPF_RGB != 0 && u32_at(bytes, 88)? == 32 {
+        let (h, w) = (u32_at(bytes, 12)? as usize, u32_at(bytes, 16)? as usize);
+        let top = bytes.get(128..128 + 4 * w * h).context("DDS shorter than its pixels")?;
+        return Ok((w, h, top.chunks_exact(4).map(|p| [p[2], p[1], p[0], p[3]]).collect()));
+    }
     let four = &bytes[84..88];
     if four == b"DXT1" {
         let (w, h, px) = decode_dxt1(bytes)?;

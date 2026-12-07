@@ -33,6 +33,7 @@ pub mod modules;
 pub mod plan;
 pub mod render;
 pub mod renames;
+pub mod repaint;
 pub mod socket;
 
 pub use renames::Renames;
@@ -139,6 +140,10 @@ pub struct Gun069 {
     /// part has no rail, and the gun takes what it took without it.
     #[serde(default)]
     pub fixed_rails: bool,
+    /// A weapon's own camouflage on the plain gun's parts, each taking the look of the paint's part
+    /// it stands for ([`repaint`]).
+    #[serde(default)]
+    pub plain: Option<repaint::Plain>,
 }
 
 /// Which of a gun's bodies is composed.
@@ -338,7 +343,22 @@ pub struct Donor069 {
     /// Module surfaces left out, `<model>:<surface>`: their material is none this port makes
     /// and the players have none of its name (`modules::module_model`).
     left_out: BTreeSet<String>,
+    /// A paint on its plain gun's parts (`Gun069::plain`): where each plain part takes its look.
+    looks: BTreeMap<String, repaint::Looks>,
+    /// The materials made for a plain part in a paint's look: the plain part's donor material
+    /// and the maps carried over ([`repaint::transfer`]), by the made material's name.
+    repainted: BTreeMap<String, Repainted>,
 }
+
+/// A material made for a plain part in a paint's look: the part's own donor material with the
+/// paint's albedo, metalness and smoothness carried onto its UVs (its normal map its own).
+struct Repainted {
+    base: String,
+    maps: repaint::Maps,
+}
+
+/// The donor map roles a repaint makes, and the made texture's name's end.
+const REPAINTED_ROLES: [(&str, &str); 3] = [("t_albedo", "albedo"), ("t_metalness", "metalness"), ("t_smoothness", "smoothness")];
 
 /// Whether the target has `path` with other bytes than `bytes`.
 fn differs(target: &mut ResourceDb, path: &str, bytes: &[u8]) -> Result<bool> {
@@ -363,6 +383,14 @@ fn float3(v: Option<&V>) -> Result<[f32; 3]> {
         other => bail!("expected a float3, found {other:?}"),
     }
 }
+/// The texture a material effect binds for `role`, if any.
+fn map_name(effect: &V, role: &str) -> Option<String> {
+    match get(effect, &format!("{role}.value")) {
+        Some(V::String(t)) if !t.is_empty() => Some(t.clone()),
+        _ => None,
+    }
+}
+
 fn list(v: Option<&V>) -> &[V] {
     match v {
         Some(V::Indexed(items)) => items,
@@ -768,7 +796,13 @@ impl Donor069 {
     /// The donor archive with nothing composed yet.
     fn empty(db: &Path, spec: &Spec069) -> Result<Self> {
         let mut db = ResourceDb::open(db)?;
-        let game = db_config(&mut db, "gameplay/game.options")?;
+        let mut game = db_config(&mut db, "gameplay/game.options")?;
+        let mut looks = BTreeMap::new();
+        for (item, gun) in &spec.guns {
+            if let Some(plain) = &gun.plain {
+                looks.insert(item.clone(), repaint::apply(&mut game, item, plain)?);
+            }
+        }
         Ok(Self {
             db,
             game,
@@ -780,6 +814,8 @@ impl Donor069 {
             material_names: BTreeMap::new(),
             texture_names: BTreeMap::new(),
             left_out: BTreeSet::new(),
+            looks,
+            repainted: BTreeMap::new(),
         })
     }
 
@@ -1247,6 +1283,45 @@ impl Donor069 {
                 v[12..16].copy_from_slice(&bone_of[d].to_le_bytes());
             }
         }
+        // A paint on the plain gun's model: each surface in the look of the paint's model, moved as
+        // the body is, and of the modules that covered it, placed at their slots.
+        if let Some(looks) = self.looks.get(item).cloned()
+            && let Some(own) = &looks.model
+        {
+            let mut sources: Vec<(Skinned, String, bool)> = vec![];
+            for (mut mesh, material) in self.model_surfaces(own)? {
+                for v in &mut mesh.vertices {
+                    let d = u32::from_le_bytes(v[12..16].try_into()?) as usize;
+                    match rebound.get(d).with_context(|| format!("{own}: a vertex on bone {d}, past {item}'s"))? {
+                        Some(frame) => convert::move_vertex(v, &frame.r, frame.t),
+                        None => {
+                            for k in 0..3 {
+                                let at = 4 * k;
+                                let p = f32::from_le_bytes(v[at..at + 4].try_into()?) + gun.offset[k];
+                                v[at..at + 4].copy_from_slice(&p.to_le_bytes());
+                            }
+                        }
+                    }
+                }
+                sources.push((mesh, material, false));
+            }
+            let slots: BTreeMap<String, String> = list(w.named("slots"))
+                .iter()
+                .map(|slot| Ok((string_of(slot.named("id"))?.to_owned(), string_of(slot.named("locator"))?.to_owned())))
+                .collect::<Result<_>>()?;
+            for (id, named) in &looks.covers {
+                let module = get(&self.game, &format!("weapon_modules.{id}")).with_context(|| format!("0.69d0 has no weapon_modules.{id}"))?;
+                let candidates = list(module.named("slots_to_attach_to")).iter().map(|a| string_of(a.named("slot")).map(str::to_owned)).collect::<Result<Vec<_>>>()?;
+                let slot = named.iter().chain(&candidates).find(|s| slots.contains_key(*s)).with_context(|| format!("{item}: no slot of {id} has a locator"))?;
+                let loc = find(&slots[slot])?;
+                let at = socket(loc, &ship_bones)?;
+                let bone = ship_bones.iter().position(|(n, _)| *n == loc.bone).context("socket bone")? as u32;
+                sources.extend(self.module_surfaces(item, id, at.rotation, at.origin, bone)?.into_iter().map(|(m, material)| (m, material, true)));
+            }
+            for (name, mesh, material) in &mut surfaces {
+                *material = self.look(item, name, mesh, material, &sources)?;
+            }
+        }
         let mut attach: Vec<AttachPoint> = vec![];
         for module in &modules {
             let loc = find(&module.locator)?;
@@ -1278,6 +1353,11 @@ impl Donor069 {
                 .iter()
                 .position(|(n, _)| *n == loc.bone)
                 .context("socket bone")? as u32;
+            // A plain module standing for the paint's: that one's surfaces at the same place.
+            let paints = match self.looks.get(item).and_then(|l| l.modules.get(&module.id)).cloned() {
+                Some(theirs) => Some(self.module_surfaces(item, &theirs, at.rotation, at.origin, bone)?.into_iter().map(|(m, material)| (m, material, false)).collect::<Vec<_>>()),
+                None => None,
+            };
             for (surface, material) in lod0_surfaces(&msettings, &path)? {
                 let bytes = self
                     .db
@@ -1293,6 +1373,10 @@ impl Donor069 {
                     !surfaces.iter().any(|(n, _, _)| *n == name),
                     "{item}: two surfaces {name}"
                 );
+                let material = match &paints {
+                    Some(sources) => self.look(item, &name, &mesh, &material, sources)?,
+                    None => material,
+                };
                 surfaces.push((name, mesh, material));
             }
         }
@@ -1428,7 +1512,9 @@ impl Donor069 {
         // left out of both bodies, named in the record's `left_out`.
         let mut kept = Vec::with_capacity(surfaces.len());
         for (surface, mesh, material) in surfaces {
-            let source = db_config(&mut self.db, &format!("material_instances/{material}.material"))?;
+            // (a repainted part's material is its own plain part's, made)
+            let read = self.repainted.get(&material).map_or(&material, |r| &r.base).clone();
+            let source = db_config(&mut self.db, &format!("material_instances/{read}.material"))?;
             if get(&source, "material.g_stage.effect").is_none() {
                 self.left_out.insert(format!("{item}:{surface}"));
                 continue;
@@ -1553,6 +1639,131 @@ impl Donor069 {
         })
     }
 
+    /// A 0.69d0 skinned model's LOD0 surfaces and their materials, as 0.69d0 has them.
+    fn model_surfaces(&mut self, model: &str) -> Result<Vec<(Skinned, String)>> {
+        let root = format!("models/{model}.skinned_model");
+        let settings = db_config(&mut self.db, &format!("{root}/settings"))?;
+        let bones = bind_pose(&self.db.read(&format!("{root}/render/bind_pose"))?)?.len();
+        let mut out = vec![];
+        for surface in list(get(&settings, "lod_hierrarchy.LOD0.surfaces")) {
+            let surface = string_of(Some(surface))?;
+            let material = string_of(get(&settings, &format!("material_settings.{surface}.material_name")))?.to_owned();
+            let bytes = self.db.read(&format!("{root}/render/{surface}/converted_model"))?;
+            out.push((convert::skinned_069_to_026(&bytes, bones)?, material));
+        }
+        Ok(out)
+    }
+
+    /// Module `id`'s surfaces (its model on `item`) and their materials, placed as a baked one is.
+    fn module_surfaces(
+        &mut self,
+        item: &str,
+        id: &str,
+        rotation: [[f32; 3]; 3],
+        origin: [f32; 3],
+        bone: u32,
+    ) -> Result<Vec<(Skinned, String)>> {
+        let module = get(&self.game, &format!("weapon_modules.{id}")).with_context(|| format!("0.69d0 has no weapon_modules.{id}"))?;
+        let model = string_of(get(module, &format!("exceptions.{item}.model")).or(module.named("model")))?.to_owned();
+        let path = format!("models/{model}.model");
+        let settings = db_config(&mut self.db, &format!("{path}/settings"))?;
+        let mut out = vec![];
+        for (surface, material) in lod0_surfaces(&settings, &path)? {
+            let bytes = self.db.read(&format!("{path}/render/{surface}/converted_model"))?;
+            out.push((convert::static_069_to_skinned(&bytes, rotation, origin, bone)?, material));
+        }
+        Ok(out)
+    }
+
+    /// The material a plain part's surface `name` of paint `item` draws: the material of the
+    /// paint's surface that is the same (`repaint::same`), else one made in the look of the
+    /// paint's surfaces where they lie ([`repaint::transfer`]), at `weapons/remodel_069/<item>/<name>`.
+    fn look(&mut self, item: &str, name: &str, mesh: &Skinned, material: &str, sources: &[(Skinned, String, bool)]) -> Result<String> {
+        if let Some((_, theirs, _)) = sources.iter().find(|(m, _, cover)| !cover && repaint::same(m, mesh)) {
+            return Ok(theirs.clone());
+        }
+        let made = format!("weapons/remodel_069/{item}/{name}");
+        if !self.repainted.contains_key(&made) {
+            let base = self.maps_of(material)?;
+            let mut looks: BTreeMap<String, repaint::Maps> = BTreeMap::new();
+            for (_, m, _) in sources {
+                if !looks.contains_key(m) {
+                    looks.insert(m.clone(), self.maps_of(m)?);
+                }
+            }
+            let painted: Vec<repaint::Painted> = sources.iter().map(|(mesh, m, cover)| repaint::Painted { mesh, maps: &looks[m], cover: *cover }).collect();
+            let maps = repaint::transfer(mesh, &base, &painted).with_context(|| format!("{item}: {name} in the paint's look"))?;
+            self.repainted.insert(made.clone(), Repainted { base: material.to_owned(), maps });
+        }
+        Ok(made)
+    }
+
+    /// A donor material's effect.
+    fn effect_of(&mut self, material: &str) -> Result<V> {
+        let path = format!("material_instances/{material}.material");
+        let source = db_config(&mut self.db, &path)?;
+        get(&source, "material.g_stage.effect").cloned().with_context(|| format!("{path} has no g_stage effect"))
+    }
+
+    /// A donor material's albedo, metalness (none: not metal) and smoothness (none: half) maps.
+    fn maps_of(&mut self, material: &str) -> Result<repaint::Maps> {
+        let effect = self.effect_of(material)?;
+        let mut image = |role: &str, none: u8| -> Result<repaint::Image> {
+            match map_name(&effect, role) {
+                Some(t) if self.db.contains(&format!("textures/{t}.dds")) => {
+                    let (w, h, px) = convert::decode_dds(&self.db.read(&format!("textures/{t}.dds"))?)?;
+                    Ok(repaint::Image { w, h, px })
+                }
+                _ => {
+                    ensure!(role != "t_albedo", "{material} binds no albedo");
+                    Ok(repaint::Image::filled(4, 4, [none, none, none, 255]))
+                }
+            }
+        };
+        Ok(repaint::Maps { albedo: image("t_albedo", 0)?, metalness: image("t_metalness", 0)?, smoothness: image("t_smoothness", 128)? })
+    }
+
+    /// A texture a repainted material binds (`<material>_<role's end>`): its made map, and the
+    /// part's own texture of that role (else its albedo) whose options it takes.
+    fn repainted_texture(&mut self, texture: &str) -> Result<Option<(repaint::Image, String)>> {
+        for (role, end) in REPAINTED_ROLES {
+            let Some(name) = texture.strip_suffix(&format!("_{end}")) else { continue };
+            let Some(made) = self.repainted.get(name) else { continue };
+            let image = match role {
+                "t_albedo" => made.maps.albedo.clone(),
+                "t_metalness" => made.maps.metalness.clone(),
+                _ => made.maps.smoothness.clone(),
+            };
+            let base = made.base.clone();
+            let effect = self.effect_of(&base)?;
+            let own = map_name(&effect, role)
+                .filter(|t| self.db.contains(&format!("textures/{t}.options")))
+                .or_else(|| map_name(&effect, "t_albedo"))
+                .with_context(|| format!("{base} binds no albedo"))?;
+            return Ok(Some((image, own)));
+        }
+        Ok(None)
+    }
+
+    fn texture_exists(&mut self, texture: &str) -> Result<bool> {
+        Ok(self.repainted_texture(texture)?.is_some() || self.db.contains(&format!("textures/{texture}.dds")))
+    }
+
+    fn texture_dds(&mut self, texture: &str) -> Result<Vec<u8>> {
+        match self.repainted_texture(texture)? {
+            Some((image, _)) => Ok(convert::rgba_dds(image.w, image.h, &image.px)),
+            None => self.db.read(&format!("textures/{texture}.dds")),
+        }
+    }
+
+    fn texture_options(&mut self, texture: &str) -> Result<V> {
+        let from = match self.repainted_texture(texture)? {
+            Some((_, own)) => own,
+            None => texture.to_owned(),
+        };
+        db_config(&mut self.db, &format!("textures/{from}.options"))
+    }
+
     /// A donor material on the native AK-12's, its four PBR maps fitted to
     /// 0.26g's diffuse, normal, gloss and Fresnel (at the donor's paths). The
     /// detail normal stays the template's (`det/weap_nmap`, the one 0.69d0's
@@ -1570,7 +1781,17 @@ impl Donor069 {
             return Ok(done.clone());
         }
         let path = format!("material_instances/{name}.material");
-        let source = db_config(&mut self.db, &path)?;
+        let source = match self.repainted.get(name).map(|r| r.base.clone()) {
+            // A plain part in a paint's look: its own material, the made maps bound.
+            Some(base) => {
+                let mut source = db_config(&mut self.db, &format!("material_instances/{base}.material"))?;
+                for (role, end) in REPAINTED_ROLES {
+                    source.set_path(&format!("material.g_stage.effect.{role}.value"), s(&format!("{name}_{end}")))?;
+                }
+                source
+            }
+            None => db_config(&mut self.db, &path)?,
+        };
         let effect = get(&source, "material.g_stage.effect")
             .with_context(|| format!("{path} has no g_stage effect"))?
             .clone();
@@ -1586,7 +1807,7 @@ impl Donor069 {
             // A map the material names, has switched off and the archive lacks is none (a
             // forend's metalness map that was never made).
             let off = get(&effect, &format!("use_{role}.value")) == Some(&V::Boolean(false));
-            let texture = if off && !self.db.contains(&format!("textures/{texture}.dds")) {
+            let texture = if off && !self.texture_exists(&texture)? {
                 String::new()
             } else {
                 texture
@@ -1610,11 +1831,11 @@ impl Donor069 {
                 continue;
             }
             let dds = format!("textures/{texture}.dds");
-            let bytes = self.db.read(&dds)?;
+            let bytes = self.texture_dds(&texture)?;
             let bytes = match map {
                 MapRole::Diffuse => {
                     let metalness = match names.get("t_metalness") {
-                        Some(m) => self.db.read(&format!("textures/{m}.dds"))?,
+                        Some(m) => self.texture_dds(m)?,
                         None => black_dxt1(&bytes)?,
                     };
                     diffuse_dds(&bytes, &metalness, &dds, work)?
@@ -1624,14 +1845,11 @@ impl Donor069 {
                 // The albedo is always bound (checked above). A metalness map shared by
                 // two albedos takes the first one's (the made maps are kept by name).
                 MapRole::Fresnel => {
-                    let albedo = self.db.read(&format!("textures/{}.dds", names["t_albedo"]))?;
+                    let albedo = self.texture_dds(&names["t_albedo"])?;
                     fresnel_dds(&bytes, &albedo, &dds, work)?
                 }
             };
-            let options = encode(db_config(
-                &mut self.db,
-                &format!("textures/{texture}.options"),
-            )?)?;
+            let options = encode(self.texture_options(&texture)?)?;
             let own = differs(target, &dds, &bytes)?
                 || differs(target, &format!("textures/{texture}.options"), &options)?;
             let final_name = if own {

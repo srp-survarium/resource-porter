@@ -73,6 +73,21 @@ the paint's record; skhid-srp accepts it by the weapon's). The record lists them
 from `items`. A body surface whose material has no deferred stage (a decoration's glowing lamp glass)
 is left out of both bodies and named in `left_out`.
 
+### A paint on the plain gun's parts (`plain`, `donor_069d/repaint.rs`)
+
+A sidecar gun's `plain` (`item`: the plain gun's 0.69d0 item; `swap`, `drop`, `add`, `model`,
+`cover`) rewrites the paint's item in the parsed `game.options` once, so the bodies, the catalog and
+the table all read the same gun: a paint module swapped for the plain item's in its slot, dropped,
+or one of the plain item's added; with `model` the plain item's object model; a `cover` module (one
+made to sit over the paint's own model, the TOZ-122 "Leather"'s leather) left out. Each plain
+surface that is no surface of the paint (same triangles, vertices within 1 mm, same UVs) gets a
+material of its own, `weapons/remodel_069/<paint>/<surface>`: the plain part's material with its
+albedo, metalness and smoothness made anew on its UVs, each texel the look at the nearest point of
+the paint's part it stands for (the swapped module, or the paint's model moved as the body is; a
+triangle facing away counts 1 cm farther; a cover wins within 15 mm where it is nearer than the
+paint's model or covers the point of it that is nearest), grown 8 pixels past the UV islands. Its
+normal map stays the plain part's.
+
 ## The two bodies (`donor_069d.rs`, `Body`)
 
 - `whole`, at the sidecar's `model_path`: the gun with every own part its body shows, as
