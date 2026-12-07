@@ -40,6 +40,11 @@ pub struct Plain {
     /// stock): left out, their look painted onto the plain model beneath them. Needs `model`.
     #[serde(default)]
     pub cover: Vec<String>,
+    /// The paint's modules that sit over its model and stay (the TOZ-122 "Leather"'s leather, a
+    /// decoration made for its own stock): the plain model's vertices that would show through them
+    /// are moved beneath them ([`tuck`]). Needs `model`.
+    #[serde(default)]
+    pub tuck: Vec<String>,
 }
 
 /// Where each plain part of a paint takes its look from.
@@ -51,6 +56,8 @@ pub struct Looks {
     pub modules: BTreeMap<String, String>,
     /// The paint's modules that cover its model, each with the slot its entry names.
     pub covers: Vec<(String, Option<String>)>,
+    /// The paint's modules the plain model is tucked beneath, each with the slot its entry names.
+    pub tucks: Vec<(String, Option<String>)>,
 }
 
 fn module_of(entry: &V) -> Option<&str> {
@@ -102,14 +109,15 @@ pub fn apply(game: &mut V, paint: &str, plain: &Plain) -> Result<Looks> {
         ensure!(!own.contains(id), "{paint}: {id} is its own module already");
     }
     ensure!(
-        plain.cover.is_empty() || plain.model,
-        "{paint}: a cover is painted onto the plain model: `model` too"
+        (plain.cover.is_empty() && plain.tuck.is_empty()) || plain.model,
+        "{paint}: a cover or a tuck is about the plain model: `model` too"
     );
     for id in plain
         .drop
         .iter()
         .chain(plain.swap.keys())
         .chain(&plain.cover)
+        .chain(&plain.tuck)
     {
         ensure!(own.contains(id), "{paint}: {id} is none of its modules");
     }
@@ -137,13 +145,16 @@ pub fn apply(game: &mut V, paint: &str, plain: &Plain) -> Result<Looks> {
             if plain.drop.contains(&id) {
                 continue;
             }
+            let slot = match entry.named("slot") {
+                Some(V::String(slot)) => Some(slot.clone()),
+                _ => None,
+            };
             if plain.cover.contains(&id) {
-                let slot = match entry.named("slot") {
-                    Some(V::String(slot)) => Some(slot.clone()),
-                    _ => None,
-                };
                 looks.covers.push((id, slot));
                 continue;
+            }
+            if plain.tuck.contains(&id) {
+                looks.tucks.push((id.clone(), slot));
             }
             if let Some(theirs) = plain.swap.get(&id) {
                 ensure!(
@@ -545,6 +556,113 @@ pub fn transfer(target: &Skinned, base: &Maps, sources: &[Painted]) -> Result<Ma
     })
 }
 
+/// How far off a covering a vertex is tucked beneath it (metres): the TOZ-122 "Leather"'s leather
+/// lies up to 9 mm off the plain stock, its tape included.
+const TUCK_REACH: f32 = 0.015;
+/// How deep beneath a covering a tucked vertex lies (metres), and how far beneath it a vertex
+/// already is to be left alone.
+const TUCK_DEPTH: f32 = 0.0008;
+
+/// Moves each vertex of `mesh` that lies above a covering of `under` (or less than [`TUCK_DEPTH`]
+/// beneath it), within [`TUCK_REACH`], to [`TUCK_DEPTH`] beneath it along its nearest triangle's
+/// normal (its winding's: outwards): so no part of the mesh shows through it. A vertex whose
+/// nearest point of the covering is on its rim (an edge no other triangle shares) lies beside it,
+/// not under it, and stays; so does one whose nearest point of the paint's own model (`own`) is not
+/// under the covering ([`COVERED`]: the rail beside the TOZ-122 "Leather"'s leather). Returns how
+/// many moved.
+pub fn tuck(mesh: &mut Skinned, under: &[&Skinned], own: &[&Skinned]) -> usize {
+    let own: Vec<Tri> = own.iter().flat_map(|m| tris(m, 0, false)).collect();
+    let nearest = |p: P3, among: &[Tri]| -> Option<(f32, P3)> {
+        let mut best: Option<(f32, P3)> = None;
+        for t in among {
+            if best.is_some_and(|(d, _)| box_distance(p, t.lo, t.hi) >= d) {
+                continue;
+            }
+            let b = nearest_on(p, &t.p);
+            let q: P3 =
+                std::array::from_fn(|k| b[0] * t.p[0][k] + b[1] * t.p[1][k] + b[2] * t.p[2][k]);
+            let d = dot(sub(p, q), sub(p, q)).sqrt();
+            if best.is_none_or(|(e, _)| d < e) {
+                best = Some((d, q));
+            }
+        }
+        best
+    };
+    let mut shell: Vec<(Tri, [bool; 3])> = vec![];
+    for covering in under {
+        let mut edges: BTreeMap<(u16, u16), usize> = BTreeMap::new();
+        for t in covering.indices.chunks_exact(3) {
+            for k in 0..3 {
+                let (a, b) = (t[k], t[(k + 1) % 3]);
+                *edges.entry((a.min(b), a.max(b))).or_default() += 1;
+            }
+        }
+        for (t, tri) in covering
+            .indices
+            .chunks_exact(3)
+            .zip(tris(covering, 0, true))
+        {
+            // rim[k]: the edge opposite corner k (between corners k + 1 and k + 2) is the rim.
+            let rim = std::array::from_fn(|k| {
+                let (a, b) = (t[(k + 1) % 3], t[(k + 2) % 3]);
+                edges[&(a.min(b), a.max(b))] == 1
+            });
+            shell.push((tri, rim));
+        }
+    }
+    let mut moved = 0;
+    for v in &mut mesh.vertices {
+        let p: P3 = [0, 4, 8].map(|o| f32::from_le_bytes(v[o..o + 4].try_into().unwrap()));
+        let mut best: Option<(f32, usize, [f32; 3])> = None;
+        for (i, (t, _)) in shell.iter().enumerate() {
+            if best.is_some_and(|(d, _, _)| box_distance(p, t.lo, t.hi) >= d) {
+                continue;
+            }
+            let b = nearest_on(p, &t.p);
+            let q: P3 =
+                std::array::from_fn(|k| b[0] * t.p[0][k] + b[1] * t.p[1][k] + b[2] * t.p[2][k]);
+            let d = dot(sub(p, q), sub(p, q)).sqrt();
+            if best.is_none_or(|(e, _, _)| d < e) {
+                best = Some((d, i, b));
+            }
+        }
+        let Some((d, i, b)) = best.filter(|(d, _, _)| *d <= TUCK_REACH) else {
+            continue;
+        };
+        let (t, rim) = &shell[i];
+        // On the rim: a corner of the triangle's rim edge, or the edge itself.
+        let on_rim = (0..3).any(|k| rim[k] && b[k] < 1e-4);
+        if on_rim {
+            continue;
+        }
+        let beneath = nearest(p, &own).is_some_and(|(_, q0)| {
+            shell.iter().any(|(t, _)| {
+                box_distance(q0, t.lo, t.hi) <= COVERED && {
+                    let b = nearest_on(q0, &t.p);
+                    let q: P3 = std::array::from_fn(|k| {
+                        b[0] * t.p[0][k] + b[1] * t.p[1][k] + b[2] * t.p[2][k]
+                    });
+                    dot(sub(q0, q), sub(q0, q)).sqrt() <= COVERED
+                }
+            })
+        });
+        if !own.is_empty() && !beneath {
+            continue;
+        }
+        let q: P3 = std::array::from_fn(|k| b[0] * t.p[0][k] + b[1] * t.p[1][k] + b[2] * t.p[2][k]);
+        let above = dot(sub(p, q), t.normal);
+        if d > 0.0 && above <= -TUCK_DEPTH {
+            continue;
+        }
+        let to: P3 = std::array::from_fn(|k| q[k] - t.normal[k] * TUCK_DEPTH);
+        for k in 0..3 {
+            v[4 * k..4 * k + 4].copy_from_slice(&to[k].to_le_bytes());
+        }
+        moved += 1;
+    }
+    moved
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -640,6 +758,49 @@ mod tests {
     }
 
     #[test]
+    fn a_part_showing_through_a_covering_is_tucked_beneath_it() {
+        // A covering of two triangles (z 0, facing +z) over [0, 1]^2; the plain quad 5 mm above
+        // the middle of it goes beneath it, a vertex beside its rim stays.
+        let mut cover = Skinned::default();
+        for p in [
+            [0.0f32, 0.0, 0.0],
+            [1.0, 0.0, 0.0],
+            [0.0, 1.0, 0.0],
+            [1.0, 1.0, 0.0],
+        ] {
+            let mut v = [0u8; super::super::convert::SKINNED_026];
+            for k in 0..3 {
+                v[4 * k..4 * k + 4].copy_from_slice(&p[k].to_le_bytes());
+            }
+            cover.vertices.push(v);
+        }
+        cover.indices = vec![0, 1, 2, 2, 1, 3];
+        let mut plain = Skinned::default();
+        for p in [[0.5f32, 0.5, 0.005], [0.4, 0.6, -0.003], [1.01, 0.5, 0.004]] {
+            let mut v = [0u8; super::super::convert::SKINNED_026];
+            for k in 0..3 {
+                v[4 * k..4 * k + 4].copy_from_slice(&p[k].to_le_bytes());
+            }
+            plain.vertices.push(v);
+        }
+        let mut own = cover.clone();
+        for v in &mut own.vertices {
+            v[8..12].copy_from_slice(&(-0.002f32).to_le_bytes());
+        }
+        assert_eq!(tuck(&mut plain.clone(), &[&cover], &[&cover.clone()]), 1);
+        // the paint's own surface far beneath the covering there: nothing is under it, nothing moves
+        let mut far = own.clone();
+        for v in &mut far.vertices {
+            v[8..12].copy_from_slice(&(-0.05f32).to_le_bytes());
+        }
+        assert_eq!(tuck(&mut plain.clone(), &[&cover], &[&far]), 0);
+        assert_eq!(tuck(&mut plain, &[&cover], &[&own]), 1);
+        assert!((plain.position(0)[2] + TUCK_DEPTH).abs() < 1e-6);
+        assert_eq!(plain.position(1)[2], -0.003);
+        assert_eq!(plain.position(2)[2], 0.004);
+    }
+
+    #[test]
     fn a_paint_item_is_rewritten_on_the_plain_parts() {
         let s = |v: &str| V::String(v.into());
         let entry = |m: &str, slot: &str| {
@@ -701,6 +862,7 @@ mod tests {
             drop: vec!["extra".into()],
             add: vec!["selector".into()],
             cover: vec![],
+            tuck: vec![],
         };
         let looks = apply(&mut game, "paint", &plain).unwrap();
         let paint = game.named("weapons").unwrap().named("paint").unwrap();

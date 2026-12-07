@@ -1309,17 +1309,34 @@ impl Donor069 {
                 .iter()
                 .map(|slot| Ok((string_of(slot.named("id"))?.to_owned(), string_of(slot.named("locator"))?.to_owned())))
                 .collect::<Result<_>>()?;
-            for (id, named) in &looks.covers {
+            // A covering or tucking module's surfaces, placed at its slot as a baked one is.
+            let mut placed = |id: &str, named: &Option<String>| -> Result<Vec<(Skinned, String)>> {
                 let module = get(&self.game, &format!("weapon_modules.{id}")).with_context(|| format!("0.69d0 has no weapon_modules.{id}"))?;
                 let candidates = list(module.named("slots_to_attach_to")).iter().map(|a| string_of(a.named("slot")).map(str::to_owned)).collect::<Result<Vec<_>>>()?;
                 let slot = named.iter().chain(&candidates).find(|s| slots.contains_key(*s)).with_context(|| format!("{item}: no slot of {id} has a locator"))?;
                 let loc = find(&slots[slot])?;
                 let at = socket(loc, &ship_bones)?;
                 let bone = ship_bones.iter().position(|(n, _)| *n == loc.bone).context("socket bone")? as u32;
-                sources.extend(self.module_surfaces(item, id, at.rotation, at.origin, bone)?.into_iter().map(|(m, material)| (m, material, true)));
+                self.module_surfaces(item, id, at.rotation, at.origin, bone)
+            };
+            for (id, named) in &looks.covers {
+                sources.extend(placed(id, named)?.into_iter().map(|(m, material)| (m, material, true)));
+            }
+            let mut shells = vec![];
+            for (id, named) in &looks.tucks {
+                shells.extend(placed(id, named)?.into_iter().map(|(m, _)| m));
             }
             for (name, mesh, material) in &mut surfaces {
                 *material = self.look(item, name, mesh, material, &sources)?;
+            }
+            // The plain model beneath the modules over it that stay (after its look: the UVs are
+            // what the look is made on, the place only where it shows).
+            if !shells.is_empty() {
+                let under: Vec<&Skinned> = shells.iter().collect();
+                let own: Vec<&Skinned> = sources.iter().filter(|(_, _, cover)| !cover).map(|(m, _, _)| m).collect();
+                for (_, mesh, _) in &mut surfaces {
+                    repaint::tuck(mesh, &under, &own);
+                }
             }
         }
         let mut attach: Vec<AttachPoint> = vec![];

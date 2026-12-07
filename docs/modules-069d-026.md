@@ -76,7 +76,7 @@ is left out of both bodies and named in `left_out`.
 ### A paint on the plain gun's parts (`plain`, `donor_069d/repaint.rs`)
 
 A sidecar gun's `plain` (`item`: the plain gun's 0.69d0 item; `swap`, `drop`, `add`, `model`,
-`cover`) rewrites the paint's item in the parsed `game.options` once, so the bodies, the catalog and
+`cover`, `tuck`) rewrites the paint's item in the parsed `game.options` once, so the bodies, the catalog and
 the table all read the same gun: a paint module swapped for the plain item's in its slot, dropped,
 or one of the plain item's added; with `model` the plain item's object model; a `cover` module (one
 made to sit over the paint's own model, the TOZ-122 "Leather"'s leather) left out. Each plain
@@ -86,7 +86,9 @@ albedo, metalness and smoothness made anew on its UVs, each texel the look at th
 the paint's part it stands for (the swapped module, or the paint's model moved as the body is; a
 triangle facing away counts 1 cm farther; a cover wins within 15 mm where it is nearer than the
 paint's model or covers the point of it that is nearest), grown 8 pixels past the UV islands. Its
-normal map stays the plain part's.
+normal map stays the plain part's. A `tuck` module (a decoration made to sit over the paint's own
+model, the TOZ-122 "Leather"'s leather) stays, and the plain model's vertices that would show through
+it, within 15 mm and where the paint's own model lies under it (4 mm), are moved 0.8 mm beneath it.
 
 ## The two bodies (`donor_069d.rs`, `Body`)
 
