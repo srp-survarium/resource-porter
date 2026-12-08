@@ -70,8 +70,32 @@ weapon's config (its aimed pose) and the weapon's released scope pairs, and the 
 fits (`fits_of`) when the sets are the same. A paint's body that no weapon item draws and whose own
 links give other fits than its weapon's is planned with the weapon's links (the game draws a fit by
 the paint's record; skhid-srp accepts it by the weapon's). The record lists them under `paints`, apart
-from `items`. A body surface whose material has no deferred stage (a decoration's glowing lamp glass)
-is left out of both bodies and named in `left_out`.
+from `items`. A body surface whose material has no deferred stage and emits nothing is left out of
+both bodies and named in `left_out`.
+
+### Emission (`Look069`, `donor_069d.rs`)
+
+0.69d0 draws a glow in a material's forward stage (`material.forward.effect`: `use_emission`,
+`t_emission`, `emission_color`, `use_emission_flicker` with `emission_flicker_frequency` and
+`_intensity`), added over the scene. 0.26g draws one in its G-buffer emission pass (added to the
+composed colour), from the deferred material's `use_emissive`, `use_emissive_map`, `texture_emissive`,
+`constant_emissive` (times `constant_emissive_multiplier`) and `use_emissive_flickering` with
+`constant_emissive_flickering_frequency` and `_intensity`, as the stock Bulwark mask's diode and
+Pilgrim backpack. A body's material gets those from 0.69d0's:
+
+- a `complex_emission` material (a deferred stage and a glow over it: the Rem 700 "Soot"'s embers,
+  the "NY 2017" paints' heat, the MP5 "Bloodlust"'s runes): the AK-12 material as any, with its
+  emission, strength 0.5 (`GLOW_STRENGTH`);
+- a forward stage alone that glows (the A-545 "NY 2018" garland's lamp glass): a deferred surface
+  whose albedo and emission are its map, its normal flat (`editor/default_nmap`), strength 2
+  (`LIGHT_STRENGTH`); before, it was left out;
+- an emission with no map stops the port.
+
+The emission map is the donor's texels with its own sRGB, under the Bulwark mask's emission options
+(`edge_assault_05_mask_emap.options`), at the donor's name (`<name>_emission` where a map of another
+role has that name: the lamp's albedo). The emission pass's program for the weapons' vertex type with a
+map is shipped (`gbuffer_emissive_pass.ps`, CONFIG_EMISSIVE 2, CONFIG_VERTEX_INPUT_TYPE 6); the
+G-buffer pass's key has no emission flag, so a body's other programs are those it drew before.
 
 ### A paint on the plain gun's parts (`plain`, `donor_069d/repaint.rs`)
 
