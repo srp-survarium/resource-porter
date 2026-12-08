@@ -340,6 +340,8 @@ pub struct Donor069 {
     /// Each donor material's and texture's final name (compose_material).
     material_names: BTreeMap<String, String>,
     texture_names: BTreeMap<String, String>,
+    /// Each donor emission map's final name ([`Donor069::emission_map`]).
+    emission_names: BTreeMap<String, String>,
     /// Module surfaces left out, `<model>:<surface>`: their material is none this port makes
     /// and the players have none of its name (`modules::module_model`).
     left_out: BTreeSet<String>,
@@ -658,6 +660,115 @@ const MAP_ROLES: [(&str, &str, MapRole); 4] = [
     ("t_metalness", "texture_fresnel", MapRole::Fresnel),
 ];
 
+/// The options of a 0.26g emission map: the Bulwark mask's (its diode), the stock skinned
+/// surface that lights a map. Its `srgb` becomes the donor map's own.
+const EMISSION_OPTIONS: &str = "textures/character/human/edge_assault_05/edge_assault_05_mask_emap.options";
+/// A flat normal map in 0.26g's layout, for a light's surface: 0.69d0 gives it none.
+const FLAT_NORMAL: &str = "editor/default_nmap";
+/// How strongly 0.26g draws a 0.69d0 emission (`constant_emissive_multiplier`; 0.26g adds
+/// it to the composed HDR colour before eye adaptation, `renderer-026g.md` 3.3). A glow
+/// over a painted surface is lit gear, as the stock Pilgrim's backpack (0.5) and the
+/// Bulwark mask's diode (0.3); a surface that is the light itself is a bulb, between that
+/// and the stock New Year garland's stars (5).
+const GLOW_STRENGTH: f32 = 0.5;
+const LIGHT_STRENGTH: f32 = 2.0;
+
+/// What 0.69d0 draws of a material, read once from its config ([`Look069::of`]).
+enum Look069 {
+    /// Its deferred stage (on the native AK-12's material) and what its forward stage adds
+    /// over it, `complex_emission`'s glow (the Rem 700 "Soot"'s embers, the "NY 2017" guns'
+    /// heat).
+    Lit { effect: V, emission: Option<Emission> },
+    /// A forward stage alone that is a light (the A-545 "NY 2018" garland's lamp glass, drawn
+    /// added over the scene): a deferred surface whose albedo and emission are its map.
+    Light(Emission),
+    /// A forward stage alone that is no light (glass): none of ours.
+    Unlit,
+}
+
+/// A 0.69d0 forward stage's emission map, as 0.26g's G-buffer emission draws it.
+struct Emission {
+    texture: String,
+    colour: [f32; 4],
+    flicker: Option<Flicker>,
+    strength: f32,
+}
+
+/// 0.69d0's `emission_flicker_*`, 0.26g's `constant_emissive_flickering_*` (0.26g: the
+/// colour times `(1 + 0.5 sin(2 pi frequency t)) amplitude`).
+struct Flicker {
+    frequency: f32,
+    amplitude: f32,
+}
+
+fn number_of(v: Option<&V>) -> Result<f32> {
+    match v {
+        Some(V::Float(f)) => Ok(*f),
+        #[allow(clippy::cast_precision_loss)]
+        Some(V::Integer(i)) => Ok(*i as f32),
+        other => bail!("expected a number, found {other:?}"),
+    }
+}
+
+impl Look069 {
+    fn of(source: &V, path: &str) -> Result<Self> {
+        let forward = |key: &str| get(source, &format!("material.forward.effect.{key}.value"));
+        let on = |key: &str| forward(key) == Some(&V::Boolean(true));
+        let emission = |strength: f32| -> Result<Option<Emission>> {
+            if !on("use_emission") {
+                return Ok(None);
+            }
+            let texture = string_of(forward("t_emission")).unwrap_or_default();
+            ensure!(
+                on("use_t_emission") && !texture.is_empty(),
+                "{path}: an emission of no map, which this port does not draw"
+            );
+            let colour = match forward("emission_color") {
+                Some(V::Float4(c)) => *c,
+                other => bail!("{path}: emission_color {other:?}"),
+            };
+            let flicker = if on("use_emission_flicker") {
+                Some(Flicker {
+                    frequency: number_of(forward("emission_flicker_frequency"))?,
+                    amplitude: number_of(forward("emission_flicker_intensity"))?,
+                })
+            } else {
+                None
+            };
+            Ok(Some(Emission { texture: texture.to_owned(), colour, flicker, strength }))
+        };
+        Ok(match get(source, "material.g_stage.effect") {
+            Some(effect) => Look069::Lit { effect: effect.clone(), emission: emission(GLOW_STRENGTH)? },
+            None => match emission(LIGHT_STRENGTH)? {
+                Some(light) => Look069::Light(light),
+                None => Look069::Unlit,
+            },
+        })
+    }
+}
+
+/// `material`'s G-buffer emission: `map` lit as `emission` says.
+fn set_emission(material: &mut V, map: &str, emission: &Emission) -> Result<()> {
+    let mut keys = vec![
+        ("use_emissive", V::Boolean(true)),
+        ("use_emissive_map", V::Boolean(true)),
+        ("texture_emissive", s(map)),
+        ("constant_emissive", V::Float4(emission.colour)),
+        ("constant_emissive_multiplier", V::Float(emission.strength)),
+        ("use_emissive_flickering", V::Boolean(emission.flicker.is_some())),
+    ];
+    if let Some(flicker) = &emission.flicker {
+        keys.push(("constant_emissive_flickering_frequency", V::Float(flicker.frequency)));
+        keys.push(("constant_emissive_flickering_intensity", V::Float(flicker.amplitude)));
+    }
+    for (key, value) in keys {
+        let path = format!("material.g_stage.effect.{key}.value");
+        ensure!(get(material, &path).is_some(), "the native material has no {path}");
+        material.set_path(&path, value)?;
+    }
+    Ok(())
+}
+
 /// The 0.26g diffuse of a 0.69d albedo and metalness pair (see
 /// [`convert::diffuse_from_albedo`]), DXT1 with mips like a native weapon's.
 /// A 4x4 black DXT1 (a metalness map of nothing metal), for an albedo with none.
@@ -813,6 +924,7 @@ impl Donor069 {
             clip_events: spec.clip_events.clone(),
             material_names: BTreeMap::new(),
             texture_names: BTreeMap::new(),
+            emission_names: BTreeMap::new(),
             left_out: BTreeSet::new(),
             looks,
             repainted: BTreeMap::new(),
@@ -1524,15 +1636,17 @@ impl Donor069 {
                 }
             }
         }
-        // A surface 0.69d0 draws in its forward stage alone (the A-545 "NY 2018" garland's
-        // glowing lamp glass) has no material of ours (a weapon's is the AK-12's deferred one):
-        // left out of both bodies, named in the record's `left_out`.
+        // A surface 0.69d0 draws in its forward stage alone that is no light has no material of
+        // ours (a weapon's is the AK-12's deferred one): left out of both bodies, named in the
+        // record's `left_out`. One that is a light (the A-545 "NY 2018" garland's lamp glass)
+        // stays, a deferred surface that emits its map ([`Look069::Light`]).
         let mut kept = Vec::with_capacity(surfaces.len());
         for (surface, mesh, material) in surfaces {
             // (a repainted part's material is its own plain part's, made)
             let read = self.repainted.get(&material).map_or(&material, |r| &r.base).clone();
-            let source = db_config(&mut self.db, &format!("material_instances/{read}.material"))?;
-            if get(&source, "material.g_stage.effect").is_none() {
+            let path = format!("material_instances/{read}.material");
+            let source = db_config(&mut self.db, &path)?;
+            if matches!(Look069::of(&source, &path)?, Look069::Unlit) {
                 self.left_out.insert(format!("{item}:{surface}"));
                 continue;
             }
@@ -1787,6 +1901,38 @@ impl Donor069 {
         db_config(&mut self.db, &format!("textures/{from}.options"))
     }
 
+    /// A donor emission map as 0.26g's G-buffer emission reads it: the donor's texels (both
+    /// builds' DXT1), its own sRGB, the Bulwark mask's emission options. At the donor's name,
+    /// `<name>_emission` where a map of another role has that name (a light's albedo), and
+    /// `_069` after it where the target has another file there.
+    fn emission_map(&mut self, texture: &str, target: &mut ResourceDb) -> Result<String> {
+        if let Some(done) = self.emission_names.get(texture) {
+            return Ok(done.clone());
+        }
+        let srgb = match get(&self.texture_options(texture)?, "options.srgb") {
+            Some(V::Integer(0)) => false,
+            Some(V::Integer(1)) => true,
+            other => bail!("{texture}: srgb {other:?}"),
+        };
+        let bytes = crate::duty_026::texture_dds(&self.texture_dds(texture)?, texture, srgb)?;
+        let mut options = parse_config(target, EMISSION_OPTIONS, "the Bulwark mask's emission options")?.root;
+        ensure!(get(&options, "options.srgb").is_some(), "{EMISSION_OPTIONS}: no options.srgb");
+        options.set_path("options.srgb", V::Integer(i32::from(srgb)))?;
+        let options = encode(options)?;
+        let name = if self.texture_names.contains_key(texture) {
+            format!("{texture}_emission")
+        } else {
+            texture.to_owned()
+        };
+        let own = differs(target, &format!("textures/{name}.dds"), &bytes)?
+            || differs(target, &format!("textures/{name}.options"), &options)?;
+        let final_name = if own { format!("{name}_069") } else { name };
+        self.put(format!("textures/{final_name}.dds"), bytes)?;
+        self.put(format!("textures/{final_name}.options"), options)?;
+        self.emission_names.insert(texture.to_owned(), final_name.clone());
+        Ok(final_name)
+    }
+
     /// A donor material on the native AK-12's, its four PBR maps fitted to
     /// 0.26g's diffuse, normal, gloss and Fresnel (at the donor's paths). The
     /// detail normal stays the template's (`det/weap_nmap`, the one 0.69d0's
@@ -1815,9 +1961,15 @@ impl Donor069 {
             }
             None => db_config(&mut self.db, &path)?,
         };
-        let effect = get(&source, "material.g_stage.effect")
-            .with_context(|| format!("{path} has no g_stage effect"))?
-            .clone();
+        let (effect, emission, light) = match Look069::of(&source, &path)? {
+            Look069::Lit { effect, emission } => (effect, emission, false),
+            // A light's albedo is its own map: by day a coloured bead, in the dark its glow.
+            Look069::Light(emission) => {
+                let albedo = V::Named(vec![field("value", s(&emission.texture))]);
+                (V::Named(vec![field("t_albedo", albedo)]), Some(emission), true)
+            }
+            Look069::Unlit => bail!("{path}: no g_stage effect, and no light"),
+        };
         let mut material = parse_config(target, MATERIAL_TEMPLATE, "native rifle material")?.root;
         // A role the material binds no map for (the MP7's glow material: no smoothness) keeps
         // the template's map; an albedo with no metalness map is taken as non-metal.
@@ -1853,6 +2005,10 @@ impl Donor069 {
                 material.set_path(&format!("material.g_stage.effect.{native}.value"), s(done))?;
                 continue;
             }
+            ensure!(
+                !self.emission_names.contains_key(&texture),
+                "{texture}: an emission map already, at its own name"
+            );
             let dds = format!("textures/{texture}.dds");
             let bytes = self.texture_dds(&texture)?;
             let bytes = match map {
@@ -1887,6 +2043,13 @@ impl Donor069 {
                 s(&final_name),
             )?;
             self.texture_names.insert(texture, final_name);
+        }
+        if light {
+            material.set_path("material.g_stage.effect.texture_normal.value", s(FLAT_NORMAL))?;
+        }
+        if let Some(emission) = &emission {
+            let map = self.emission_map(&emission.texture, target)?;
+            set_emission(&mut material, &map, emission).with_context(|| format!("{path}: its emission"))?;
         }
         let bytes = encode(material)?;
         let final_name = if differs(target, &path, &bytes)? {
