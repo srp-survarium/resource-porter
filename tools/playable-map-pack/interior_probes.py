@@ -178,7 +178,7 @@ def boxes_from_mask(mask):
 
 
 def propose(overlay, spec_map, cells_dir=None):
-    key = mm.KEYS[spec_map['id']]
+    key = mm.KEYS.get(spec_map['id'], spec_map.get('hud_key'))
     project = mm.config((overlay / 'projects' / f"v010b_{spec_map['donor_project']}" / 'day_4' /
                          'client_project').read_bytes())
     tris = mm.collision_triangles(overlay, project)
@@ -302,7 +302,7 @@ def write_spec(spec_path, results):
     for m, start in zip(maps, starts):
         value_at = start.end()
         value, end = decoder.raw_decode(text, value_at)
-        key = mm.KEYS.get(m['id'])
+        key = mm.KEYS.get(m['id'], m.get('hud_key'))
         if key in results:
             value = dict(value, interiors=results[key])
             indent = start.group(1)

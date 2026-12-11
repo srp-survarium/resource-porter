@@ -1851,6 +1851,128 @@
      "reason": "mirror of ladder_south_removed for ladder clmbl#1"
     }
    ]
+  },
+  "cop-mp_close_combat": {
+   "pack": "close-combat",
+   "recipe": "cop-mp_close_combat-to-0100b",
+   "game": "cop",
+   "level": "mp_close_combat",
+   "id": 250,
+   "level_number": 34,
+   "project": "cop_close_combat",
+   "loading_screen_id": 44,
+   "map_name": "Close Combat",
+   "skylight_probe": {
+    "gain": 0.8,
+    "native_tint": true,
+    "interiors": [
+     {
+      "name": "room_00",
+      "centre": [
+       -449.41,
+       2.66,
+       -370.52
+      ],
+      "half": [
+       8.0,
+       4.34,
+       15.0
+      ],
+      "diffuse": 0.45,
+      "reason": "interior_probes.py: 480 m2 under cover, mean sky visibility 0.00 (81% of the box covered)"
+     },
+     {
+      "name": "room_01",
+      "centre": [
+       -417.91,
+       4.45,
+       -374.02
+      ],
+      "half": [
+       5.5,
+       4.95,
+       6.5
+      ],
+      "diffuse": 0.5,
+      "reason": "interior_probes.py: 143 m2 under cover, mean sky visibility 0.04 (80% of the box covered)"
+     },
+     {
+      "name": "room_02",
+      "centre": [
+       -408.91,
+       1.11,
+       -361.52
+      ],
+      "half": [
+       5.5,
+       1.8,
+       4.0
+      ],
+      "diffuse": 0.5,
+      "reason": "interior_probes.py: 88 m2 under cover, mean sky visibility 0.03 (77% of the box covered)"
+     },
+     {
+      "name": "room_03",
+      "centre": [
+       -402.91,
+       4.35,
+       -373.02
+      ],
+      "half": [
+       5.5,
+       5.05,
+       3.5
+      ],
+      "diffuse": 0.54,
+      "reason": "interior_probes.py: 77 m2 under cover, mean sky visibility 0.06 (80% of the box covered)"
+     },
+     {
+      "name": "room_04",
+      "centre": [
+       -425.41,
+       4.46,
+       -377.52
+      ],
+      "half": [
+       3.0,
+       4.95,
+       5.0
+      ],
+      "diffuse": 0.59,
+      "reason": "interior_probes.py: 60 m2 under cover, mean sky visibility 0.10 (71% of the box covered)"
+     },
+     {
+      "name": "room_05",
+      "centre": [
+       -397.41,
+       3.94,
+       -381.02
+      ],
+      "half": [
+       3.0,
+       4.45,
+       3.5
+      ],
+      "diffuse": 0.53,
+      "reason": "interior_probes.py: 42 m2 under cover, mean sky visibility 0.05 (77% of the box covered)"
+     },
+     {
+      "name": "room_06",
+      "centre": [
+       -385.41,
+       1.18,
+       -333.52
+      ],
+      "half": [
+       5.0,
+       1.7,
+       2.0
+      ],
+      "diffuse": 0.48,
+      "reason": "interior_probes.py: 40 m2 under cover, mean sky visibility 0.02 (93% of the box covered)"
+     }
+    ]
+   }
   }
  }
 }
