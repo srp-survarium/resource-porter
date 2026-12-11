@@ -4,6 +4,7 @@ pub mod archive;
 pub mod armor;
 pub mod bandit_026;
 pub mod binary_config;
+pub mod bundle_reuse;
 pub mod collision_check;
 pub mod config_patch;
 pub mod content_pack;

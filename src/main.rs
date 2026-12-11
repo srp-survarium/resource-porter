@@ -926,6 +926,21 @@ enum PackCommand {
         #[arg(long = "pack", required = true)]
         packs: Vec<PathBuf>,
     },
+    /// A bundle without the textures players already have byte for byte (with their options):
+    /// its configs name players' files instead (src/bundle_reuse.rs). Run before `from-bundle`.
+    ReuseTextures {
+        /// The stock resources.db.
+        #[arg(long)]
+        base_db: PathBuf,
+        /// A published `resources.db.patch_<n>` over it (repeatable), as players have it.
+        #[arg(long = "base-patch")]
+        base_patches: Vec<PathBuf>,
+        #[arg(long)]
+        bundle: PathBuf,
+        /// The new bundle (a folder that does not exist).
+        #[arg(long)]
+        output: PathBuf,
+    },
     /// Convert a legacy whole-file bundle into a pack against --base-db.
     FromBundle {
         /// The base the pack will be composed onto.
@@ -2704,6 +2719,18 @@ fn run_pack_command(command: PackCommand) -> Result<()> {
             let operations = content_pack::verify(&db, &patches, &packs)?;
             println!("verified_operations={operations}");
             println!("verified={}", db.display());
+        }
+        PackCommand::ReuseTextures { base_db, base_patches, bundle, output } => {
+            let report = vostok_resource_porter::bundle_reuse::reuse(&vostok_resource_porter::bundle_reuse::Options {
+                base_db: &base_db,
+                base_patches: &base_patches,
+                bundle: &bundle,
+                output: &output,
+            })?;
+            for (from, to) in &report.reused {
+                println!("reused: {from} -> {to}");
+            }
+            println!("reused_textures={} dropped_bytes={} rewritten_configs={}", report.reused.len(), report.dropped_bytes, report.rewritten_configs);
         }
         PackCommand::FromBundle {
             base_db,
