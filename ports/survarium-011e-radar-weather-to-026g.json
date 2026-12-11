@@ -9,10 +9,21 @@
   },
   "maps": [
     {
+      "id": 286,
+      "level": "level_03",
+      "weather": "day",
+      "map_id": 33,
+      "deathmatch": {
+        "id": 287
+      },
+      "hud_key": "v011e_level_03",
+      "loading_screen_id": 29
+    },
+    {
       "id": 272,
       "level": "level_03",
       "weather": "evening",
-      "map_id": 13,
+      "map_id": 33,
       "deathmatch": {
         "id": 273
       },
@@ -23,7 +34,7 @@
       "id": 274,
       "level": "level_03",
       "weather": "rain",
-      "map_id": 13,
+      "map_id": 33,
       "deathmatch": {
         "id": 275
       },
@@ -54,6 +65,7 @@
     "source_build": "0.11a",
     "donor_sha256": "f59650ee69e834f7757461c54affd93b6fbb767ab841d70468e85019b059c4f6",
     "projects": {
+      "projects/level_03/server_project": "a8c6ca4f156b11dad06697d52d6768d0f4351a60545abf9db16dfa0ed98f7d11",
       "projects/level_03_evn/server_project": "e3e8f84c5c9579ece61cb2d431cc08ff136c30275461ef090081af5018109a16",
       "projects/level_03_rain/server_project": "ac6e495635e9b8a6241f6949e79812363ffe0d0ac2d12a4aa5548188a6a96805"
     },
