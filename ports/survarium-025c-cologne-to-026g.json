@@ -457,7 +457,8 @@
     "level/08/"
   ],
   "requires": [
-    "three-maps-021-lighting"
+    "three-maps-021-lighting",
+    "vector-v025"
   ],
   "still_without_wind_weights": false
 }

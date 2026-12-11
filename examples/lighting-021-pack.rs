@@ -453,6 +453,7 @@ fn main() -> Result<()> {
     if let (Some(spec), Some(db)) = (&manifest.v025c, donor_025c.as_mut()) {
         // After the 0.21 branches: a 0.25c scene's program is 0.25c's, ahead of them.
         let mut twins = 0;
+        let mut skipped = 0;
         for prefix in shaders::twin_025c::FAMILIES {
             let paths: Vec<String> = native.paths_with_prefix(prefix).filter(|p| native.is_file(p)).map(str::to_owned).collect();
             ensure!(!paths.is_empty(), "no native programs of {prefix}");
@@ -466,20 +467,34 @@ fn main() -> Result<()> {
                     continue;
                 }
                 let source = db.read(&path)?;
-                let (moved, count) = shaders::twin_025c::rebound(&source)?;
-                match converted.iter_mut().find(|(p, _, _)| *p == path) {
-                    Some((_, _, after)) => *after = shaders::twin_025c::build(&source, after, &spec.markers).with_context(|| path.clone())?,
-                    None => {
-                        let before = native.read(&path)?;
-                        let after = shaders::twin_025c::build(&source, &before, &spec.markers).with_context(|| path.clone())?;
-                        converted.push((path.clone(), before, after));
+                let forward = prefix.contains("forward_water") || prefix.contains("particle");
+                let (moved, count) = match shaders::twin_025c::rebound(&source) {
+                    Err(e) if forward => {
+                        println!("0.25c {path}: left 0.26g's ({e})");
+                        skipped += 1;
+                        continue;
                     }
+                    other => other?,
+                };
+                // A forward program 0.25c built over other material constants (water's foam, ...) keeps
+                // 0.26g's fog, with 0.25c's values; the atmosphere's own programs must all be twinned.
+                let twin = match shaders::twin_025c::build(&source, &native_now, &spec.markers) {
+                    Err(e) if forward => {
+                        println!("0.25c {path}: left 0.26g's ({e})");
+                        skipped += 1;
+                        continue;
+                    }
+                    other => other.with_context(|| path.clone())?,
+                };
+                match converted.iter_mut().find(|(p, _, _)| *p == path) {
+                    Some((_, _, after)) => *after = twin,
+                    None => converted.push((path.clone(), native.read(&path)?, twin)),
                 }
                 println!("0.25c {path}: {count} instructions, {moved} read at 0.26g's atmosphere_parameters3 slots");
                 twins += 1;
             }
         }
-        println!("0.25c atmosphere on markers {:?}: {twins} programs", spec.markers);
+        println!("0.25c atmosphere on markers {:?}: {twins} programs, {skipped} forward programs left 0.26g's", spec.markers);
     }
     let mut operations = Vec::new();
     for (path, before, after) in converted {

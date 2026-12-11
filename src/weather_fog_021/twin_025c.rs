@@ -253,17 +253,8 @@ pub fn build(donor: &[u8], target: &[u8], markers: &[f32]) -> Result<Vec<u8>> {
     let rdef_data = &mut entries[at].1;
     // A buffer's register number is its order among the bound buffers.
     let register = |buffer: &str| -> Option<u32> {
-        let mut n = 0;
-        for (name, kind, point, _) in &native_rdef.bindings {
-            if *kind == 0 {
-                if name == buffer {
-                    return Some(*point);
-                }
-                n += 1;
-            }
-        }
-        let _ = n;
-        None
+        // D3D_SIT_CBUFFER is 0; its bind point is the buffer's register.
+        native_rdef.bindings.iter().find(|(name, kind, _, _)| *kind == 0 && name == buffer).map(|(_, _, point, _)| *point)
     };
     let mut mark = |buffer: &str, start: u32, size: u32| -> Result<()> {
         let (_, name, _, native_size, flags) = native_rdef
@@ -291,7 +282,7 @@ pub fn build(donor: &[u8], target: &[u8], markers: &[f32]) -> Result<Vec<u8>> {
         }
     }
     mark("static_globals", PARAMETERS3_ROW * 16, 16)?;
-    let _ = moved;
+    ensure!(moved == 0 || donor_rdef.variables.iter().any(|(b, n, _, _, _)| b == "static_globals" && n == "atmosphere_parameters3"), "0.25c reads a row it does not declare");
     let result = assemble(native, &entries)?;
     let mut blob = target[..offset].to_vec();
     blob.extend(result);

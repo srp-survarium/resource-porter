@@ -1,4 +1,4 @@
-# Maps of builds near 0.26g (0.29 to 0.45)
+# Maps of builds near 0.26g (0.25 to 0.45)
 
 `vostok-port build-survarium-near-map` makes a content pack of a map as one of these builds has
 it, in one pass over the donor's own projects. The builds share 0.26g's config, model and surface
@@ -29,6 +29,36 @@ config. A project without `map` replaces one players have (its row and config st
 32919, evening 32929, as the old London's projects carry them): every project gets its layer's in
 `mie_fog_base_height` and the probes the donor box-projects marked by `smart_attenuation`; a
 layer without one stops the build, so no weather is left without the profile.
+
+## An earlier donor: 0.25c (Vector Laboratory and Cologne (v0.25))
+
+`ports/survarium-025c-vector-to-026g.json` and `-cologne-` port 0.25c's (build 1550) level_07 and level_08,
+the earliest archived build with them, as maps of their own (levels 34 and 35, maps 711-770). 0.25c writes
+0.26g's project form (no `schema` step), its shader macros in 0.26g's order (`shader-key-order-025c.tsv`, read
+from its executable), and its executable fills the environment and the renderer's constants as 0.26g's does
+(the same offsets, colours to 2.2, the sun as colour x intensity) but for one row and two names:
+
+- `environment_renames`: 0.25c's `mie_fog_falloff` and `mie_fog_height_falloff` are 0.26g's
+  `mie_fog_sun_color_falloff` and `mie_fog_falloff_height` (the same offsets, read into the same constants);
+  without the rename 0.26g reads neither. 0.25c has no `mie_fog_base_height`: the profile marker is added.
+- The scenes' marker -1 runs 0.25c's own sky, haze, cloud and particle-fog programs
+  (`weather_fog_021/twin_025c.rs`, in three-maps-021-lighting@29), with 0.25c's reads of
+  `atmosphere_parameters3` moved to the slots 0.26g's `set_static_frame_parameters` gives the same values.
+- The live map has the same layout, so the port plays the live map's game on 0.25c's scene: `gameplay_from`
+  (a players' project: its server objects, its `logic/` client objects), `players_statics` (`editor/`: the
+  invisible walls), `players_collisions` (`level/07/`: the collision of a building both place),
+  `gameplay_base` (what a mode's project has over Team Deathmatch's, and what it took away: Research's
+  stations, Free for All's roofs and crates, Artifact Hunt's boxes) and `more_maps` (Blackout, Freeze Tag,
+  Catch the Artifact, Arms Race on the projects they play).
+- London's rules that are not 0.25c's are off: `box_projected_probes` false (0.25c has no box projection;
+  its probes keep their own smart attenuation) and `still_without_wind_weights` false (0.25c's engine draws a
+  windy material on a mesh without wind weights as 0.26g does).
+- A probe whose cubemap files players have byte for byte at the donor's path keeps that path (Vector:
+  most of its probes), instead of a copy under the port's level.
+
+Cologne is built over a patch of Vector's pack (`pack patch --archive`) in its players' list, so the two
+packs add no path twice (both import the same 0.25c flora and gbuffer programs); `cologne-v025` requires
+`vector-v025`.
 
 ## The four steps (`src/near_build/`)
 
