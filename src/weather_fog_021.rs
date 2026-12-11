@@ -14,6 +14,7 @@ pub mod forward_glass;
 pub mod vertex_blend;
 pub mod vertex_alpha;
 pub mod probe_tiers;
+pub mod twin_025c;
 pub use local_lights::{local_light_pairs, build_local_light};
 pub use ambient_wrap::{AMBIENT_LIGHT_PREFIX, DOT_NORMAL_VARIANTS, Shape as AmbientLightShape, build_ambient_wrap};
 pub use adaptation::{AdaptationProfile, EYE_ADAPTATION_PATH, build_eye_adaptation};

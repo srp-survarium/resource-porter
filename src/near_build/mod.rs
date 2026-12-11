@@ -96,6 +96,34 @@ pub struct Manifest {
     /// would draw without the profile.
     #[serde(default)]
     pub profile_markers: BTreeMap<String, f32>,
+    /// Environment settings the donor's executable reads under another name
+    /// than 0.26g's, donor name to 0.26g's: the same offset of the
+    /// environment, the same shader constant (0.25c's `mie_fog_falloff` is
+    /// 0.26g's `mie_fog_sun_color_falloff`). Without it 0.26g would not read
+    /// them and draw its defaults.
+    #[serde(default)]
+    pub environment_renames: BTreeMap<String, String>,
+    /// Whether the profile marks box-projected probes (London's): false for a
+    /// donor older than box projection (0.25c), whose probes keep their own
+    /// smart attenuation.
+    #[serde(default = "yes")]
+    pub box_projected_probes: bool,
+    /// `files::Importer::still_without_wind_weights`: false for a donor that
+    /// drew such a surface as 0.26g does (0.25c's engine is 0.26g's there).
+    #[serde(default = "yes")]
+    pub still_without_wind_weights: bool,
+    /// Statics (render visuals and collisions) whose model's name starts with
+    /// one of these are players', from the project's `gameplay_from`, in place
+    /// of the donor's: the invisible walls the map got after the donor's build
+    /// (`editor/`), so the port keeps the later fixes that hold players in.
+    #[serde(default)]
+    pub players_statics: Vec<String>,
+    /// Collisions (alone: the render stays the donor's) whose model's name
+    /// starts with one of these are players', from `gameplay_from`: the
+    /// level's own buildings, whose collision and walker collision the map
+    /// got fixed after the donor's build (`level/07/`).
+    #[serde(default)]
+    pub players_collisions: Vec<String>,
     pub projects: Vec<Project>,
 }
 
@@ -144,6 +172,23 @@ pub struct Project {
     /// `victory_item_spawn_points`).
     #[serde(default)]
     pub without_lists: Vec<String>,
+    /// A players' project of the same map (`level_07/day_2`) whose game
+    /// (`graft_gameplay`: its server objects, its `logic/` client objects and
+    /// the manifest's `players_statics`) replaces the donor's: a port of a
+    /// donor whose layout players already have plays as they know it.
+    #[serde(default)]
+    pub gameplay_from: Option<String>,
+    /// The players' project `gameplay_from`'s mode is made over (its Team
+    /// Deathmatch project, `level_07/day_4`): the statics and client objects
+    /// `gameplay_from` has over it (Research's stations, Artifact Hunt's
+    /// boxes, Free for All's roofs) are taken too.
+    #[serde(default)]
+    pub gameplay_base: Option<String>,
+    /// More maps played on this project (Blackout on the Protective device
+    /// project, Freeze Tag on Team Deathmatch's, Catch the Artifact and Arms
+    /// Race on Free for All's), each its own maps_dict row and config.
+    #[serde(default)]
+    pub more_maps: Vec<NewMap>,
 }
 
 #[derive(Deserialize)]
@@ -176,6 +221,13 @@ pub struct ProjectReport {
     /// Files players have in another form than the donor's and keep, by kind.
     pub kept_as_players_have: BTreeMap<String, usize>,
     pub unresolved: Vec<String>,
+    /// `Project::gameplay_from`: by list, the donor's entries replaced and
+    /// players' taken.
+    pub gameplay_from_players: BTreeMap<String, (usize, usize)>,
+}
+
+fn yes() -> bool {
+    true
 }
 
 fn text<'a>(object: &'a ConfigValue, key: &str) -> Option<&'a str> {
@@ -285,7 +337,7 @@ fn place_files(
                             if let Some(ConfigValue::String(texture)) = object.named_mut("texture") {
                                 *texture = probe_cubemap(texture, m, importer)?;
                             }
-                            if !m.profile_markers.is_empty() {
+                            if !m.profile_markers.is_empty() && m.box_projected_probes {
                                 let projected = object.named("use_parallax_correction") == Some(&ConfigValue::Boolean(true));
                                 let smart = object.named_mut("smart_attenuation").context("a probe has no smart_attenuation")?;
                                 // The marked scene's smart programs draw the plain
@@ -325,8 +377,29 @@ fn probe_cubemap(texture: &str, m: &Manifest, importer: &mut files::Importer<'_>
         Some(rest) => format!("environment_probes/{}/{rest}", m.level),
         None => return importer.texture(texture),
     };
+    // Players' own cubemap of the same probe (a donor whose level players have, with the
+    // probes baked alike: 0.25c's Vector, 1,408 of 1,448 files): the project names it and
+    // nothing is shipped again.
+    let suffixes = [".dds", ".options", "_diffuse.dds", "_diffuse.options"];
+    let mut same = importer.shipped.is_file(&format!("textures/{texture}.dds"));
+    for suffix in suffixes {
+        let path = format!("textures/{texture}{suffix}");
+        same &= match (importer.donor.is_file(&path), importer.shipped.is_file(&path)) {
+            (true, true) => importer.donor.read(&path)? == importer.shipped.read(&path)?,
+            (false, false) => true,
+            _ => false,
+        };
+        if !same {
+            break;
+        }
+    }
+    if same {
+        importer.report.probes_players += 1;
+        return Ok(texture.to_owned());
+    }
+    importer.report.probes_imported += 1;
     let mut found = false;
-    for suffix in [".dds", ".options", "_diffuse.dds", "_diffuse.options"] {
+    for suffix in suffixes {
         let from = format!("textures/{texture}{suffix}");
         if importer.donor.is_file(&from) {
             found |= suffix == ".dds";
@@ -416,12 +489,112 @@ fn count(project: &ConfigValue, key: &str) -> usize {
     }
 }
 
+/// What `Project::gameplay_from` takes from players' project into the donor's:
+/// the server objects whole, the client objects of the `logic/` folder (spawn
+/// zones, safe zones, resupply, anomalies: what the server objects name), and
+/// the statics `players_statics` names. Returns what was replaced, by list.
+fn graft_gameplay(project: &mut ConfigValue, theirs: &ConfigValue, statics: &[String], collisions: &[String]) -> Result<BTreeMap<String, (usize, usize)>> {
+    let mut counts = BTreeMap::new();
+    let server = theirs.named("server_objects").context("players' project has no server objects")?.clone();
+    let before = project.named("server_objects").map_or(0, |s| match s {
+        ConfigValue::Named(lists) => lists.iter().map(|l| if let ConfigValue::Indexed(o) = &l.value { o.len() } else { 0 }).sum(),
+        _ => 0,
+    });
+    let after = match &server {
+        ConfigValue::Named(lists) => lists.iter().map(|l| if let ConfigValue::Indexed(o) = &l.value { o.len() } else { 0 }).sum(),
+        _ => 0,
+    };
+    project.set_path("server_objects", server)?;
+    counts.insert("server_objects".to_owned(), (before, after));
+    let is_logic = |o: &ConfigValue| text(o, "full_name").is_some_and(|n| n.starts_with("logic/"));
+    let named = |o: &ConfigValue, prefixes: &[String]| {
+        text(o, "lib_name").is_some_and(|n| {
+            let name = n.strip_prefix("resources/models/").unwrap_or(n);
+            // An imported model is the donor's form of players' name.
+            let name = name.strip_prefix("ported/").and_then(|r| r.split_once('/')).map_or(name, |(_, rest)| rest);
+            prefixes.iter().any(|p| name.starts_with(p.as_str()))
+        })
+    };
+    let is_players_static = |o: &ConfigValue| named(o, statics);
+    let is_players_collision = |o: &ConfigValue| named(o, statics) || named(o, collisions);
+    for (list, keep) in [("client_objects", &is_logic as &dyn Fn(&ConfigValue) -> bool), ("render_visuals", &is_players_static), ("collision_objects", &is_players_collision)] {
+        let Some(ConfigValue::Indexed(theirs_list)) = theirs.named(list) else { continue };
+        let taken: Vec<ConfigValue> = theirs_list.iter().filter(|o| keep(o)).cloned().collect();
+        // A level model players do not place at all (the donor's own buildings) keeps the donor's collision.
+        let model = |o: &ConfigValue| -> String {
+            let n = text(o, "lib_name").unwrap_or_default();
+            let n = n.strip_prefix("resources/models/").unwrap_or(n);
+            let n = n.strip_prefix("ported/").and_then(|r| r.split_once('/')).map_or(n, |(_, rest)| rest);
+            n.split_once(".model/").map_or(n, |(m, _)| m).to_owned()
+        };
+        let players_models: BTreeSet<String> = taken.iter().map(model).collect();
+        let Some(ConfigValue::Indexed(own)) = project.named_mut(list) else { bail!("the donor's project has no {list}") };
+        let before = own.len();
+        own.retain(|o| !(keep(o) && (list == "client_objects" || named(o, statics) || players_models.contains(&model(o)))));
+        let dropped = before - own.len();
+        counts.insert(list.to_owned(), (dropped, taken.len()));
+        own.extend(taken);
+    }
+    Ok(counts)
+}
+
+/// What players' mode project (`theirs`) has over the project it was made
+/// from (`base`), into the donor's: render visuals and collisions by model
+/// and place, client objects by name. Returns the counts, by list.
+fn graft_additions(project: &mut ConfigValue, theirs: &ConfigValue, base: &ConfigValue, taken_whole: &[String]) -> Result<BTreeMap<String, (usize, usize)>> {
+    // Statics `graft_gameplay` took whole from players are not taken twice.
+    let taken = |o: &ConfigValue| {
+        text(o, "lib_name").is_some_and(|n| {
+            let n = n.strip_prefix("resources/models/").unwrap_or(n);
+            taken_whole.iter().any(|p| n.starts_with(p.as_str()))
+        })
+    };
+    let mut counts = BTreeMap::new();
+    let key = |list: &str, o: &ConfigValue| -> String {
+        match list {
+            "client_objects" => text(o, "full_name").unwrap_or_default().to_owned(),
+            _ => format!("{}@{:?}", text(o, "lib_name").unwrap_or_default(), o.named("position")),
+        }
+    };
+    for list in ["render_visuals", "collision_objects", "client_objects"] {
+        let (Some(ConfigValue::Indexed(theirs_list)), Some(ConfigValue::Indexed(base_list))) = (theirs.named(list), base.named(list)) else { continue };
+        let before: BTreeSet<String> = base_list.iter().map(|o| key(list, o)).collect();
+        let added: Vec<ConfigValue> = theirs_list
+            .iter()
+            .filter(|o| !before.contains(&key(list, o)) && !(list == "client_objects" && text(o, "full_name").is_some_and(|n| n.starts_with("logic/"))) && !(list != "client_objects" && taken(o)))
+            .cloned()
+            .collect();
+        // and what the mode took away (Free for All's ammo crates), by model (an import is the
+        // donor's form of players' name) and place
+        let after: BTreeSet<String> = theirs_list.iter().map(|o| key(list, o)).collect();
+        let unported = |k: String| -> String {
+            match k.split_once("ported/") {
+                Some((head, rest)) => format!("{head}{}", rest.split_once('/').map_or(rest, |(_, r)| r)),
+                None => k,
+            }
+        };
+        let gone: BTreeSet<String> = base_list
+            .iter()
+            .filter(|o| !(list == "client_objects" && text(o, "full_name").is_some_and(|n| n.starts_with("logic/"))) && !(list != "client_objects" && taken(o)))
+            .map(|o| key(list, o))
+            .filter(|k| !after.contains(k))
+            .collect();
+        let Some(ConfigValue::Indexed(own)) = project.named_mut(list) else { bail!("the donor's project has no {list}") };
+        let before_len = own.len();
+        own.retain(|o| !gone.contains(&unported(key(list, o))));
+        counts.insert(list.to_owned(), (before_len - own.len(), added.len()));
+        own.extend(added);
+    }
+    Ok(counts)
+}
+
 /// The mode config players have with this map's identity.
 fn options(from: &ConfigValue, m: &Manifest, project: &str, map: &NewMap) -> Result<ConfigValue> {
     let mut out = from.clone();
     let level = m.map_id.context("a new map needs the manifest's map_id")?;
     let name = m.map_name_key.clone().context("a new map needs the manifest's map_name_key")?;
-    out.set_path("mode.name", ConfigValue::String(map.options.clone()))?;
+    // The config's own name, without its folder (`ffa/`), as players' are named.
+    out.set_path("mode.name", ConfigValue::String(map.options.rsplit('/').next().unwrap_or(&map.options).to_owned()))?;
     out.set_path("mode.ui.map_name", ConfigValue::String(name))?;
     out.set_path("mode.ui.loading_screen_id", ConfigValue::Integer(map.loading_screen_id))?;
     out.set_path("mode.match_making_params.map_id", ConfigValue::Integer(level))?;
@@ -440,6 +613,13 @@ fn with_marker(project: &mut ConfigValue, marker: Option<f32>) -> Result<()> {
     let written = match environment.named("properties").and_then(|p| p.named(FIELD)) {
         Some(ConfigValue::Integer(_)) if marker.fract() == 0.0 => ConfigValue::Integer(marker as i32),
         Some(_) => ConfigValue::Float(marker),
+        // A donor older than the setting (0.25c's environment has no base height): 0.26g's
+        // projects write it as a whole number.
+        None if marker.fract() == 0.0 => {
+            let Some(ConfigValue::Named(properties)) = environment.named_mut("properties") else { bail!("the environment has no properties") };
+            properties.push(NamedValue { name: FIELD.into(), value: ConfigValue::Integer(marker as i32) });
+            return Ok(());
+        }
         None => bail!("the environment has no {FIELD} to carry the marker"),
     };
     environment.set_path(&format!("properties.{FIELD}"), written)
@@ -557,6 +737,7 @@ pub fn build(
     let leave_out: Vec<String> = m.leave_out.keys().cloned().collect();
     let mut importer = files::Importer::new(&mut donor, &mut shipped, &effects, &m.namespace);
     importer.unknown_switches = unknown_switches;
+    importer.still_without_wind_weights = m.still_without_wind_weights;
     let mut reports = Map::new();
     let mut dictionary = Vec::new();
     let mut projects: BTreeMap<String, Vec<u8>> = BTreeMap::new();
@@ -584,7 +765,19 @@ pub fn build(
             *report.left_out_by_decision.entry(format!("without {}: {list}", p.without_lists.join(", "))).or_default() += n;
         }
         place_files(&mut old, &m, &mut importer, &mut report.parallax_probes, &mut report.smart_probes_lost).with_context(|| from.clone())?;
-        let scene = fields::Scene { project: &p.project, weather_layer: &p.layer };
+        // After the donor's files are placed: what is taken from players names players' files.
+        if let Some(players) = &p.gameplay_from {
+            let theirs = cfg(importer.shipped, &format!("projects/{players}/client_project"))?;
+            report.gameplay_from_players = graft_gameplay(&mut old, &theirs, &m.players_statics, &m.players_collisions).with_context(|| format!("{from}: gameplay of {players}"))?;
+            if let Some(base) = &p.gameplay_base {
+                let base = cfg(importer.shipped, &format!("projects/{base}/client_project"))?;
+                let whole: Vec<String> = m.players_statics.iter().chain(&m.players_collisions).cloned().collect();
+                for (list, n) in graft_additions(&mut old, &theirs, &base, &whole)? {
+                    report.gameplay_from_players.insert(format!("{list} over {}", p.gameplay_base.as_deref().unwrap_or_default()), n);
+                }
+            }
+        }
+        let scene = fields::Scene { project: &p.project, weather_layer: &p.layer, environment_renames: &m.environment_renames };
         let mut built = with_026g_fields(&old, &templates, &scene, &mut report.fields).with_context(|| from.clone())?;
         with_marker(&mut built, m.profile_markers.get(&p.layer).copied())?;
         report.client_objects = count(&built, "client_objects");
@@ -652,7 +845,7 @@ pub fn build(
             .collect();
 
         ensure!(projects.insert(to.clone(), bytes).is_none(), "{to}: built twice");
-        if let Some(map) = &p.map {
+        for map in p.map.iter().chain(&p.more_maps) {
             let from_options = cfg(importer.shipped, &map.options_from)?;
             projects.insert(format!("gameplay/game_modes/{}.options", map.options), BinaryConfig { root: options(&from_options, &m, &p.project, map)? }.to_bytes()?);
             dictionary.push(match json!({"id": map.id, "cfg_mode_name": format!("{}.options", map.options)}) {
@@ -759,7 +952,7 @@ pub fn build(
         fs::write(&at, bytes)?;
         operations.push(operation);
     }
-    let new_ids: Vec<Json> = m.projects.iter().filter_map(|p| p.map.as_ref()).map(|map| json!({"id": map.id})).collect();
+    let new_ids: Vec<Json> = m.projects.iter().flat_map(|p| p.map.iter().chain(&p.more_maps)).map(|map| json!({"id": map.id})).collect();
     if !dictionary.is_empty() {
         operations.push(Operation::DictionaryAdd { table: "maps_dict".into(), id_field: None, entries: dictionary });
     }

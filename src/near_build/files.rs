@@ -225,6 +225,10 @@ pub struct KindCount {
 #[derive(Debug, Default, serde::Serialize)]
 pub struct FileReport {
     pub textures: KindCount,
+    /// Environment probes whose cubemaps players have byte for byte at the
+    /// donor's path (named as they are), and those moved to the port's level.
+    pub probes_players: usize,
+    pub probes_imported: usize,
     /// Of the textures that are players': the same image in another encoding.
     pub textures_same_image: usize,
     pub materials: KindCount,
@@ -290,6 +294,10 @@ pub struct Importer<'a> {
     pub shipped: &'a mut ResourceDb,
     pub effects: &'a Effects,
     pub unknown_switches: UnknownSwitches,
+    /// A surface without wind weights draws its windy material without wind
+    /// (`still_material`): off for a donor whose engine drew it as 0.26g does
+    /// (0.25c), so the model stays players' where only that differed.
+    pub still_without_wind_weights: bool,
     /// The folder imports go under (`ported/v044a`).
     pub namespace: &'a str,
     /// The files of the pack, by path.
@@ -412,6 +420,7 @@ impl<'a> Importer<'a> {
             shipped,
             effects,
             unknown_switches: UnknownSwitches::Nearest,
+            still_without_wind_weights: true,
             namespace,
             out: BTreeMap::new(),
             report: FileReport::default(),
@@ -825,7 +834,8 @@ impl<'a> Importer<'a> {
         }
         let mut still = BTreeSet::new();
         for path in &paths {
-            if let Some(surface) = path[prefix.len()..].strip_prefix("render/").and_then(|p| p.strip_suffix("/converted_model"))
+            if self.still_without_wind_weights
+                && let Some(surface) = path[prefix.len()..].strip_prefix("render/").and_then(|p| p.strip_suffix("/converted_model"))
                 && !has_wind_weights(&self.donor.read(path)?)
             {
                 still.insert(surface.to_owned());

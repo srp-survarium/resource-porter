@@ -10,7 +10,7 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 
-use anyhow::{Context, Result, bail};
+use anyhow::{Context, Result, bail, ensure};
 
 use crate::binary_config::{ConfigValue, NamedValue};
 
@@ -133,6 +133,8 @@ pub struct FieldReport {
     pub fields_missing: BTreeMap<String, usize>,
     /// Environment settings of the donor that no 0.26g project sets.
     pub environment_not_in_026g: Vec<String>,
+    /// Settings carried under 0.26g's name for them (`Scene::environment_renames`).
+    pub environment_renamed: Vec<String>,
     pub environment_settings: usize,
     /// Settings whose key frames differ: the first frame's value is used.
     pub environment_animated: Vec<String>,
@@ -187,6 +189,9 @@ pub struct Scene<'a> {
     pub project: &'a str,
     /// The environment's layer (`day`, `rain`, `evening`), as 0.26g names it.
     pub weather_layer: &'a str,
+    /// Environment settings 0.26g reads under another name, donor name to
+    /// 0.26g's (`Manifest::environment_renames`).
+    pub environment_renames: &'a BTreeMap<String, String>,
 }
 
 impl Templates {
@@ -271,8 +276,18 @@ impl Templates {
             (None, Some(ConfigValue::Named(p))) => p,
             _ => own,
         };
-        let mut properties = Vec::new();
+        let mut properties: Vec<NamedValue> = Vec::new();
         for field in settings {
+            let renamed;
+            let field = match scene.environment_renames.get(&field.name) {
+                Some(name) => {
+                    ensure!(!settings.iter().any(|f| &f.name == name), "the environment has both {} and {name}", field.name);
+                    report.environment_renamed.push(format!("{} -> {name}", field.name));
+                    renamed = NamedValue { name: name.clone(), value: field.value.clone() };
+                    &renamed
+                }
+                None => field,
+            };
             let Some(like) = self.environment.get(&field.name) else {
                 if !known.fields.contains_key(&field.name) && !matches!(field.value, ConfigValue::Named(_) | ConfigValue::Indexed(_)) {
                     report.environment_not_in_026g.push(field.name.clone());
@@ -374,7 +389,8 @@ mod tests {
         ]));
         t
     }
-    const SCENE: Scene<'static> = Scene { project: "day_3", weather_layer: "day" };
+    const SCENE: Scene<'static> = Scene { project: "day_3", weather_layer: "day", environment_renames: &NO_RENAMES };
+    static NO_RENAMES: BTreeMap<String, String> = BTreeMap::new();
 
     #[test]
     fn an_object_takes_the_fields_of_its_kind() {
