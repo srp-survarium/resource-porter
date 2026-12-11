@@ -44,13 +44,14 @@ OUT=${OUT:-/mnt/hdd/Projects/stalker-maps-026/out}
 TARGET010=${TARGET010:?retail v0.100b resources.db}
 SOC=${SOC:-$HOME/.local/share/Steam/steamapps/common/STALKER Shadow of Chernobyl}
 CS=${CS:-$HOME/.local/share/Steam/steamapps/common/STALKER Clear Sky}
+COP=${COP:-$HOME/.local/share/Steam/steamapps/common/STALKER Call of Pripyat}
 VP=${VP:?vostok-port of this branch}
 PYTHON=${PYTHON:-python3}
 
 field() { "$PYTHON" -c "import json,sys; m=json.load(open('ports/stalker-tdm/maps.json'))['maps']['$MAP']; v=m.get('$1'); print('' if v is None else v)"; }
 RECIPE=$(field recipe); GAME=$(field game); LEVEL=$(field level); ADDON=$(field addon); PACK=$(field pack)
 [ -n "$RECIPE" ] || { echo "unknown map $MAP" >&2; exit 1; }
-case $GAME in soc) GAME_ROOT=$SOC ;; cs) GAME_ROOT=$CS ;; *) echo "game $GAME" >&2; exit 1 ;; esac
+case $GAME in soc) GAME_ROOT=$SOC ;; cs) GAME_ROOT=$CS ;; cop) GAME_ROOT=$COP ;; *) echo "game $GAME" >&2; exit 1 ;; esac
 mkdir -p "$OUT"/{sources,bundles,logs,src}
 
 # 1. The source: the installation, or the level folder over it.
