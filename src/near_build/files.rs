@@ -526,7 +526,9 @@ impl<'a> Importer<'a> {
                     {
                         *v = ConfigValue::Float(i as f32);
                     }
-                    if f.name.starts_with("texture")
+                    // `use_diffuse_color_mask_texture` (the masked diffuse colour's mask) names a
+                    // texture too, whatever its name says.
+                    if (f.name.starts_with("texture") || f.name.ends_with("_texture"))
                         && let Some(ConfigValue::String(texture)) = value_of(&f.value)
                         && !texture.is_empty()
                     {
