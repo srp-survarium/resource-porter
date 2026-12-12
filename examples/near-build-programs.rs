@@ -47,6 +47,8 @@ fn main() -> Result<()> {
     let order = |f: &str| -> Result<KeyOrder> { KeyOrder::parse(&std::fs::read_to_string(f)?) };
     let target = Keys::read(order(&a[2])?, &mut shipped)?;
     let donor_keys = Keys::read(order(&a[3])?, &mut donor)?;
+    // This report measures only what is in the two input databases.
+    let filled = std::collections::BTreeMap::new();
     for family in &a[4..] {
         let prefix = format!("shaders/sm_4_0/{family}/");
         let ours: Vec<String> = shipped.paths_with_prefix(&prefix).filter(|p| shipped.is_file(p)).map(str::to_owned).collect();
@@ -78,7 +80,7 @@ fn main() -> Result<()> {
         // The donor's other programs, as 0.26g would ask for them: the
         // donor's key with its own macros off, read back in 0.26g's order.
         let theirs: Vec<String> = donor.paths_with_prefix(&prefix).filter(|p| donor.is_file(p) && !reached.contains(*p)).map(str::to_owned).collect();
-        let mut supplier = Supplier::new(&target, &donor_keys);
+        let mut supplier = Supplier::new(&target, &donor_keys, &filled);
         let (mut fed, mut refused) = (0, 0);
         let mut why = std::collections::BTreeMap::<String, usize>::new();
         for path in &theirs {

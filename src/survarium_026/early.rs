@@ -20,7 +20,7 @@ fn number(value: &ConfigValue) -> Result<f32> {
     }
 }
 
-fn transfer_probe(object: &mut ConfigValue, weather: &str, source: SourceBuild) -> Result<()> {
+fn transfer_probe(object: &mut ConfigValue, variant: &str, source: SourceBuild) -> Result<()> {
     let texture = string(object, "texture")
         .context("early probe texture")?
         .to_owned();
@@ -28,7 +28,7 @@ fn transfer_probe(object: &mut ConfigValue, weather: &str, source: SourceBuild) 
         "textures",
         ConfigValue::Named(vec![
             NamedValue {
-                name: format!("{weather}_2"),
+                name: variant.to_owned(),
                 value: ConfigValue::String(texture.clone()),
             },
             NamedValue {
@@ -151,7 +151,14 @@ pub(super) fn project(
     remove(&mut groups, "collision_objects");
     remove(&mut groups, "collision_geometry");
     remove(&mut old, "respawn_points");
-    let converted = convert_respawn_invulnerability(&mut groups)?;
+    // Before anything reads the source objectives: a deathmatch keeps none,
+    // and its points carry native (seconds) protection already.
+    let converted = if let Some(deathmatch) = &map.deathmatch {
+        groups = deathmatch_groups(deathmatch, target, &path, notes)?;
+        0
+    } else {
+        convert_respawn_invulnerability(&mut groups)?
+    };
     if converted > 0 {
         notes.push(format!(
             "{path}: converted {converted} authored respawn invulnerability times from milliseconds to native seconds"
@@ -196,6 +203,14 @@ pub(super) fn project(
                 .context("environment properties")?
                 .clone();
             transfer_environment(&mut properties, post, sun, notes, &path, map.environment_look)?;
+            if map.height_ambient {
+                // No probes: nothing for the encoded-probe decode to restore.
+                // Height ambient carries the source skylight colours set above.
+                properties.set_path("use_height_based_ambient", ConfigValue::Boolean(true))?;
+                notes.push(format!(
+                    "{path}: height-based ambient kept on (no environment probes); it carries the source skylight colour, power and band"
+                ));
+            }
             object.set_path("properties", properties)?;
             remove(&mut object, "post_effect");
         }
@@ -203,7 +218,7 @@ pub(super) fn project(
             continue;
         }
         if kind == "environment_probe" {
-            transfer_probe(&mut object, &map.weather, source)?;
+            transfer_probe(&mut object, &map.variant(), source)?;
             if global.contains(&index) {
                 // 0.26 has no skylight underlay (height ambient stays off), so
                 // this probe's diffuse stands in for the source skylight. Its
@@ -306,8 +321,189 @@ pub(super) fn project(
     }
     old.set_path("client_objects", ConfigValue::Indexed(client))?;
     old.set_path("server_objects", groups)?;
-    old.set_path("project_name", ConfigValue::String(map.level.clone()))?;
+    // The HUD minimap key: the template level's, or the map's own.
+    old.set_path("project_name", ConfigValue::String(map.hud_key().to_owned()))?;
     Ok(old)
+}
+
+/// Ammo stashes cloned from the native mode project: per team its
+/// `resupply_zone`, the zone's collision geometry, the ammo decal and the
+/// container (render visual and collision object nearest the zone), moved so
+/// the container stands at the stash position. Orientation is the template's.
+/// The map's ammo stashes into its finished 0.26g project (after collisions
+/// are adapted: the stashes' container is a native model).
+pub(super) fn resupply_apply(
+    project: &mut ConfigValue,
+    target: &ConfigValue,
+    stashes: &[super::Resupply],
+    path: &str,
+    notes: &mut Vec<String>,
+) -> Result<()> {
+    let mut client = match project.named("client_objects") {
+        Some(ConfigValue::Indexed(list)) => list.clone(),
+        _ => Vec::new(),
+    };
+    resupply_fill(&mut client, project, target, stashes, path, notes)?;
+    project.set_path("client_objects", ConfigValue::Indexed(client))?;
+    Ok(())
+}
+
+fn resupply_fill(
+    client: &mut Vec<ConfigValue>,
+    old: &mut ConfigValue,
+    target: &ConfigValue,
+    stashes: &[super::Resupply],
+    path: &str,
+    notes: &mut Vec<String>,
+) -> Result<()> {
+    let target_objects = array(target.named("client_objects").context("target objects")?)?;
+    let visuals = array(target.named("render_visuals").context("target visuals")?)?;
+    let collisions = array(target.named("collision_objects").context("target collision")?)?;
+    let pos = |o: &ConfigValue| -> Option<[f32; 3]> {
+        match o.named("position") { Some(ConfigValue::Float3(p)) => Some(*p), _ => None }
+    };
+    let mut new_visuals = Vec::new();
+    let mut new_collisions = Vec::new();
+    for (index, stash) in stashes.iter().enumerate() {
+        ensure!(stash.team < 2, "resupply team must be 0 or 1");
+        ensure!(stash.position.iter().all(|v| v.is_finite()), "non-finite resupply position {index}");
+        let zone = target_objects
+            .iter()
+            .find(|o| string(o, "game_object_type") == Some("resupply_zone")
+                && matches!(o.named("team"), Some(ConfigValue::Integer(t)) if *t == i32::from(stash.team)))
+            .context("native mode project has no resupply zone for the team")?;
+        let zone_name = string(zone, "full_name").context("zone name")?.to_owned();
+        let folder = zone_name.rsplit_once('/').map(|(f, _)| f.to_owned()).context("zone folder")?;
+        let group: Vec<&ConfigValue> = target_objects
+            .iter()
+            .filter(|o| string(o, "full_name").is_some_and(|n| n.starts_with(&format!("{folder}/"))))
+            .collect();
+        let geometry = group
+            .iter()
+            .find(|o| string(o, "game_object_type") == Some("collision_geometry"))
+            .context("resupply zone has no collision geometry")?;
+        let anchor = pos(geometry).context("geometry position")?;
+        let near = |list: &[ConfigValue], model: &str| -> Option<ConfigValue> {
+            list.iter()
+                .filter(|o| string(o, "lib_name").is_some_and(|n| n.contains(model)))
+                .min_by(|a, b| {
+                    let d = |o: &ConfigValue| pos(o).map(|p| (p[0] - anchor[0]).powi(2) + (p[2] - anchor[2]).powi(2)).unwrap_or(f32::MAX);
+                    d(a).total_cmp(&d(b))
+                })
+                .cloned()
+        };
+        let visual = near(visuals, "item/quest/container_closed").context("no container visual near the resupply zone")?;
+        let collision = near(collisions, "item/quest/container_closed").context("no container collision near the resupply zone")?;
+        let base = pos(&visual).context("container position")?;
+        let shift = [stash.position[0] - base[0], stash.position[1] - base[1], stash.position[2] - base[2]];
+        let moved = |o: &ConfigValue| -> Result<ConfigValue> {
+            let mut o = o.clone();
+            if let Some(p) = pos(&o) {
+                o.set_path("position", ConfigValue::Float3([p[0] + shift[0], p[1] + shift[1], p[2] + shift[2]]))?;
+            }
+            Ok(o)
+        };
+        let new_folder = format!("logic/stash{index}/team{}/resupply", stash.team + 1);
+        for object in group {
+            let mut object = moved(object)?;
+            let name = string(&object, "full_name").unwrap().replacen(&folder, &new_folder, 1);
+            object.set_path("full_name", ConfigValue::String(name))?;
+            if let Some(ConfigValue::Indexed(geometries)) = object.named_mut("collision_geometries") {
+                for g in geometries {
+                    if let Some(n) = string(g, "name").map(str::to_owned) {
+                        g.set_path("name", ConfigValue::String(n.replacen(&folder, &new_folder, 1)))?;
+                    }
+                }
+            }
+            client.push(object);
+        }
+        new_visuals.push(moved(&visual)?);
+        new_collisions.push(moved(&collision)?);
+        notes.push(format!(
+            "{path}: ammo stash {index} (team {}) at {:?}{}",
+            stash.team + 1,
+            stash.position,
+            stash.reason.as_ref().map(|r| format!(": {r}")).unwrap_or_default()
+        ));
+    }
+    for (key, mut extra) in [("render_visuals", new_visuals), ("collision_objects", new_collisions)] {
+        let mut list = match old.named(key) {
+            Some(ConfigValue::Indexed(list)) => list.clone(),
+            _ => Vec::new(),
+        };
+        list.append(&mut extra);
+        old.set_path(key, ConfigValue::Indexed(list))?;
+    }
+    Ok(())
+}
+
+/// Server groups of a deathmatch: only respawn points, every source point
+/// registered once per team. Fields come from the native mode project's first
+/// respawn point (its 0.26 protection and spawn-check rules), never its place.
+pub(super) fn deathmatch_groups(
+    deathmatch: &Deathmatch,
+    target: &ConfigValue,
+    path: &str,
+    notes: &mut Vec<String>,
+) -> Result<ConfigValue> {
+    let template = target
+        .named("server_objects")
+        .and_then(|g| g.named("respawn_points"))
+        .map(array)
+        .transpose()?
+        .and_then(|points| points.first())
+        .context("native mode project has no respawn point template")?;
+    ensure!(
+        deathmatch.respawns.is_empty() != deathmatch.teams.is_empty(),
+        "deathmatch needs either respawns (both teams) or teams (one list per team)"
+    );
+    if !deathmatch.teams.is_empty() {
+        ensure!(deathmatch.teams.len() == 2, "deathmatch teams must be two lists");
+        ensure!(deathmatch.teams.iter().all(|t| !t.is_empty()), "a deathmatch team has no respawn point");
+    }
+    let mut points = Vec::new();
+    for team in 0..2 {
+        let list = if deathmatch.teams.is_empty() { &deathmatch.respawns } else { &deathmatch.teams[team as usize] };
+        for (index, point) in list.iter().enumerate() {
+            ensure!(
+                point.iter().all(|v| v.is_finite()),
+                "non-finite deathmatch respawn {index}"
+            );
+            let mut object = template.clone();
+            let name = format!("respawn_point({index})");
+            object.set_path("position", ConfigValue::Float3([point[0], point[1], point[2]]))?;
+            object.set_path("rotation", ConfigValue::Float3([0.0, point[3], 0.0]))?;
+            object.set_path("team", ConfigValue::Integer(team))?;
+            object.set_path("point_id", ConfigValue::Integer(i32::try_from(index)?))?;
+            object.set_path("name", ConfigValue::String(name.clone()))?;
+            object.set_path(
+                "full_name",
+                ConfigValue::String(format!("logic/deathmatch/team{}/{name}", team + 1)),
+            )?;
+            for zones in ["ally_zones", "enemy_zones"] {
+                remove(&mut object, zones);
+            }
+            points.push(object);
+        }
+    }
+    if deathmatch.teams.is_empty() {
+        notes.push(format!(
+            "{path}: deathmatch: {} source points ({}) registered for both teams; victory items, collectors and source gameplay zones omitted; protection and spawn checks follow the native mode template",
+            deathmatch.respawns.len(),
+            deathmatch.source
+        ));
+    } else {
+        notes.push(format!(
+            "{path}: team deathmatch: {} + {} points by team ({}); victory items, collectors and source gameplay zones omitted; protection and spawn checks follow the native mode template",
+            deathmatch.teams[0].len(),
+            deathmatch.teams[1].len(),
+            deathmatch.source
+        ));
+    }
+    Ok(ConfigValue::Named(vec![NamedValue {
+        name: "respawn_points".into(),
+        value: ConfigValue::Indexed(points),
+    }]))
 }
 
 /// Append the native project's ambient emitters whose sound the early scene
@@ -566,6 +762,61 @@ pub fn collector_visual<'a>(
     Ok(visual)
 }
 
+/// Film grain intensity and update frequency of every stock 0.26 day map.
+const STOCK_DAY_GRAIN: (f32, i32) = (0.02, 1);
+/// The sun's rays and flares and the ambient occlusion's strength of every
+/// early map (`transfer_environment`).
+const EARLY_LOOK: [(&str, f32); 4] = [
+    ("god_rays_intensity", 0.2),
+    ("god_rays_attenuation", 3.0),
+    ("lens_flares_multiplier", 0.7),
+    ("ao_saturation", 1.0),
+];
+/// The gloss of a material whose colour texture is its gloss map: stock
+/// `flora/grass_l03_alt`'s average (its own map is near black).
+pub(super) const COLOUR_GLOSS: f32 = 0.04;
+
+/// A converted material whose gloss map (`texture_roughness`: in 0.26 the
+/// "roughness" is gloss, high a mirror) is its colour texture, and drives
+/// its gloss (`use_troughness`, a range wider than nothing), gets
+/// `COLOUR_GLOSS` at both ends of its range, whatever the texture. The early
+/// builds (0.10b's own `flora/grass_l03_alt`, the X-Ray grass the porter
+/// writes as its copy) read the colour as gloss: `gbuffer_pass.ps` writes 1 -
+/// (min + range x the map's green) and `composition.ps` takes it as the
+/// sun's GGX roughness, so grass of colour 0.23 over a floor of 0.3 had gloss
+/// 0.46, a sharp highlight of about 3 x the sun that turns whole patches the
+/// sun's colour. Glass (`tiled/window/glass`, 1 at both ends) keeps its
+/// constant. Returns whether it changed the material.
+pub(super) fn matte_colour_gloss(root: &mut ConfigValue) -> Result<bool> {
+    let effect = |root: &ConfigValue, name: &str| {
+        ["material", "g_stage", "effect", name, "value"]
+            .into_iter()
+            .try_fold(root, |v, part| v.named(part))
+            .and_then(|v| match v {
+                ConfigValue::String(s) if !s.is_empty() => Some(s.clone()),
+                _ => None,
+            })
+    };
+    let (Some(gloss), Some(colour)) = (effect(root, "texture_roughness"), effect(root, "texture_diffuse")) else {
+        return Ok(false);
+    };
+    let value = |name: &str| {
+        ["material", "g_stage", "effect", name, "value"].into_iter().try_fold(&*root, |v, part| v.named(part))
+    };
+    let drives = !matches!(value("use_troughness"), Some(ConfigValue::Boolean(false)));
+    let range = match (value("constant_roughness_min"), value("constant_roughness_max")) {
+        (Some(min), Some(max)) => number(max)? - number(min)?,
+        _ => 1.0,
+    };
+    if gloss != colour || !drives || range == 0.0 {
+        return Ok(false);
+    }
+    for end in ["constant_roughness_min", "constant_roughness_max"] {
+        super::set_number(root, &format!("material.g_stage.effect.{end}.value"), COLOUR_GLOSS)?;
+    }
+    Ok(true)
+}
+
 fn transfer_environment(
     dst: &mut ConfigValue,
     old: &ConfigValue,
@@ -662,6 +913,26 @@ fn transfer_environment(
         dst.set_path(key, ConfigValue::Boolean(value))?;
     }
     dst.set_path("sky_clouds_rotation_speed", ConfigValue::Float(0.0))?;
+    // Film grain: 0.26 adds it last, noise x colour^0.6 x intensity
+    // (aberration.ps), where the early builds' renderers drew it weaker.
+    // Their 0.08 at update frequency 2 (0.10b and 0.11e alike) is four times
+    // a stock 0.26 day map's and shows as noise on the sky and the haze; every
+    // stock day map has 0.02 at 1 (stock rain at most 0.065).
+    dst.set_path("image_grain_intensity", ConfigValue::Float(STOCK_DAY_GRAIN.0))?;
+    dst.set_path("image_grain_update_frequency", ConfigValue::Integer(STOCK_DAY_GRAIN.1))?;
+    // The sun's rays and flares: a ray is colour x intensity x (1 - screen
+    // distance to the sun)^attenuation x the sky between the pixel and the
+    // sun (god_rays.ps, god_rays_mask.ps), added before the tone curve. The
+    // 0.10b weathers' 1.0 at 1.0 and flares x2 give 0.23 half a screen from
+    // an open sun and wash the frame toward it; 0.11e's day weather (Vostok
+    // v0.11, the same sun) has 0.2 at 3.0 and x0.7: 0.01 there (stock
+    // level_03 0.05). Ambient occlusion: `ao_saturation` is the exponent of
+    // both 0.26 occlusion shaders' (1 - occluded); the early builds' 1.3 to 2
+    // draw its sample pattern as stripes on far flat walls, stock maps have
+    // 1 to 1.29 (level_03: 1).
+    for (key, value) in EARLY_LOOK {
+        super::set_number(dst, key, value)?;
+    }
     let get = |name: &str| {
         old.named(name)
             .and_then(|v| v.named("value"))
@@ -797,7 +1068,7 @@ fn transfer_environment(
     Ok(())
 }
 
-fn half(value: f32) -> Result<u16> {
+pub(super) fn half(value: f32) -> Result<u16> {
     ensure!(
         value.is_finite() && value.abs() <= 65504.,
         "UV outside finite half range"
@@ -816,6 +1087,12 @@ fn half(value: f32) -> Result<u16> {
     Ok(sign | (((exponent + 15) as u16) << 10) | mantissa)
 }
 
+/// Largest static surface 0.26 loads. Its static surface loader copies the
+/// vertices through a 20-byte-per-vertex `_alloca` (0x16ebd8..0x16ebe4) on a
+/// 1 MiB thread stack; native surfaces stop at 35,003 vertices. A 65,238-vertex
+/// part (Clear Sky mp_rembasa) is a STACK_OVERFLOW while the map loads.
+pub(super) const MAX_STATIC_SURFACE_VERTICES: usize = 35_003;
+
 pub(super) fn geometry(bytes: &[u8], rebase_wrapped_uv: bool) -> Result<Vec<u8>> {
     ensure!(
         matches!(
@@ -832,6 +1109,10 @@ pub(super) fn geometry(bytes: &[u8], rebase_wrapped_uv: bool) -> Result<Vec<u8>>
         .find(|&offset| bytes.get(offset..offset + 8) == Some(&[255, 0, 0, 0, 17, 0, 0, 0]))
         .context("declaration terminator")?;
     let count = u32_at(declaration + 8);
+    ensure!(
+        count <= MAX_STATIC_SURFACE_VERTICES,
+        "static surface has {count} vertices; 0.26 overflows its loader stack above {MAX_STATIC_SURFACE_VERTICES} (split the source surface)"
+    );
     let start = declaration + 12;
     let stride = (end - start) / count;
     ensure!(matches!(stride, 32 | 36), "unsupported early static stride");
@@ -1006,37 +1287,298 @@ pub(super) fn lift_along_normals(converted: &mut [u8], distance: f32) -> Result<
     }
     Ok(count)
 }
+/// Packed basis byte order inside each 4-byte vector: z, y, x, alpha.
+fn unpack_basis(bytes: &[u8]) -> [f32; 3] {
+    [bytes[2], bytes[1], bytes[0]].map(|b| b as f32 / 127.5 - 1.)
+}
+
+fn pack_basis(vector: [f32; 3], alpha: u8) -> [u8; 4] {
+    let byte = |v: f32| ((v + 1.) * 127.5).floor().clamp(0., 255.) as u8;
+    [byte(vector[2]), byte(vector[1]), byte(vector[0]), alpha]
+}
+
+fn dot3(a: [f32; 3], b: [f32; 3]) -> f32 {
+    a[0] * b[0] + a[1] * b[1] + a[2] * b[2]
+}
+
+fn cross3(a: [f32; 3], b: [f32; 3]) -> [f32; 3] {
+    [
+        a[1] * b[2] - a[2] * b[1],
+        a[2] * b[0] - a[0] * b[2],
+        a[0] * b[1] - a[1] * b[0],
+    ]
+}
+
+fn unit3(v: [f32; 3]) -> Option<[f32; 3]> {
+    let length = dot3(v, v).sqrt();
+    (length.is_finite() && length > 1e-6).then(|| v.map(|c| c / length))
+}
+
+/// A packed vector shorter than this cannot be told apart from quantised zero.
+const BASIS_MIN_LENGTH: f32 = 0.5;
+/// |cos| above which two basis vectors count as parallel (8.1 degrees apart).
+const BASIS_PARALLEL: f32 = 0.99;
+
+/// Count and stride of the vertex chunk of converted (0.26 layout) static
+/// geometry; the vertices start at byte 12.
+fn static_vertices(converted: &[u8]) -> Result<(usize, usize)> {
+    let u32_at = |offset: usize| -> Result<usize> {
+        Ok(u32::from_le_bytes(
+            converted
+                .get(offset..offset + 4)
+                .context("truncated static geometry")?
+                .try_into()
+                .unwrap(),
+        ) as usize)
+    };
+    ensure!(u32_at(0)? == 3, "expected a static vertex chunk");
+    let size = u32_at(4)?;
+    let count = u32_at(8)?;
+    ensure!(
+        count > 0 && size >= 4 && converted.len() >= 8 + size,
+        "truncated static vertex chunk"
+    );
+    let stride = (size - 4) / count;
+    ensure!(
+        matches!(stride, 28 | 32) && 4 + stride * count == size,
+        "unsupported static stride"
+    );
+    Ok((count, stride))
+}
+
+fn frame_of(v: &[u8]) -> [[f32; 3]; 3] {
+    [12, 16, 20].map(|o| unpack_basis(&v[o..o + 4]))
+}
+
+/// A frame 0.26's g-buffer cannot use: a vector too short to carry a
+/// direction, or two of the three vectors parallel.
+fn degenerate_frame([n, t, b]: [[f32; 3]; 3]) -> bool {
+    let short = |x: [f32; 3]| dot3(x, x).sqrt() < BASIS_MIN_LENGTH;
+    if short(n) || short(t) || short(b) {
+        return true;
+    }
+    let [n, t, b] = [n, t, b].map(|x| unit3(x).unwrap());
+    dot3(n, t).abs() > BASIS_PARALLEL
+        || dot3(n, b).abs() > BASIS_PARALLEL
+        || dot3(t, b).abs() > BASIS_PARALLEL
+}
+
+/// Rebuild the tangent frames 0.26's g-buffer cannot use (`degenerate_frame`).
+/// 0.26 interpolates the three packed vectors unnormalised and normalises
+/// T*nx + B*ny + N*nz per pixel (gbuffer_pass.ps `rsq`); a rank-deficient
+/// frame sends part of the normal map to a zero vector there, whose
+/// normalisation is NaN. The normal and the alpha bytes are kept. The
+/// handedness is the vertex's own sign of dot(cross(N, T), B) where it is
+/// still readable, else the model's majority sign. Returns the number of
+/// vertices rewritten.
+pub(super) fn repair_tangent_frames(converted: &mut [u8]) -> Result<usize> {
+    let (count, stride) = static_vertices(converted)?;
+    let vertices = 12..12 + count * stride;
+    let mut sign = 0i64;
+    for v in converted[vertices.clone()].chunks_exact(stride) {
+        let frame = frame_of(v);
+        if !degenerate_frame(frame) {
+            let [n, t, b] = frame;
+            sign += if dot3(cross3(n, t), b) < 0. { -1 } else { 1 };
+        }
+    }
+    let model_sign = if sign < 0 { -1. } else { 1. };
+    let mut repaired = 0;
+    for v in converted[vertices].chunks_exact_mut(stride) {
+        let frame = frame_of(v);
+        if !degenerate_frame(frame) {
+            continue;
+        }
+        let [n, t, b] = frame;
+        ensure!(
+            dot3(n, n).sqrt() >= BASIS_MIN_LENGTH,
+            "degenerate packed normal"
+        );
+        let n = unit3(n).unwrap();
+        let in_plane = |x: [f32; 3]| {
+            let d = dot3(n, x);
+            let p = [x[0] - n[0] * d, x[1] - n[1] * d, x[2] - n[2] * d];
+            if dot3(p, p).sqrt() > 0.2 { unit3(p) } else { None }
+        };
+        let own = unit3(cross3(n, t))
+            .zip(unit3(b))
+            .map(|(c, b)| dot3(c, b))
+            .filter(|d| d.abs() > 0.5);
+        let h = own.map_or(model_sign, f32::signum);
+        let tangent = match (in_plane(t), in_plane(b)) {
+            (Some(t), _) => t,
+            (None, Some(b)) => cross3(b, n).map(|c| c * h),
+            (None, None) => {
+                // Any direction in the surface plane: the least aligned axis.
+                let axis = if n[0].abs() <= n[1].abs() && n[0].abs() <= n[2].abs() {
+                    [1., 0., 0.]
+                } else if n[1].abs() <= n[2].abs() {
+                    [0., 1., 0.]
+                } else {
+                    [0., 0., 1.]
+                };
+                unit3(cross3(axis, n)).context("no tangent for packed normal")?
+            }
+        };
+        let binormal = cross3(n, tangent).map(|c| c * h);
+        let (t_alpha, b_alpha) = (v[19], v[23]);
+        v[16..20].copy_from_slice(&pack_basis(tangent, t_alpha));
+        v[20..24].copy_from_slice(&pack_basis(binormal, b_alpha));
+        repaired += 1;
+    }
+    Ok(repaired)
+}
+
+/// Per-vertex defects of converted static geometry that can reach 0.26's
+/// shaders as non-finite values.
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct VertexDefects {
+    pub nonfinite_position: usize,
+    pub nonfinite_uv: usize,
+    pub degenerate_frame: usize,
+}
+
+impl VertexDefects {
+    pub fn is_clean(&self) -> bool {
+        *self == Self::default()
+    }
+}
+
+/// Count the vertex defects of converted (0.26 layout) static geometry:
+/// non-finite positions, half UVs that are Inf/NaN, and tangent frames the
+/// g-buffer cannot use.
+pub(crate) fn audit_static_vertices(converted: &[u8]) -> Result<VertexDefects> {
+    let (count, stride) = static_vertices(converted)?;
+    let mut defects = VertexDefects::default();
+    for v in converted[12..12 + count * stride].chunks_exact(stride) {
+        let position = [0, 4, 8].map(|o| f32::from_le_bytes(v[o..o + 4].try_into().unwrap()));
+        if position.iter().any(|p| !p.is_finite()) {
+            defects.nonfinite_position += 1;
+        }
+        // Half precision exponent 31 is Inf or NaN.
+        if [24, 26]
+            .iter()
+            .any(|&o| u16::from_le_bytes([v[o], v[o + 1]]) & 0x7c00 == 0x7c00)
+        {
+            defects.nonfinite_uv += 1;
+        }
+        if degenerate_frame(frame_of(v)) {
+            defects.degenerate_frame += 1;
+        }
+    }
+    Ok(defects)
+}
+
+/// Every float of a config that is NaN or infinite, by dotted path.
+pub(crate) fn nonfinite_values(value: &ConfigValue) -> Vec<String> {
+    fn walk(value: &ConfigValue, path: &str, out: &mut Vec<String>) {
+        let bad = |v: &[f32]| v.iter().any(|x| !x.is_finite());
+        match value {
+            ConfigValue::Float(v) if !v.is_finite() => out.push(path.to_owned()),
+            ConfigValue::Float2(v) if bad(v) => out.push(path.to_owned()),
+            ConfigValue::Float3(v) if bad(v) => out.push(path.to_owned()),
+            ConfigValue::Float4(v) if bad(v) => out.push(path.to_owned()),
+            ConfigValue::Named(fields) => {
+                for f in fields {
+                    let child = if path.is_empty() {
+                        f.name.clone()
+                    } else {
+                        format!("{path}.{}", f.name)
+                    };
+                    walk(&f.value, &child, out);
+                }
+            }
+            ConfigValue::Indexed(items) => {
+                for (i, item) in items.iter().enumerate() {
+                    walk(item, &format!("{path}[{i}]"), out);
+                }
+            }
+            _ => {}
+        }
+    }
+    let mut out = Vec::new();
+    walk(value, "", &mut out);
+    out
+}
+
+/// Environment values that 0.26 shaders divide by, or raise a possibly zero
+/// base to, where a bad value yields NaN rather than a clamp:
+/// - apply_ssao_and_hba.ps: saturate((y - low) / (high - low)), then
+///   exp(log(t) * power); power 0 at t = 0 is -inf * 0 = NaN.
+/// - atmospheric_scattering_on_geometry*.ps and atmosphere_clouds.ps:
+///   exp(log(max(dot, 0)) * mie_fog_sun_color_falloff), the same -inf * 0,
+///   and max(d - near, 1e-3) / far for both fogs.
+pub(crate) fn environment_hazards(properties: &ConfigValue) -> Vec<String> {
+    let get = |k: &str| match properties.named(k) {
+        Some(ConfigValue::Float(v)) => Some(*v),
+        Some(ConfigValue::Integer(v)) => Some(*v as f32),
+        _ => None,
+    };
+    let mut hazards = Vec::new();
+    if properties.named("use_height_based_ambient") == Some(&ConfigValue::Boolean(true)) {
+        match (
+            get("height_based_ambient_low_limit"),
+            get("height_based_ambient_high_limit"),
+        ) {
+            (Some(low), Some(high)) if high > low => {}
+            (low, high) => hazards.push(format!(
+                "height-based ambient band {low:?}..{high:?} is empty (divides by high - low)"
+            )),
+        }
+        if !get("height_based_ambient_power").is_some_and(|p| p > 0.) {
+            hazards.push("height_based_ambient_power must be > 0 (log(0) * 0 = NaN)".into());
+        }
+    }
+    if get("mie_fog_sun_color_falloff").is_some_and(|p| p <= 0.) {
+        hazards.push("mie_fog_sun_color_falloff must be > 0 (log(0) * 0 = NaN)".into());
+    }
+    for key in ["mie_fog_far_distance", "rayleigh_fog_far_distance"] {
+        if get(key).is_some_and(|d| d <= 0.) {
+            hazards.push(format!("{key} must be > 0 (the fog divides by it)"));
+        }
+    }
+    hazards
+}
+
 /// The runtime consumes float3 positions (0x58) and normals (0x59).
 /// 0x4d/0x4e are editor painting data; retain them without resampling.
-pub(super) fn vegetation_instances(bytes: &[u8]) -> Result<usize> {
-    let mut chunks = BTreeMap::new();
-    let mut remaining = bytes;
-    while !remaining.is_empty() {
-        ensure!(remaining.len() >= 8, "truncated vegetation chunk header");
-        let id = u32::from_le_bytes(remaining[..4].try_into().unwrap());
-        let size = u32::from_le_bytes(remaining[4..8].try_into().unwrap()) as usize;
-        ensure!(size <= remaining.len() - 8, "truncated vegetation chunk");
-        ensure!(
-            chunks.insert(id, &remaining[8..8 + size]).is_none(),
-            "duplicate vegetation chunk"
-        );
-        remaining = &remaining[8 + size..];
+/// The DDS container every retail v0.100b and 0.26 texture uses: flags
+/// 0xA100F (caps, height, width, pitch, pixel format, mip count, linear size)
+/// and `dwPitchOrLinearSize` = every byte after the 128-byte header, i.e. the
+/// mip payload plus the trailing colour-space byte.
+const NATIVE_DDS_FLAGS: u32 = 0xA100F;
+
+/// Rewrite a block-compressed DDS header to the native pitch convention, or
+/// `None` when it already has it. A header that holds the payload alone (one
+/// byte short) and lacks DDSD_PITCH loads in 0.26, but its streamer then reads
+/// the packed mip tail one byte early: the distant mips of 1024+ textures
+/// render as per-block colour noise (SoC mp_pool `wood_plank7/8`).
+pub(super) fn native_dds_header(bytes: &[u8]) -> Result<Option<Vec<u8>>> {
+    ensure!(bytes.len() > 129 && &bytes[..4] == b"DDS ", "not a DDS");
+    let read = |o: usize| u32::from_le_bytes(bytes[o..o + 4].try_into().unwrap());
+    if !matches!(&bytes[84..88], b"DXT1" | b"DXT3" | b"DXT5") {
+        return Ok(None);
     }
-    let positions = chunks.get(&0x58).context("missing vegetation positions")?;
-    let normals = chunks.get(&0x59).context("missing vegetation normals")?;
+    let expected = u32::try_from(bytes.len() - 128)?;
+    let (flags, linear) = (read(8), read(20));
+    if flags == NATIVE_DDS_FLAGS && linear == expected {
+        return Ok(None);
+    }
+    // Only the known off-by-one producer is repaired; anything else is a
+    // container this importer does not understand.
     ensure!(
-        positions.len() % 12 == 0 && positions.len() == normals.len(),
-        "vegetation position/normal count mismatch"
+        linear == expected || linear + 1 == expected,
+        "DDS pitch field {linear} matches neither the native {expected} nor the payload {}",
+        expected - 1
     );
-    for values in [positions, normals] {
-        ensure!(
-            values
-                .chunks_exact(4)
-                .all(|v| f32::from_le_bytes(v.try_into().unwrap()).is_finite()),
-            "nonfinite vegetation coordinates"
-        );
-    }
-    Ok(positions.len() / 12)
+    ensure!(
+        flags & !0x8 == NATIVE_DDS_FLAGS & !0x8,
+        "unexpected DDS header flags {flags:#x}"
+    );
+    let mut out = bytes.to_vec();
+    out[8..12].copy_from_slice(&NATIVE_DDS_FLAGS.to_le_bytes());
+    out[20..24].copy_from_slice(&expected.to_le_bytes());
+    Ok(Some(out))
 }
 
 /// 0.26 asks for an additional diffuse cube. Preserve the source probe's
@@ -1082,7 +1624,8 @@ pub(super) fn diffuse_probe(bytes: &[u8]) -> Result<Vec<u8>> {
         "probe cube length mismatch"
     );
     let mut result = bytes[..128].to_vec();
-    for (o, n) in [(12, 16), (16, 16), (20, (total - skip) * 6), (28, 3)] {
+    // dwPitchOrLinearSize counts the trailing colour-space byte (native).
+    for (o, n) in [(12, 16), (16, 16), (20, (total - skip) * 6 + 1), (28, 3)] {
         result[o..o + 4].copy_from_slice(&(n as u32).to_le_bytes());
     }
     for face in 0..6 {
@@ -1158,6 +1701,223 @@ fn rms_from_pcm(pcm: &[u8]) -> Result<Vec<u8>> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// One converted static vertex chunk (stride 28) plus an index chunk.
+    fn static_chunk(frames: &[([f32; 3], [f32; 3], [f32; 3])]) -> Vec<u8> {
+        let mut bytes = Vec::new();
+        bytes.extend(3u32.to_le_bytes());
+        bytes.extend(u32::try_from(4 + frames.len() * 28).unwrap().to_le_bytes());
+        bytes.extend(u32::try_from(frames.len()).unwrap().to_le_bytes());
+        for (i, (n, t, b)) in frames.iter().enumerate() {
+            for p in [i as f32, 1.5, -2.25] {
+                bytes.extend(p.to_le_bytes());
+            }
+            bytes.extend(pack_basis(*n, 127));
+            bytes.extend(pack_basis(*t, 200));
+            bytes.extend(pack_basis(*b, 55));
+            bytes.extend(half(0.25).unwrap().to_le_bytes());
+            bytes.extend(half(-3.5).unwrap().to_le_bytes());
+        }
+        bytes.extend(4u32.to_le_bytes());
+        bytes.extend(10u32.to_le_bytes());
+        bytes.extend(3u32.to_le_bytes());
+        bytes.extend([0, 0, 1, 0, 2, 0]);
+        bytes
+    }
+
+    /// What 0.26's gbuffer_pass.ps does with a frame and a normal-map texel:
+    /// normalize(T*x + B*y + N*z).
+    fn shaded_normal(frame: [[f32; 3]; 3], texel: [f32; 3]) -> [f32; 3] {
+        let [n, t, b] = frame;
+        let v = [0, 1, 2].map(|i| t[i] * texel[0] + b[i] * texel[1] + n[i] * texel[2]);
+        let r = 1. / dot3(v, v).sqrt();
+        v.map(|c| c * r)
+    }
+
+    #[test]
+    fn a_colour_texture_as_gloss_map_is_matte_at_both_ends() {
+        let material = |gloss: &str| {
+            let table = |entries: Vec<(&str, ConfigValue)>| {
+                ConfigValue::Named(
+                    entries.into_iter().map(|(name, value)| NamedValue { name: name.into(), value }).collect(),
+                )
+            };
+            let effect = table(
+                [
+                    ("texture_diffuse", ConfigValue::String("ported/cs/bath/build_details".into())),
+                    ("texture_roughness", ConfigValue::String(gloss.into())),
+                    ("constant_roughness_min", ConfigValue::Float(0.3)),
+                    ("constant_roughness_max", ConfigValue::Integer(1)),
+                ]
+                .into_iter()
+                .map(|(name, value)| (name, table(vec![("value", value)])))
+                .collect(),
+            );
+            table(vec![("material", table(vec![("g_stage", table(vec![("effect", effect)]))]))])
+        };
+        let end = |root: &ConfigValue, name: &str| {
+            root.named("material").and_then(|m| m.named("g_stage")).and_then(|g| g.named("effect"))
+                .and_then(|e| e.named(name)).and_then(|c| c.named("value")).cloned()
+        };
+        let mut grass = material("ported/cs/bath/build_details");
+        assert!(matte_colour_gloss(&mut grass).unwrap());
+        assert_eq!(end(&grass, "constant_roughness_min"), Some(ConfigValue::Float(COLOUR_GLOSS)));
+        assert_eq!(end(&grass, "constant_roughness_max"), Some(ConfigValue::Float(COLOUR_GLOSS)));
+        // A gloss map of its own (an X-Ray specular map) is the material's.
+        let mut concrete = material("ported/v010b/tiled/concrete/concrete_01_spec");
+        assert!(!matte_colour_gloss(&mut concrete).unwrap());
+        assert_eq!(end(&concrete, "constant_roughness_max"), Some(ConfigValue::Integer(1)));
+        // Glass's map is its colour, but its gloss is the constant at both ends.
+        let mut glass = material("ported/cs/bath/build_details");
+        for end in ["constant_roughness_min", "constant_roughness_max"] {
+            crate::survarium_026::set_number(&mut glass, &format!("material.g_stage.effect.{end}.value"), 1.).unwrap();
+        }
+        assert!(!matte_colour_gloss(&mut glass).unwrap());
+        assert_eq!(end(&glass, "constant_roughness_min"), Some(ConfigValue::Float(1.)));
+    }
+
+    #[test]
+    fn degenerate_tangent_frames_are_rebuilt_and_keep_normal_alpha_and_handedness() {
+        let up = [0., 1., 0.];
+        let x = [1., 0., 0.];
+        let z = [0., 0., 1.];
+        let frames = [
+            (up, x, [0., 0., -1.]),   // good, right-handed (cross(N,T) = -Z)
+            (up, x, [0., 0., -1.]),   // good
+            (up, up, [0., 0., -1.]),  // tangent == normal
+            (up, [0., -1., 0.], z),   // tangent == -normal, binormal readable
+            (up, x, x),               // binormal == tangent
+            (up, [0.; 3], [0.; 3]),   // both quantised zero
+            (z, x, [0., 1., 0.]),     // good, other handedness, untouched
+        ];
+        let mut bytes = static_chunk(&frames);
+        let before = audit_static_vertices(&bytes).unwrap();
+        assert_eq!(before.degenerate_frame, 4);
+        // A quantised zero tangent decodes to (-1/255)*(1,1,1), not zero: a
+        // texel tilting along it shades as an arbitrary direction (here a
+        // normal pointing down), not as the tilted surface.
+        let v = &bytes[12 + 5 * 28..12 + 6 * 28];
+        assert!(shaded_normal(frame_of(v), [1., 0., 0.])[1] < 0.);
+        let original = bytes.clone();
+        assert_eq!(repair_tangent_frames(&mut bytes).unwrap(), 4);
+        assert!(audit_static_vertices(&bytes).unwrap().is_clean());
+        for (i, (a, b)) in original[12..12 + 7 * 28]
+            .chunks_exact(28)
+            .zip(bytes[12..12 + 7 * 28].chunks_exact(28))
+            .enumerate()
+        {
+            // Position, normal, alphas and UVs are untouched.
+            assert_eq!(a[..16], b[..16], "vertex {i}");
+            assert_eq!((a[19], a[23]), (b[19], b[23]), "vertex {i}");
+            assert_eq!(a[24..], b[24..], "vertex {i}");
+            if !degenerate_frame(frame_of(a)) {
+                assert_eq!(a, b, "good vertex {i} rewritten");
+            }
+            let frame = frame_of(b);
+            let [n, t, bn] = frame;
+            // The majority (right-handed here) sign, or the vertex's own.
+            assert!(dot3(cross3(n, t), bn).abs() > 0.9, "vertex {i} frame not orthonormal");
+            for texel in [[0., 0., 1.], [1., 0., 0.], [0., 1., 0.], [0.7, -0.7, 0.1], [-0.6, 0.3, 0.74]] {
+                assert!(shaded_normal(frame, texel).iter().all(|c| c.is_finite()), "vertex {i} {texel:?}");
+            }
+        }
+        // Handedness: vertex 3 keeps no readable sign of its own (its tangent
+        // is the normal) and takes the model's majority (dot(cross(N,T),B) > 0
+        // for the good vertices).
+        let majority = dot3(cross3(up, x), [0., 0., -1.]).signum();
+        let [n, t, b] = frame_of(&bytes[12 + 2 * 28..12 + 3 * 28]);
+        assert_eq!(dot3(cross3(n, t), b).signum(), majority);
+        // Idempotent.
+        let again = bytes.clone();
+        assert_eq!(repair_tangent_frames(&mut bytes).unwrap(), 0);
+        assert_eq!(again, bytes);
+    }
+
+    #[test]
+    fn vertex_audit_finds_nonfinite_positions_and_uvs() {
+        let up = [0., 1., 0.];
+        let mut bytes = static_chunk(&[(up, [1., 0., 0.], [0., 0., -1.]); 3]);
+        assert!(audit_static_vertices(&bytes).unwrap().is_clean());
+        bytes[12 + 4..12 + 8].copy_from_slice(&f32::NAN.to_le_bytes());
+        bytes[12 + 28 + 24..12 + 28 + 26].copy_from_slice(&0x7c00u16.to_le_bytes());
+        let defects = audit_static_vertices(&bytes).unwrap();
+        assert_eq!((defects.nonfinite_position, defects.nonfinite_uv), (1, 1));
+        // A packed normal too short to normalise cannot be repaired.
+        let mut zero = static_chunk(&[([0.; 3], [1., 0., 0.], [0., 0., 1.])]);
+        assert!(repair_tangent_frames(&mut zero).is_err());
+    }
+
+    #[test]
+    fn nonfinite_config_values_and_nan_prone_environments_are_reported() {
+        let named = |fields: Vec<(&str, ConfigValue)>| {
+            ConfigValue::Named(
+                fields
+                    .into_iter()
+                    .map(|(name, value)| NamedValue { name: name.into(), value })
+                    .collect(),
+            )
+        };
+        let material = |roughness: f32, color: [f32; 4]| {
+            named(vec![(
+                "effect",
+                named(vec![
+                    ("constant_roughness", named(vec![("value", ConfigValue::Float(roughness))])),
+                    ("layers", ConfigValue::Indexed(vec![named(vec![("color", ConfigValue::Float4(color))])])),
+                ]),
+            )])
+        };
+        assert!(nonfinite_values(&material(0.1, [1.; 4])).is_empty());
+        assert_eq!(
+            nonfinite_values(&material(f32::NAN, [1., f32::INFINITY, 1., 1.])),
+            ["effect.constant_roughness.value", "effect.layers[0].color"]
+        );
+        let mut env = ConfigValue::Named(vec![]);
+        for (k, v) in [
+            ("use_height_based_ambient", ConfigValue::Boolean(true)),
+            ("height_based_ambient_low_limit", ConfigValue::Float(-41.6)),
+            ("height_based_ambient_high_limit", ConfigValue::Float(-36.6)),
+            ("height_based_ambient_power", ConfigValue::Float(0.1)),
+            ("mie_fog_sun_color_falloff", ConfigValue::Integer(1)),
+            ("mie_fog_far_distance", ConfigValue::Integer(200)),
+            ("rayleigh_fog_far_distance", ConfigValue::Integer(200)),
+        ] {
+            env.set_path(k, v).unwrap();
+        }
+        assert!(environment_hazards(&env).is_empty());
+        for (k, v) in [
+            ("height_based_ambient_high_limit", ConfigValue::Float(-41.6)),
+            ("height_based_ambient_power", ConfigValue::Integer(0)),
+            ("mie_fog_sun_color_falloff", ConfigValue::Float(0.)),
+            ("rayleigh_fog_far_distance", ConfigValue::Integer(0)),
+        ] {
+            let mut bad = env.clone();
+            bad.set_path(k, v).unwrap();
+            assert_eq!(environment_hazards(&bad).len(), 1, "{k}");
+        }
+        // Height ambient off: its band is unused.
+        let mut off = env.clone();
+        off.set_path("use_height_based_ambient", ConfigValue::Boolean(false)).unwrap();
+        off.set_path("height_based_ambient_power", ConfigValue::Integer(0)).unwrap();
+        assert!(environment_hazards(&off).is_empty());
+    }
+
+    #[test]
+    fn dds_headers_get_the_native_pitch_field() {
+        let mut dds = vec![0u8; 128 + 8 + 1];
+        dds[..4].copy_from_slice(b"DDS ");
+        dds[4..8].copy_from_slice(&124u32.to_le_bytes());
+        dds[84..88].copy_from_slice(b"DXT1");
+        // build-soc-map's original container: no DDSD_PITCH, payload only.
+        dds[8..12].copy_from_slice(&0xA1007u32.to_le_bytes());
+        dds[20..24].copy_from_slice(&8u32.to_le_bytes());
+        let fixed = native_dds_header(&dds).unwrap().unwrap();
+        assert_eq!(u32::from_le_bytes(fixed[8..12].try_into().unwrap()), 0xA100F);
+        assert_eq!(u32::from_le_bytes(fixed[20..24].try_into().unwrap()), 9);
+        assert_eq!(fixed[24..], dds[24..]);
+        assert!(native_dds_header(&fixed).unwrap().is_none());
+        dds[20..24].copy_from_slice(&100u32.to_le_bytes());
+        assert!(native_dds_header(&dds).is_err());
+    }
 
     #[test]
     fn chemical_duplicate_zone_is_repaired_once_and_guarded() {
@@ -1534,6 +2294,8 @@ mod tests {
             ),
             ("sky_clouds_color_multiplier", ConfigValue::Integer(3)),
             ("dof_near_blurriness_far", ConfigValue::Float(0.8)),
+            ("image_grain_scale", ConfigValue::Float(0.08)),
+            ("image_grain_update_frequency", ConfigValue::Integer(2)),
         ] {
             old.set_path(
                 name,
@@ -1544,7 +2306,19 @@ mod tests {
             )
             .unwrap();
         }
+        // The 0.26 template's look values, as the early weathers leave them.
+        let look = |env: &mut ConfigValue| {
+            for (key, value) in [
+                ("god_rays_intensity", ConfigValue::Float(1.)),
+                ("god_rays_attenuation", ConfigValue::Float(1.)),
+                ("lens_flares_multiplier", ConfigValue::Integer(2)),
+                ("ao_saturation", ConfigValue::Integer(2)),
+            ] {
+                env.set_path(key, value).unwrap();
+            }
+        };
         let mut dst = ConfigValue::Named(Vec::new());
+        look(&mut dst);
         dst.set_path("use_height_based_ambient", ConfigValue::Boolean(true))
             .unwrap();
         dst.set_path("sky_clouds_color", ConfigValue::Float4([1.; 4]))
@@ -1562,10 +2336,22 @@ mod tests {
         }
         transfer_environment(&mut dst, &old, Some(&sun), &mut Vec::new(), "test", super::EnvironmentLook::Source).unwrap();
         let mut legacy = ConfigValue::Named(Vec::new());
+        look(&mut legacy);
         legacy.set_path("rayleigh_fog_near_distance", ConfigValue::Float(35.)).unwrap();
         legacy.set_path("sky_clouds_color", ConfigValue::Float4([1.; 4])).unwrap();
         transfer_environment(&mut legacy, &old, Some(&sun), &mut Vec::new(), "test", super::EnvironmentLook::Legacy010bAtmosphere).unwrap();
         assert_eq!(legacy.named("rayleigh_fog_near_distance"), Some(&ConfigValue::Float(35.)));
+        // The source's grain (0.08 at 2) is drawn four times a stock day
+        // map's in 0.26: every early port has the stock day grain, and the
+        // early look's sun and occlusion (an integer stays one when whole).
+        for env in [&dst, &legacy] {
+            assert_eq!(env.named("image_grain_intensity"), Some(&ConfigValue::Float(0.02)));
+            assert_eq!(env.named("image_grain_update_frequency"), Some(&ConfigValue::Integer(1)));
+            assert_eq!(env.named("god_rays_intensity"), Some(&ConfigValue::Float(0.2)));
+            assert_eq!(env.named("god_rays_attenuation"), Some(&ConfigValue::Float(3.)));
+            assert_eq!(env.named("lens_flares_multiplier"), Some(&ConfigValue::Float(0.7)));
+            assert_eq!(env.named("ao_saturation"), Some(&ConfigValue::Integer(1)));
+        }
         // Bug fixes are not part of the look.
         assert_eq!(legacy.named("height_based_ambient_high_color"), dst.named("height_based_ambient_high_color"));
         let az = number(dst.named("sun_position_azimut").unwrap())
@@ -1672,7 +2458,7 @@ mod tests {
                 value: ConfigValue::Integer(0),
             },
         ]);
-        transfer_probe(&mut probe, "rain", SourceBuild::V010b).unwrap();
+        transfer_probe(&mut probe, "rain_2", SourceBuild::V010b).unwrap();
         let width = number(probe.named("probe_side_width").unwrap()).unwrap();
         // Observed 0.26 upload: outer = 0.98*radius, inner = radius-width-0.05.
         let outer = 294.;
@@ -1689,7 +2475,7 @@ mod tests {
         probe
             .set_path("probe_side_width", ConfigValue::Float(0.5))
             .unwrap();
-        transfer_probe(&mut probe, "day", SourceBuild::V011e).unwrap();
+        transfer_probe(&mut probe, "day_2", SourceBuild::V011e).unwrap();
         assert_eq!(
             probe.named("probe_side_width"),
             Some(&ConfigValue::Float(0.5))
@@ -1998,26 +2784,6 @@ mod tests {
             relocate_path("projects/level_03_evn/vegetation/a.veg", SourceBuild::V010b),
             "projects/v010b_level_03_evn/vegetation/a.veg"
         );
-    }
-
-    #[test]
-    fn vegetation_keeps_authored_positions_and_rejects_truncation() {
-        let mut bytes = Vec::new();
-        for (id, values) in [
-            (0x4du32, vec![]),
-            (0x58, vec![12f32, 2., -9.]),
-            (0x59, vec![0., 1., 0.]),
-        ] {
-            bytes.extend(id.to_le_bytes());
-            bytes.extend(((values.len() * 4) as u32).to_le_bytes());
-            for v in values {
-                bytes.extend(v.to_le_bytes());
-            }
-        }
-        assert_eq!(vegetation_instances(&bytes).unwrap(), 1);
-        assert!(vegetation_instances(&bytes[..bytes.len() - 1]).is_err());
-        bytes[12..16].copy_from_slice(&0u32.to_le_bytes());
-        assert!(vegetation_instances(&bytes).is_err());
     }
 
     #[test]

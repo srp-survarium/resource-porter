@@ -6119,7 +6119,7 @@ pub fn build(
             plain_surfaces(&mut c);
             bytes = BinaryConfig { root: c }.to_bytes()?;
         } else if path.ends_with(".veg") {
-            vegetation_instances.insert(path.clone(), super::early::vegetation_instances(&bytes).with_context(|| format!("checking {path}"))?);
+            vegetation_instances.insert(path.clone(), super::grass::instances(&bytes).with_context(|| format!("checking {path}"))?);
         } else if path.starts_with("textures/color_grading/") && path.ends_with(".dds") {
             // A colour grading table: a 16x16x16 RGBA8 volume, laid out as
             // 0.26's own (color_grading/l_03d), so it ships as it is.

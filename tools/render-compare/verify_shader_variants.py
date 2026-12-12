@@ -97,7 +97,10 @@ def main():
         # "0.11e-884" -> v011e, "0.69d0" -> v069d (the namespace drops the patch digit).
         build = 'v'+re.sub(r'(?<=[a-z])0$', '', m['donor_build'].split('-')[0].replace('.', ''))
         for name, template in m['converted_materials'].items():
-            stand_in[f'material_instances/ported/{build}/{name}.material'] = f'material_instances/{template}.material'
+            if name.startswith('material_instances/'):
+                stand_in[name.replace('material_instances/', f'material_instances/ported/{build}/', 1)] = template
+            else:
+                stand_in[f'material_instances/ported/{build}/{name}.material'] = f'material_instances/{template}.material'
     report_templates = {'proven_by_template': 0, 'mesh_type_mismatch': []}
     families = {}
     for path in candidate_paths:

@@ -15,12 +15,21 @@ use std::{
     path::{Path, PathBuf},
 };
 
+mod cuts;
 mod early;
 pub mod later;
 pub mod lighting;
 mod shared_textures;
 pub mod surface;
 pub mod tone;
+mod skylight;
+mod campfire;
+mod grade;
+mod grass;
+pub use campfire::Campfires;
+pub use grade::Grade;
+pub use cuts::Cut;
+pub use skylight::SkylightProbe;
 pub use early::{collector_visual, repair_chemical_collector_zone};
 
 const DICTIONARY: &str = "gameplay/db_static_dictionaries";
@@ -140,6 +149,37 @@ pub struct Manifest {
     /// Reviewed exceptions kept over a material's native or constant finish.
     #[serde(default)]
     pub finish_exceptions: BTreeMap<String, crate::material_finish::FinishException>,
+    /// Rebuild static tangent frames 0.26's g-buffer cannot use (a vector too
+    /// short to normalise, or two of the three parallel), and refuse emitted
+    /// geometry, material constants or environment values that are
+    /// non-finite or that a 0.26 shader would turn into NaN. Converted
+    /// X-Ray maps carry such frames from their source tangent bake.
+    #[serde(default)]
+    pub strict_finite: bool,
+    /// Deterministic colour grades of donor DXT textures (donor path ->
+    /// saturation/contrast), for source textures far more contrasty than
+    /// their surroundings once 0.26 lights them.
+    #[serde(default)]
+    pub texture_grades: BTreeMap<String, Grade>,
+}
+
+/// Set the number at a dotted path that holds one: a whole value keeps an
+/// integer an integer, any other value makes it a float (0.26 reads either
+/// for a number; a fraction is never cut to an integer).
+pub(crate) fn set_number(root: &mut ConfigValue, path: &str, value: f32) -> Result<()> {
+    ensure!(value.is_finite(), "{path}: {value} is not a finite number");
+    let current = path
+        .split('.')
+        .try_fold(&*root, |v, part| v.named(part))
+        .with_context(|| format!("{path}: no such value"))?;
+    let new = match current {
+        ConfigValue::Integer(_) if value.fract() == 0. && value.abs() < 2f32.powi(31) => {
+            ConfigValue::Integer(value as i32)
+        }
+        ConfigValue::Integer(_) | ConfigValue::Float(_) => ConfigValue::Float(value),
+        _ => bail!("{path} is not a number"),
+    };
+    root.set_path(path, new)
 }
 
 #[derive(Clone, Deserialize, Serialize)]
@@ -197,6 +237,8 @@ pub struct ServerProjectFallback {
 #[serde(deny_unknown_fields)]
 pub struct Map {
     pub id: u16,
+    /// Native level whose `{weather}_{mode}` project supplies the object
+    /// schemas, environment template and game-mode options.
     pub level: String,
     pub weather: String,
     /// Look-defining environment choices for early donors. Bug fixes apply
@@ -207,6 +249,88 @@ pub struct Map {
     /// (object_sound) that the early scene lacks. 0.11e Chemical has one.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub native_ambient_fill: bool,
+    /// Native game mode suffix: 2 (battery collectors, the default) or 4
+    /// (team deathmatch, `{level}_{weather}_4.options`). 0.26g has no
+    /// free-for-all mode; mode 3 is the charger variant of mode 2.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub mode: Option<u8>,
+    /// Donor project directory under `projects/` when the map is not the
+    /// retail `{level}{weather}` scene, e.g. a Shadow of Chernobyl map
+    /// converted into 0.10b (`soc_mp_pool`). `level` then only selects the
+    /// native template.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub donor_project: Option<String>,
+    /// Deathmatch spawns. Every source gameplay group is replaced by these
+    /// points, each registered for both teams.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub deathmatch: Option<Deathmatch>,
+    /// Invisible walker-only ramps standing in for ladders: 0.26g has no
+    /// ladder gameplay.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub walker_ramps: Vec<WalkerRamp>,
+    /// Invisible walker-only boxes: lids over ladder pits and shafts, or
+    /// blockers in front of ladders that lead nowhere reachable.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub walker_boxes: Vec<WalkerBox>,
+    /// Native 0.26g props placed with their render visual, collision and
+    /// walker collision (e.g. crates stacked as steps up to a plank).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub props: Vec<Prop>,
+    /// Boxes cut out of the converted map's static render surfaces and
+    /// collision (e.g. a ceiling hatch widened for a plank route).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub cuts: Vec<Cut>,
+    /// Keep 0.26's height-based ambient. Early maps turn it off so the
+    /// encoded-probe decode runs; a scene without environment probes (a
+    /// converted X-Ray map) has no probe light to decode, and its source
+    /// skylight is what height-based ambient replaced.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub height_ambient: bool,
+    /// Add a map-wide environment probe holding the source 0.10b skylight
+    /// (see `skylight`). For converted maps without probes, whose 0.26
+    /// ambient is otherwise zero.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub skylight_probe: Option<SkylightProbe>,
+    /// X-Ray campfires replaced by native 0.26 bonfires (see `campfire`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub campfires: Option<Campfires>,
+    /// The map's own HUD minimap key, written as the project's
+    /// `project_name` (the key hud.swf's Minimap.setProps looks up). Only for
+    /// a converted `donor_project` map whose minimap
+    /// tools/playable-map-pack/hud_minimaps.py adds to hud.swf; without it
+    /// the map shows its template level's minimap.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub hud_key: Option<String>,
+    /// Display name. Registered as `st_<hud_key>_name` in every
+    /// localization table and used as the mode's `ui.map_name`; without it
+    /// the map shows its template level's name. Requires `hud_key`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub map_name: Option<String>,
+    /// The map's own loading screen, a source image under the repository
+    /// root that tools/playable-map-pack/lobby_loading.py adds to
+    /// lobby_menu.swf. The mode's `ui.loading_screen_id` becomes
+    /// `NATIVE_LOADING_SCREENS + k`, k counting the maps with a loading image
+    /// in manifest order (the tool assigns the same ids). Requires `hud_key`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub loading_image: Option<String>,
+    /// The mode's `ui.loading_screen_id`, set outright: the id of a loading
+    /// image the target's own lobby movie already holds (skhid builds
+    /// lobby_menu from source). Takes the place of `loading_image`'s count.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub loading_screen_id: Option<i32>,
+    /// The mode's `match_making_params.map_id`: the level number the lobby
+    /// and the match maker group maps by (the template's otherwise, which
+    /// would show the map as its template level).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub level_number: Option<u8>,
+    /// `map_name` in other languages, by localization table
+    /// (`russian`, `ukrainian`, ...); the rest take `map_name`.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub map_names: BTreeMap<String, String>,
+    /// Ammo stashes: the native mode project's resupply zone of that team
+    /// (zone, its collision geometry, ammo decal and container) moved here.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub resupply: Vec<Resupply>,
     /// Take the lighting objects (environment probes, ambient lights, lights)
     /// from the native 0.26 project of the same level and weather instead of
     /// the donor's. For levels that 0.26 itself ships, whose probes were
@@ -289,6 +413,167 @@ impl MapName {
     }
 }
 
+#[derive(Clone, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct Resupply {
+    /// 0 or 1, as the respawn points' `team`.
+    pub team: u8,
+    /// The container's base on the floor, map coordinates.
+    pub position: [f32; 3],
+    /// Why here (the planner's reason), kept in the notes.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reason: Option<String>,
+}
+
+#[derive(Clone, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct Deathmatch {
+    /// Where the points come from, e.g. the source `level.game` records.
+    pub source: String,
+    /// `[x, y, z, yaw]` in the map's coordinates, feet on the floor.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub respawns: Vec<[f32; 4]>,
+    /// Per-team points instead (team 0, team 1): each registered for its
+    /// team only. Either this or `respawns`.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub teams: Vec<Vec<[f32; 4]>>,
+    /// Points dropped after review, with the reason.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub dropped: BTreeMap<String, String>,
+    /// Points moved after review (source position -> reason).
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub adjusted: BTreeMap<String, String>,
+}
+
+#[derive(Clone, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct WalkerRamp {
+    pub name: String,
+    /// Centre of the ramp's lower end, on the lower floor.
+    pub from: [f32; 3],
+    /// Centre of the ramp's upper end, on the upper floor.
+    pub to: [f32; 3],
+    pub width: f32,
+    pub reason: String,
+    /// Lay visible native wooden planks on the ramp (the walker slab stays
+    /// the collision; the planks are render-only props on its top face).
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub planks: bool,
+}
+
+#[derive(Clone, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct WalkerBox {
+    pub name: String,
+    pub centre: [f32; 3],
+    /// Half extents along the box's own axes (x, y up, z) before `yaw`.
+    pub half: [f32; 3],
+    #[serde(default)]
+    pub yaw: f32,
+    /// Cover the top face with planks running along the box's x axis.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub planks: bool,
+    pub reason: String,
+}
+
+#[derive(Clone, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct Prop {
+    pub name: String,
+    /// Native model under `models/`, e.g. `props/box/woodbox`.
+    pub model: String,
+    pub position: [f32; 3],
+    #[serde(default)]
+    pub yaw: f32,
+    /// Full Euler rotation (the collision-primitive convention) for a tilted
+    /// prop, e.g. a broken slab hanging from a rim; replaces `yaw`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub rotation: Option<[f32; 3]>,
+    pub reason: String,
+}
+
+impl Prop {
+    fn euler(&self) -> [f32; 3] {
+        self.rotation.unwrap_or([0.0, self.yaw, 0.0])
+    }
+}
+
+/// Native 0.26 board laid as a plank: 0.28 m wide, 2 m long along +y from
+/// its origin, 2.6 cm thick (props/cover/plywood_04).
+pub const PLANK_MODEL: &str = "props/cover/plywood_04";
+const PLANK_LENGTH: f32 = 2.0;
+const PLANK_PITCH: f32 = 0.3;
+const PLANK_HALF_THICKNESS: f32 = 0.013;
+
+/// Euler angles whose `primitive_rotation` has these rows (local axes).
+pub fn euler_from_rows(r: [[f32; 3]; 3]) -> [f32; 3] {
+    [
+        (-r[1][2]).atan2(r[2][2]),
+        r[0][2].clamp(-1.0, 1.0).asin(),
+        (-r[0][1]).atan2(r[0][0]),
+    ]
+}
+
+fn cross(a: [f32; 3], b: [f32; 3]) -> [f32; 3] {
+    [a[1] * b[2] - a[2] * b[1], a[2] * b[0] - a[0] * b[2], a[0] * b[1] - a[1] * b[0]]
+}
+
+fn unit_hash(seed: &str, index: usize, salt: u32) -> f32 {
+    let mut h: u32 = 0x811c_9dc5 ^ salt;
+    for b in seed.bytes().chain((index as u32).to_le_bytes()) {
+        h = (h ^ u32::from(b)).wrapping_mul(0x0100_0193);
+    }
+    h ^= h >> 15;
+    (h & 0xffff) as f32 / 65535.0
+}
+
+/// Plank transforms (position, rotation, scale) covering a strip that starts
+/// at `start` and runs `length` along `dir` on a surface with normal
+/// `normal`, `lanes` planks side by side, each slightly uneven.
+pub fn plank_strip(
+    name: &str,
+    start: [f32; 3],
+    dir: [f32; 3],
+    normal: [f32; 3],
+    length: f32,
+    lanes: usize,
+) -> Vec<([f32; 3], [f32; 3], [f32; 3])> {
+    let pieces = if length <= PLANK_LENGTH {
+        1
+    } else {
+        ((length - 0.1) / (PLANK_LENGTH - 0.1)).ceil() as usize
+    };
+    let stretch = if pieces == 1 { length / PLANK_LENGTH } else { 1.0 };
+    let step = if pieces > 1 { (length - PLANK_LENGTH) / (pieces - 1) as f32 } else { 0.0 };
+    let mut out = Vec::new();
+    for lane in 0..lanes {
+        for piece in 0..pieces {
+            let index = lane * pieces + piece;
+            let turn = (unit_hash(name, index, 1) - 0.5) * 0.05; // about +-1.4 degrees
+            let lateral = (lane as f32 - (lanes as f32 - 1.0) * 0.5) * PLANK_PITCH
+                + (unit_hash(name, index, 2) - 0.5) * 0.03;
+            let lift = PLANK_HALF_THICKNESS + unit_hash(name, index, 3) * 0.008
+                + if piece % 2 == 1 { 2.0 * PLANK_HALF_THICKNESS } else { 0.0 };
+            let along = piece as f32 * step + (unit_hash(name, index, 4) - 0.5) * 0.06;
+            let side = cross(dir, normal);
+            let (s, c) = turn.sin_cos();
+            let u: [f32; 3] = std::array::from_fn(|i| dir[i] * c + side[i] * s);
+            let a = cross(u, normal);
+            let origin = std::array::from_fn(|i| {
+                start[i] + dir[i] * along.max(0.0) + side[i] * lateral + normal[i] * lift
+            });
+            out.push((origin, euler_from_rows([a, u, normal]), [1.0, stretch, 1.0]));
+        }
+    }
+    out
+}
+
+/// Steepest walker ramp accepted.
+pub const MAX_RAMP_DEGREES: f32 = 40.0;
+/// Ramp slab half thickness, and how far each end runs past its landing.
+const RAMP_HALF_THICKNESS: f32 = 0.1;
+const RAMP_OVERLAP: f32 = 0.3;
+
 /// Named environment looks. `source` follows the donor; the legacy look
 /// reproduces the earlier 0.10b-atmosphere candidate (snapshot
 /// survarium-look-variants/2026-10-15-legacy-010b-atmosphere): Rayleigh haze
@@ -308,7 +593,13 @@ impl EnvironmentLook {
 }
 
 impl Map {
+    fn mode_number(&self) -> u8 {
+        self.mode.unwrap_or(2)
+    }
     fn donor_project(&self, source: SourceBuild) -> String {
+        if let Some(project) = &self.donor_project {
+            return format!("projects/{project}/client_project");
+        }
         if source.early() {
             let suffix = match self.weather.as_str() {
                 "day" => "",
@@ -322,10 +613,15 @@ impl Map {
         }
     }
     fn target_project(&self) -> String {
-        format!("projects/{}/{}_2/client_project", self.level, self.weather)
+        format!(
+            "projects/{}/{}_{}/client_project",
+            self.level,
+            self.weather,
+            self.mode_number()
+        )
     }
     fn project_name(&self, source: SourceBuild) -> String {
-        let root = if source.early() {
+        let root = if source.early() || self.donor_project.is_some() {
             self.donor_project(source)
                 .trim_start_matches("projects/")
                 .trim_end_matches("/client_project")
@@ -333,22 +629,111 @@ impl Map {
         } else {
             self.level.clone()
         };
-        format!("{}_{root}/{}_2", source.prefix(), self.weather)
+        format!(
+            "{}_{root}/{}_{}",
+            source.prefix(),
+            self.weather,
+            self.mode_number()
+        )
     }
     fn output_project(&self, source: SourceBuild) -> String {
         format!("projects/{}/client_project", self.project_name(source))
     }
     fn mode(&self) -> String {
         format!(
-            "{}_{}_2.options",
+            "{}_{}_{}.options",
             self.level,
             if self.weather == "evening" {
                 "evn"
             } else {
                 &self.weather
-            }
+            },
+            self.mode_number()
         )
     }
+    /// The project_name the HUD minimap lookup uses.
+    pub(crate) fn hud_key(&self) -> &str {
+        self.hud_key.as_deref().unwrap_or(&self.level)
+    }
+    /// The localization id of `map_name`.
+    fn map_name_id(&self) -> Option<String> {
+        self.map_name.as_ref().map(|_| format!("st_{}_name", self.hud_key()))
+    }
+    /// The project variant key environment probes are looked up by.
+    fn variant(&self) -> String {
+        format!("{}_{}", self.weather, self.mode_number())
+    }
+    /// The model holding this map's ladder ramps, relocated like donor models.
+    fn ramp_model(&self, source: SourceBuild) -> String {
+        let project = self
+            .donor_project(source)
+            .trim_start_matches("projects/")
+            .trim_end_matches("/client_project")
+            .replace('/', "_");
+        format!("models/ported/{}/srp/{project}_ramps.model", source.prefix())
+    }
+}
+
+/// Euler angles (the collision-primitive convention: rows of
+/// `rotation(a)` are the local axes in world space) and half extents of the
+/// slab whose top face runs from `from` to `to`, plus its centre.
+pub fn ramp_box(ramp: &WalkerRamp) -> Result<([f32; 3], [f32; 3], [f32; 3])> {
+    let d: [f32; 3] = std::array::from_fn(|i| ramp.to[i] - ramp.from[i]);
+    let length = (d[0] * d[0] + d[1] * d[1] + d[2] * d[2]).sqrt();
+    let run = (d[0] * d[0] + d[2] * d[2]).sqrt();
+    ensure!(
+        ramp.from.iter().chain(&ramp.to).all(|v| v.is_finite()) && run > 0.5 && d[1] > 0.0,
+        "ramp {} must rise over at least 0.5 m of run",
+        ramp.name
+    );
+    ensure!(
+        ramp.width.is_finite() && (0.4..=4.0).contains(&ramp.width),
+        "ramp {} width must be 0.4-4 m",
+        ramp.name
+    );
+    let slope = d[1].atan2(run).to_degrees();
+    ensure!(
+        slope <= MAX_RAMP_DEGREES,
+        "ramp {} rises {slope:.1} degrees; at most {MAX_RAMP_DEGREES}",
+        ramp.name
+    );
+    let u = d.map(|v| v / length);
+    // Local x runs up the ramp, local y is the slab normal (world up made
+    // perpendicular to x), local z = x cross y is the level width axis.
+    let up = [-u[0] * u[1], 1.0 - u[1] * u[1], -u[2] * u[1]];
+    let n = (up[0] * up[0] + up[1] * up[1] + up[2] * up[2]).sqrt();
+    let normal = up.map(|v| v / n);
+    let width = [
+        u[1] * normal[2] - u[2] * normal[1],
+        u[2] * normal[0] - u[0] * normal[2],
+        u[0] * normal[1] - u[1] * normal[0],
+    ];
+    // Rows of rotation(a): r00 = cy*cz, r01 = -cy*sz, r02 = sy,
+    // r12 = -sx*cy, r22 = cx*cy.
+    let ry = u[2].clamp(-1.0, 1.0).asin();
+    let rz = (-u[1]).atan2(u[0]);
+    let rx = (-normal[2]).atan2(width[2]);
+    let centre = std::array::from_fn(|i| {
+        (ramp.from[i] + ramp.to[i]) * 0.5 - normal[i] * RAMP_HALF_THICKNESS
+    });
+    let half = [
+        length * 0.5 + RAMP_OVERLAP,
+        RAMP_HALF_THICKNESS,
+        ramp.width * 0.5,
+    ];
+    Ok(([rx, ry, rz], half, centre))
+}
+
+/// The collision-primitive rotation convention (rows are local axes).
+pub fn primitive_rotation(a: [f32; 3]) -> [[f32; 3]; 3] {
+    let (sx, cx) = a[0].sin_cos();
+    let (sy, cy) = a[1].sin_cos();
+    let (sz, cz) = a[2].sin_cos();
+    [
+        [cy * cz, -cy * sz, sy],
+        [sy * sx * cz + cx * sz, -sx * sy * sz + cx * cz, -sx * cy],
+        [-cx * sy * cz + sx * sz, cx * sy * sz + sx * cz, cx * cy],
+    ]
 }
 
 #[derive(Serialize)]
@@ -407,6 +792,51 @@ pub fn check_hash(path: &Path, expected: &str) -> Result<()> {
         path.display()
     );
     Ok(())
+}
+
+/// An early donor's static surface in the 0.26 layout (`early::geometry`),
+/// its broken tangent frames rebuilt and its wall overlays lifted.
+fn early_surface(
+    path: &str,
+    mut bytes: Vec<u8>,
+    m: &Manifest,
+    donor: &mut ResourceDb,
+    overlay_lods: &mut BTreeMap<String, BTreeMap<String, f32>>,
+    notes: &mut Vec<String>,
+) -> Result<Vec<u8>> {
+    bytes = early::geometry(&bytes, m.wrapped_uv_surfaces.contains(path))
+        .with_context(|| format!("converting early geometry {path}"))?;
+    if m.wrapped_uv_surfaces.contains(path) {
+        notes.push(format!("{path}: integer UV island offsets removed before half packing; repeating material sampling preserved"));
+    }
+    if m.strict_finite {
+        let repaired = early::repair_tangent_frames(&mut bytes)
+            .with_context(|| format!("repairing tangent frames of {path}"))?;
+        if repaired > 0 {
+            notes.push(format!("{path}: {repaired} degenerate tangent frames rebuilt orthonormal around the kept normal (a parallel or zero-length tangent/binormal can normalise to NaN in the 0.26 g-buffer)"));
+        }
+    }
+    if let Some((model, surface)) = path
+        .strip_suffix("/converted_model")
+        .and_then(|p| p.split_once(".model/render/"))
+    {
+        if !overlay_lods.contains_key(model) {
+            let settings = format!("{model}.model/settings");
+            let surfaces = if donor.is_file(&settings) {
+                early::wall_overlay_lifts(&cfg(donor, &settings)?)
+                    .with_context(|| format!("reading LOD surfaces of {settings}"))?
+            } else {
+                BTreeMap::new()
+            };
+            overlay_lods.insert(model.to_owned(), surfaces);
+        }
+        if let Some(&lift) = overlay_lods[model].get(surface) {
+            let vertices = early::lift_along_normals(&mut bytes, lift)
+                .with_context(|| format!("lifting wall overlay {path}"))?;
+            notes.push(format!("{path}: wall-overlay surface lifted {lift} m along its normals ({vertices} vertices; the authored moss sits up to 1.2 cm (LOD0) / 8.2 cm (LOD1) inside the wall and flickers in 0.26)"));
+        }
+    }
+    Ok(bytes)
 }
 
 fn cfg(db: &mut ResourceDb, path: &str) -> Result<ConfigValue> {
@@ -927,8 +1357,8 @@ fn adapt_project(
     // falls back to level_09 for unknown names. Keep the authored key while
     // output_project()/mode.map_name relocate the actual project resources.
     ensure!(
-        string(&donor, "project_name") == Some(map.level.as_str()),
-        "source project has no matching retail HUD minimap key"
+        string(&donor, "project_name") == Some(map.hud_key()),
+        "source project has no matching HUD minimap key"
     );
     if let Some(ConfigValue::Indexed(visuals)) = donor.named_mut("render_visuals") {
         for visual in visuals {
@@ -946,7 +1376,11 @@ fn adapt_project(
     }
     validate_anomalies(&donor)?;
     apply_environment_overrides(&mut donor, &map.environment_overrides)?;
-    validate_gameplay(&donor)?;
+    if map.mode_number() == 4 {
+        validate_deathmatch(&donor)?;
+    } else {
+        validate_gameplay(&donor)?;
+    }
     Ok(donor)
 }
 
@@ -1177,6 +1611,86 @@ fn original_scattering_profile(
     })
 }
 
+/// Team deathmatch: respawns for both teams and no battery objectives.
+/// lobby_menu.swf's native loading images (LobbyMenu._load_images, ids
+/// 0-25; the engine passes `ui.loading_screen_id` to set_loading_level).
+pub const NATIVE_LOADING_SCREENS: i32 = 26;
+
+/// The loading screen id of a map with its own loading image.
+pub fn loading_screen_id(maps: &[Map], id: u16) -> Option<i32> {
+    let mut next = NATIVE_LOADING_SCREENS;
+    for map in maps.iter().filter(|m| m.loading_image.is_some()) {
+        if map.id == id {
+            return Some(next);
+        }
+        next += 1;
+    }
+    None
+}
+
+/// HUD minimap keys hud.swf already knows (survarium.controls.Minimap).
+pub const NATIVE_HUD_KEYS: &[&str] = &[
+    "default", "level_01", "level_02", "level_03", "level_03_evn", "level_03_rain", "level_04",
+    "level_05", "level_06", "level_07", "level_08", "level_09", "test",
+];
+
+/// Add `strings.<id> = name` entries; an id the table already has is an
+/// error rather than an overwrite.
+pub fn add_map_names(table: &mut ConfigValue, names: &[(String, String)]) -> Result<()> {
+    let Some(ConfigValue::Named(strings)) = table.named_mut("strings") else {
+        bail!("localization table has no strings");
+    };
+    for (id, name) in names {
+        ensure!(
+            strings.iter().all(|s| s.name != *id),
+            "localization already defines {id}"
+        );
+        strings.push(NamedValue {
+            name: id.clone(),
+            value: ConfigValue::String(name.clone()),
+        });
+    }
+    Ok(())
+}
+
+fn validate_deathmatch(project: &ConfigValue) -> Result<()> {
+    let groups = project
+        .named("server_objects")
+        .context("missing server objects")?;
+    for group in ["victory_items_containers", "victory_item_spawners"] {
+        if let Some(items) = groups.named(group) {
+            ensure!(array(items)?.is_empty(), "deathmatch must not keep {group}");
+        }
+    }
+    let objects = array(
+        project
+            .named("client_objects")
+            .context("missing client objects")?,
+    )?;
+    ensure!(
+        !objects
+            .iter()
+            .any(|o| string(o, "game_object_type") == Some("victory_items_container")),
+        "deathmatch must not keep collectors"
+    );
+    let teams: BTreeSet<i32> = array(
+        groups
+            .named("respawn_points")
+            .context("deathmatch has no respawn points")?,
+    )?
+    .iter()
+    .filter_map(|p| match p.named("team") {
+        Some(ConfigValue::Integer(team)) => Some(*team),
+        _ => None,
+    })
+    .collect();
+    ensure!(
+        teams == BTreeSet::from([0, 1]),
+        "deathmatch respawns must cover teams 0 and 1"
+    );
+    Ok(())
+}
+
 /// All authored interaction-zone references must still resolve after upgrading.
 fn validate_gameplay(project: &ConfigValue) -> Result<()> {
     let objects = array(
@@ -1236,6 +1750,204 @@ fn validate_gameplay(project: &ConfigValue) -> Result<()> {
         Ok(())
     }
     check(groups, &names)
+}
+
+/// Native walker-only box model the ladder ramps are cloned from: an
+/// invisible surface (empty material) and walker collision primitives.
+const RAMP_TEMPLATE: &str = "models/level/04/level_border.model";
+
+/// Write one walker-collision model holding every ramp of `map` as box
+/// primitives and instance it (walker mask only) in `project`.
+fn emit_walker_ramps(
+    map: &Map,
+    source: SourceBuild,
+    target: &mut ResourceDb,
+    project: &mut ConfigValue,
+    output: &Path,
+    files: &mut Vec<BuiltFile>,
+) -> Result<(usize, usize)> {
+    let model = map.ramp_model(source);
+    ensure!(
+        target.is_file(&format!("models/{PLANK_MODEL}.model/settings"))
+            || !(map.walker_ramps.iter().any(|r| r.planks) || map.walker_boxes.iter().any(|b| b.planks)),
+        "plank model {PLANK_MODEL} is missing from the target"
+    );
+    let mut planks: Vec<([f32; 3], [f32; 3], [f32; 3])> = Vec::new();
+    for path in [
+        "settings",
+        "render/export_properties",
+        "render/donotwalkhere_sg/export_properties",
+        "render/donotwalkhere_sg/converted_model",
+    ] {
+        let dest = format!("{model}/{path}");
+        ensure!(!target.contains(&dest), "ramp model overwrites native {dest}");
+        let bytes = target.read(&format!("{RAMP_TEMPLATE}/{path}"))?;
+        emit(output, &dest, &bytes, "0.26g-walker-box-template", files)?;
+    }
+    let mut primitives = cfg(target, &format!("{RAMP_TEMPLATE}/walker_collision/exported_primitives"))?;
+    let template = array(primitives.named("primitives").context("template primitives")?)?
+        .first()
+        .context("template has no primitive")?
+        .clone();
+    let mut boxes = Vec::new();
+    for (index, ramp) in map.walker_ramps.iter().enumerate() {
+        let (rotation, half, centre) = ramp_box(ramp)?;
+        let mut primitive = template.clone();
+        primitive.set_path("type", ConfigValue::Integer(1))?;
+        primitive.set_path("mtl", ConfigValue::Integer(0))?;
+        primitive.set_path("position", ConfigValue::Float3(centre))?;
+        primitive.set_path("rotation", ConfigValue::Float3(rotation))?;
+        primitive.set_path("scale", ConfigValue::Float3(half))?;
+        primitive.set_path(
+            "node_name",
+            ConfigValue::String(format!("|ladder_ramps|walker_col|{}_{index:02}", ramp.name)),
+        )?;
+        boxes.push(primitive);
+        if ramp.planks {
+            let r = primitive_rotation(rotation);
+            let length = (0..3).map(|i| (ramp.to[i] - ramp.from[i]).powi(2)).sum::<f32>().sqrt();
+            let lanes = ((ramp.width / PLANK_PITCH).round() as usize).max(2);
+            planks.extend(plank_strip(&ramp.name, ramp.from, r[0], r[1], length + 0.25, lanes));
+        }
+    }
+    for (index, block) in map.walker_boxes.iter().enumerate() {
+        ensure!(
+            block.centre.iter().chain(&block.half).all(|v| v.is_finite())
+                && block.half.iter().all(|v| *v > 0.0 && *v < 20.0)
+                && block.yaw.is_finite(),
+            "invalid walker box {}",
+            block.name
+        );
+        let mut primitive = template.clone();
+        primitive.set_path("type", ConfigValue::Integer(1))?;
+        primitive.set_path("mtl", ConfigValue::Integer(0))?;
+        primitive.set_path("position", ConfigValue::Float3(block.centre))?;
+        primitive.set_path("rotation", ConfigValue::Float3([0.0, block.yaw, 0.0]))?;
+        primitive.set_path("scale", ConfigValue::Float3(block.half))?;
+        primitive.set_path(
+            "node_name",
+            ConfigValue::String(format!("|ladder_ramps|walker_col|{}_{:02}", block.name, map.walker_ramps.len() + index)),
+        )?;
+        boxes.push(primitive);
+        if block.planks {
+            let r = primitive_rotation([0.0, block.yaw, 0.0]);
+            let top = [block.centre[0], block.centre[1] + block.half[1], block.centre[2]];
+            let start = std::array::from_fn(|i| top[i] - r[0][i] * (block.half[0] + 0.15));
+            let lanes = ((2.0 * block.half[2] / PLANK_PITCH).ceil() as usize).max(2);
+            planks.extend(plank_strip(&block.name, start, r[0], [0.0, 1.0, 0.0], 2.0 * block.half[0] + 0.3, lanes));
+        }
+    }
+    let count = boxes.len();
+    primitives.set_path("primitives", ConfigValue::Indexed(boxes))?;
+    emit(
+        output,
+        &format!("{model}/walker_collision/exported_primitives"),
+        &BinaryConfig { root: primitives }.to_bytes()?,
+        "srp-ladder-ramps",
+        files,
+    )?;
+    let ConfigValue::Indexed(collisions) = project
+        .named_mut("collision_objects")
+        .context("project has no collision_objects")?
+    else {
+        bail!("collision_objects is not indexed")
+    };
+    collisions.push(ConfigValue::Named(vec![
+        NamedValue { name: "rotation".into(), value: ConfigValue::Float3([0.0; 3]) },
+        NamedValue { name: "position".into(), value: ConfigValue::Float3([0.0; 3]) },
+        NamedValue { name: "cmask".into(), value: ConfigValue::Integer(4) },
+        NamedValue {
+            name: "lib_name".into(),
+            value: ConfigValue::String(format!("resources/{model}/walker_collision")),
+        },
+        NamedValue { name: "cgroup".into(), value: ConfigValue::Integer(2) },
+        NamedValue { name: "scale".into(), value: ConfigValue::Float3([1.0; 3]) },
+    ]));
+    if !planks.is_empty() {
+        let ConfigValue::Indexed(visuals) = project
+            .named_mut("render_visuals")
+            .context("project has no render_visuals")?
+        else {
+            bail!("render_visuals is not indexed")
+        };
+        let prototype = visuals.first().context("project has no render visual")?.clone();
+        for (position, rotation, scale) in &planks {
+            let mut visual = prototype.clone();
+            visual.set_path("position", ConfigValue::Float3(*position))?;
+            visual.set_path("rotation", ConfigValue::Float3(*rotation))?;
+            visual.set_path("scale", ConfigValue::Float3(*scale))?;
+            visual.set_path("lib_name", ConfigValue::String(PLANK_MODEL.into()))?;
+            visual.set_path("visual_name", ConfigValue::String(PLANK_MODEL.into()))?;
+            visuals.push(visual);
+        }
+    }
+    emit_props(&map.props, target, project)?;
+    Ok((count, planks.len()))
+}
+
+/// Place native props as the native projects do: one render visual plus a
+/// collision (cmask 16, cgroup 8) and a walker collision (cmask 4, cgroup 2)
+/// instance of the model's own primitives.
+fn emit_props(props: &[Prop], target: &mut ResourceDb, project: &mut ConfigValue) -> Result<()> {
+    if props.is_empty() {
+        return Ok(());
+    }
+    let mut collisions_added = Vec::new();
+    let mut visuals_added = Vec::new();
+    for prop in props {
+        ensure!(
+            prop.position.iter().chain(&prop.euler()).all(|v| v.is_finite()),
+            "invalid prop {}",
+            prop.name
+        );
+        for part in ["settings", "collision/exported_primitives", "walker_collision/exported_primitives"] {
+            ensure!(
+                target.is_file(&format!("models/{}.model/{part}", prop.model)),
+                "prop {} model {} has no native {part}",
+                prop.name,
+                prop.model
+            );
+        }
+        let rotation = ConfigValue::Float3(prop.euler());
+        for (part, cmask, cgroup) in [("collision", 16, 8), ("walker_collision", 4, 2)] {
+            collisions_added.push(ConfigValue::Named(vec![
+                NamedValue { name: "rotation".into(), value: rotation.clone() },
+                NamedValue { name: "position".into(), value: ConfigValue::Float3(prop.position) },
+                NamedValue { name: "cmask".into(), value: ConfigValue::Integer(cmask) },
+                NamedValue {
+                    name: "lib_name".into(),
+                    value: ConfigValue::String(format!("resources/models/{}.model/{part}", prop.model)),
+                },
+                NamedValue { name: "cgroup".into(), value: ConfigValue::Integer(cgroup) },
+                NamedValue { name: "scale".into(), value: ConfigValue::Float3([1.0; 3]) },
+            ]));
+        }
+        visuals_added.push(prop);
+    }
+    let ConfigValue::Indexed(collisions) = project
+        .named_mut("collision_objects")
+        .context("project has no collision_objects")?
+    else {
+        bail!("collision_objects is not indexed")
+    };
+    collisions.extend(collisions_added);
+    let ConfigValue::Indexed(visuals) = project
+        .named_mut("render_visuals")
+        .context("project has no render_visuals")?
+    else {
+        bail!("render_visuals is not indexed")
+    };
+    let prototype = visuals.first().context("project has no render visual")?.clone();
+    for prop in visuals_added {
+        let mut visual = prototype.clone();
+        visual.set_path("position", ConfigValue::Float3(prop.position))?;
+        visual.set_path("rotation", ConfigValue::Float3(prop.euler()))?;
+        visual.set_path("scale", ConfigValue::Float3([1.0; 3]))?;
+        visual.set_path("lib_name", ConfigValue::String(prop.model.clone()))?;
+        visual.set_path("visual_name", ConfigValue::String(prop.model.clone()))?;
+        visuals.push(visual);
+    }
+    Ok(())
 }
 
 /// Replace audited donor collision with the target build's re-authored
@@ -1976,6 +2688,33 @@ fn is_config_resource(path: &str) -> bool {
     .any(|ext| path.ends_with(ext))
 }
 
+/// Refuse a config with a non-finite float, and an environment whose values a
+/// 0.26 shader would turn into NaN (`early::environment_hazards`).
+fn check_finite_config(path: &str, root: &ConfigValue) -> Result<()> {
+    let bad = early::nonfinite_values(root);
+    ensure!(
+        bad.is_empty(),
+        "{path}: non-finite values: {}",
+        bad.join(", ")
+    );
+    if let Some(objects) = root.named("client_objects") {
+        for object in array(objects)? {
+            if string(object, "game_object_type") != Some("environment") {
+                continue;
+            }
+            if let Some(properties) = object.named("properties") {
+                let hazards = early::environment_hazards(properties);
+                ensure!(
+                    hazards.is_empty(),
+                    "{path}: environment yields NaN in 0.26: {}",
+                    hazards.join("; ")
+                );
+            }
+        }
+    }
+    Ok(())
+}
+
 /// A 4x4 single-mip DXT5 texture that is zero in every channel, followed by
 /// the archive's trailing sRGB byte (0: linear).
 fn null_texture_dds() -> Vec<u8> {
@@ -2012,6 +2751,45 @@ fn emit(
     fs::write(dest, bytes)?;
     files.push(crate::weapon::record_file(path, source, bytes));
     Ok(())
+}
+
+/// Remove from a converted material every render stage (`common.stages.<name>`
+/// and its `<name>` section) that the source material lacks. A generated X-Ray
+/// glow or light ray is cloned from the v0.100b tracer, which is forward only;
+/// its 0.26 namesake adds a distortion stage (fx/pfx/distort_09), and that pass
+/// refracts the wall behind every light-ray box into banded, cut-out contours.
+/// Dropping a pass requests no new shader variant. Returns the dropped names.
+fn drop_template_only_stages(converted: &mut Vec<u8>, source: &[u8]) -> Result<Vec<String>> {
+    let stages = |c: &ConfigValue| -> Vec<String> {
+        match c.named("material").and_then(|m| m.named("common")).and_then(|m| m.named("stages")) {
+            Some(ConfigValue::Named(fields)) => fields.iter().map(|f| f.name.clone()).collect(),
+            _ => Vec::new(),
+        }
+    };
+    let source = BinaryConfig::parse(source)?.root;
+    let mut config = BinaryConfig::parse(converted)?;
+    let keep = stages(&source);
+    if keep.is_empty() {
+        return Ok(Vec::new());
+    }
+    let dropped: Vec<String> = stages(&config.root).into_iter().filter(|s| !keep.contains(s)).collect();
+    if dropped.is_empty() {
+        return Ok(dropped);
+    }
+    let Some(ConfigValue::Named(material)) = config.root.named_mut("material") else {
+        bail!("converted material has no material section");
+    };
+    material.retain(|f| !dropped.contains(&f.name));
+    let Some(ConfigValue::Named(common)) = material.iter_mut().find(|f| f.name == "common").map(|f| &mut f.value) else {
+        bail!("converted material has no common section");
+    };
+    let Some(ConfigValue::Named(stage_list)) = common.iter_mut().find(|f| f.name == "stages").map(|f| &mut f.value) else {
+        bail!("converted material has no stage list");
+    };
+    stage_list.retain(|f| !dropped.contains(&f.name));
+    ensure!(!stage_list.is_empty(), "dropping template-only stages left no stage");
+    *converted = config.to_bytes()?;
+    Ok(dropped)
 }
 
 /// Native School geometry with School's overcast lighting and Rudnya's fog class.
@@ -2187,6 +2965,7 @@ pub fn build(
     ensure!(!m.maps.is_empty(), "no maps requested");
     let mut ids = BTreeSet::new();
     let mut projects = BTreeSet::new();
+    let mut hud_keys = BTreeSet::new();
     for map in &m.maps {
         ensure!(!map.legacy_scattering_021 || map.legacy_sky_021,"original scattering requires legacy_sky_021");
         ensure!(!map.legacy_particle_fog_021 || map.legacy_fog_021, "original particle fog requires legacy_fog_021");
@@ -2215,6 +2994,51 @@ pub fn build(
             matches!(map.weather.as_str(), "day" | "evening" | "rain"),
             "unsupported weather"
         );
+        ensure!(
+            matches!(map.mode_number(), 2 | 4),
+            "unsupported game mode {}",
+            map.mode_number()
+        );
+        ensure!(
+            (map.mode_number() == 4) == map.deathmatch.is_some(),
+            "map {}: team deathmatch (mode 4) and deathmatch respawns go together",
+            map.id
+        );
+        if let Some(project) = &map.donor_project {
+            ensure!(
+                m.source_build.early()
+                    && !project.is_empty()
+                    && project
+                        .chars()
+                        .all(|c| c.is_ascii_alphanumeric() || c == '_'),
+                "donor project {project} must be one early project directory name"
+            );
+        }
+        if let Some(key) = &map.hud_key {
+            ensure!(
+                map.donor_project.is_some()
+                    && !key.is_empty()
+                    && key.chars().all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == '_')
+                    && !NATIVE_HUD_KEYS.contains(&key.as_str()),
+                "map {}: hud_key {key} must be a new lowercase key of a donor_project map",
+                map.id
+            );
+            ensure!(hud_keys.insert(key.clone()), "duplicate hud_key {key}");
+        }
+        if let Some(name) = &map.map_name {
+            ensure!(
+                map.hud_key.is_some() && !name.trim().is_empty(),
+                "map {}: map_name needs a hud_key",
+                map.id
+            );
+        }
+        if let Some(image) = &map.loading_image {
+            ensure!(
+                map.hud_key.is_some() && !image.trim().is_empty(),
+                "map {}: loading_image needs a hud_key",
+                map.id
+            );
+        }
         ensure!(
             ids.insert(map.id) && projects.insert(map.donor_project(m.source_build)),
             "duplicate map ID or project"
@@ -2911,6 +3735,7 @@ pub fn build(
     }
     let mut converted_materials = BTreeMap::new();
     let mut repaired_model_settings = BTreeSet::new();
+    let mut dds_headers_fixed = 0usize;
     for path in &m.wrapped_uv_surfaces {
         ensure!(
             m.source_build.early()
@@ -2925,6 +3750,105 @@ pub fn build(
             "primitive override names a collision the maps do not import: {dir}"
         );
     }
+    for map in &m.maps {
+        if map.walker_ramps.is_empty() && map.walker_boxes.is_empty() && map.props.is_empty() {
+            continue;
+        }
+        let donor_project = map.donor_project(m.source_build);
+        let mut project = BinaryConfig::parse(&overrides[&donor_project])?;
+        let added = emit_walker_ramps(map, m.source_build, &mut target, &mut project.root, output, &mut files)?;
+        compatibility_notes.push(format!(
+            "{donor_project}: {} walker-only primitives, {} plank props and {} native props stand in for ladders (0.26g has no ladder gameplay): {}",
+            added.0,
+            added.1,
+            map.props.len(),
+            map.walker_ramps
+                .iter()
+                .map(|r| format!("ramp {}{} ({})", r.name, if r.planks { " with planks" } else { "" }, r.reason))
+                .chain(map.walker_boxes.iter().map(|b| format!(
+                    "box {}{} ({})",
+                    b.name,
+                    if b.planks { " with planks" } else { "" },
+                    b.reason
+                )))
+                .chain(map.props.iter().map(|p| format!("prop {} {} ({})", p.name, p.model, p.reason)))
+                .chain(map.cuts.iter().map(|c| format!("cut {} ({})", c.name, c.reason)))
+                .collect::<Vec<_>>()
+                .join("; ")
+        ));
+        overrides.insert(donor_project, project.to_bytes()?);
+    }
+    for map in &m.maps {
+        let Some(fires) = &map.campfires else {
+            continue;
+        };
+        ensure!(m.source_build.early(), "campfires replace converted X-Ray campfires");
+        let donor_project = map.donor_project(m.source_build);
+        let mut project = BinaryConfig::parse(&overrides[&donor_project])?;
+        let note = campfire::emit(map, fires, &mut target, &mut project.root)
+            .with_context(|| format!("adding the campfires of {donor_project}"))?;
+        compatibility_notes.push(note);
+        overrides.insert(donor_project, project.to_bytes()?);
+    }
+    for map in &m.maps {
+        if map.resupply.is_empty() {
+            continue;
+        }
+        let donor_project = map.donor_project(m.source_build);
+        let mut project = BinaryConfig::parse(&overrides[&donor_project])?;
+        early::resupply_apply(
+            &mut project.root,
+            &target_projects[&map.target_project()],
+            &map.resupply,
+            &donor_project,
+            &mut compatibility_notes,
+        )
+        .with_context(|| format!("adding the ammo stashes of {donor_project}"))?;
+        overrides.insert(donor_project, project.to_bytes()?);
+    }
+    let hidden_campfire_materials: Vec<String> = m
+        .maps
+        .iter()
+        .filter_map(|map| map.campfires.as_ref())
+        .map(Campfires::settings_material)
+        .collect::<Result<_>>()?;
+    let mut hidden_campfire_surfaces = 0usize;
+    for map in &m.maps {
+        let Some(settings) = &map.skylight_probe else {
+            continue;
+        };
+        ensure!(m.source_build.early(), "a skylight probe ports a 0.10b skylight");
+        let donor_project = map.donor_project(m.source_build);
+        let mut project = BinaryConfig::parse(&overrides[&donor_project])?;
+        let note = skylight::emit(
+            map,
+            settings,
+            m.source_build,
+            &mut donor,
+            &mut target,
+            &target_projects[&map.target_project()],
+            &mut project.root,
+            output,
+            &mut files,
+        )
+        .with_context(|| format!("adding the skylight probe of {donor_project}"))?;
+        compatibility_notes.push(note);
+        overrides.insert(donor_project, project.to_bytes()?);
+    }
+    // 0.26 renders NaN where a drawn probe has no cube (native Cologne
+    // prerain names two it does not ship: black screen when firing,
+    // spreading squares), and a scene with no probe at all leaves forward
+    // passes without one. A converted scene must end with a probe.
+    for map in m.maps.iter().filter(|map| map.donor_project.is_some()) {
+        let project = BinaryConfig::parse(&overrides[&map.donor_project(m.source_build)])?;
+        ensure!(
+            array(project.root.named("client_objects").context("project objects")?)?
+                .iter()
+                .any(|o| string(o, "game_object_type") == Some("environment_probe")),
+            "{}: the converted scene has no environment probe (0.26 renders NaN without one); set skylight_probe",
+            map.donor_project(m.source_build)
+        );
+    }
     let successor_dirs = emit_collision_successors(
         &m.collision_successors,
         &plan.donor_files,
@@ -2935,46 +3859,98 @@ pub fn build(
         &mut files,
         &mut collision_repairs,
     )?;
+    let map_cuts: Vec<&Cut> = m.maps.iter().flat_map(|map| &map.cuts).collect();
+    for cut in &map_cuts {
+        cut.validate()?;
+    }
+    // Per cut: what it did to the render surfaces and to the collision.
+    let mut cut_hits = vec![(cuts::Opened::default(), cuts::Opened::default()); map_cuts.len()];
+    let mut cut_counts: BTreeMap<String, cuts::SurfaceCounts> = BTreeMap::new();
+    let successor = |path: &str| successor_dirs.iter().any(|dir| path.starts_with(&format!("{dir}/")));
+    // The surfaces and collision under the cuts' models, made first: a cut's
+    // caps come from every surface it opens, so those are cut together.
+    let mut prepared: BTreeMap<String, Vec<u8>> = BTreeMap::new();
+    if !map_cuts.is_empty() {
+        let under_cut = |path: &str| !successor(path) && map_cuts.iter().any(|c| path.starts_with(&c.models));
+        let mut surfaces = Vec::new();
+        for path in plan.donor_files.iter().filter(|p| p.ends_with("/converted_model") && under_cut(p)) {
+            let mut bytes = match overrides.get(path) {
+                Some(b) => b.clone(),
+                None => donor.read(path)?,
+            };
+            if m.source_build.early() {
+                bytes = early_surface(path, bytes, &m, &mut donor, &mut overlay_lods, &mut compatibility_notes)?;
+                converted_geometry.insert(path.clone());
+            }
+            let surface = cuts::StaticSurface::parse(&bytes).with_context(|| format!("reading {path} to cut"))?;
+            surfaces.push((path.clone(), bytes, surface));
+        }
+        let mut collisions = Vec::new();
+        for path in plan.donor_files.iter().filter(|p| p.ends_with("/collision/vertices") && under_cut(p)) {
+            let base = path.trim_end_matches("/vertices").to_owned();
+            let mut read = |name: &str| donor.read(&format!("{base}/{name}"));
+            let (v, i, f) = (read("vertices")?, read("indices")?, read("face_data")?);
+            let mesh = cuts::CollisionMesh::parse(&v, &i, &f).with_context(|| format!("reading {base} to cut"))?;
+            collisions.push((base, mesh));
+        }
+        for (k, cut) in map_cuts.iter().enumerate() {
+            let mut opened: Vec<_> =
+                surfaces.iter_mut().filter(|(p, ..)| p.starts_with(&cut.models)).map(|(.., s)| s).collect();
+            cut_hits[k].0 = cuts::cut_surfaces(&mut opened, cut);
+            let mut opened: Vec<_> =
+                collisions.iter_mut().filter(|(p, _)| p.starts_with(&cut.models)).map(|(_, c)| c).collect();
+            cut_hits[k].1 = cuts::cut_collisions(&mut opened, cut);
+        }
+        for (path, bytes, surface) in surfaces {
+            let bytes = match surface.into_bytes().with_context(|| format!("writing cut {path}"))? {
+                Some((cut, counts)) => {
+                    let properties = path.trim_end_matches("converted_model").to_owned() + "export_properties";
+                    ensure!(plan.donor_files.contains(&properties), "cut surface {path} has no export_properties");
+                    cut_counts.insert(properties, counts);
+                    cut
+                }
+                None => bytes,
+            };
+            prepared.insert(path, bytes);
+        }
+        for (base, mesh) in collisions {
+            if let Some((v, i, f)) = mesh.into_bytes().with_context(|| format!("writing cut {base}"))? {
+                prepared.insert(format!("{base}/vertices"), v);
+                prepared.insert(format!("{base}/indices"), i);
+                prepared.insert(format!("{base}/face_data"), f);
+            }
+        }
+    }
+    let grass_plan = {
+        let mut layers = Vec::new();
+        for path in plan.donor_files.iter().filter(|p| p.ends_with(".veg")) {
+            let bytes = match overrides.get(path) {
+                Some(b) => b.clone(),
+                None => donor.read(path)?,
+            };
+            layers.push((path.as_str(), grass::instances(&bytes).with_context(|| format!("counting {path}"))?));
+        }
+        grass::Plan::new(layers)?
+    };
+    let mut thinned_grass = BTreeMap::new();
     for path in &plan.donor_files {
-        if successor_dirs
-            .iter()
-            .any(|dir| path.starts_with(&format!("{dir}/")))
-        {
+        if successor(path) {
             continue;
         }
-        let mut bytes = if let Some(b) = overrides.get(path) {
-            b.clone()
+        let mut bytes = if let Some(b) = prepared.remove(path) {
+            b
         } else {
-            donor.read(path)?
+            let b = match overrides.get(path) {
+                Some(b) => b.clone(),
+                None => donor.read(path)?,
+            };
+            if m.source_build.early() && path.ends_with("/converted_model") {
+                converted_geometry.insert(path.clone());
+                early_surface(path, b, &m, &mut donor, &mut overlay_lods, &mut compatibility_notes)?
+            } else {
+                b
+            }
         };
-        if m.source_build.early() && path.ends_with("/converted_model") {
-            bytes = early::geometry(&bytes, m.wrapped_uv_surfaces.contains(path))
-                .with_context(|| format!("converting early geometry {path}"))?;
-            if m.wrapped_uv_surfaces.contains(path) {
-                compatibility_notes.push(format!("{path}: integer UV island offsets removed before half packing; repeating material sampling preserved"));
-            }
-            converted_geometry.insert(path.clone());
-            if let Some((model, surface)) = path
-                .strip_suffix("/converted_model")
-                .and_then(|p| p.split_once(".model/render/"))
-            {
-                if !overlay_lods.contains_key(model) {
-                    let settings = format!("{model}.model/settings");
-                    let surfaces = if donor.is_file(&settings) {
-                        early::wall_overlay_lifts(&cfg(&mut donor, &settings)?)
-                            .with_context(|| format!("reading LOD surfaces of {settings}"))?
-                    } else {
-                        BTreeMap::new()
-                    };
-                    overlay_lods.insert(model.to_owned(), surfaces);
-                }
-                if let Some(&lift) = overlay_lods[model].get(surface) {
-                    let vertices = early::lift_along_normals(&mut bytes, lift)
-                        .with_context(|| format!("lifting wall overlay {path}"))?;
-                    compatibility_notes.push(format!("{path}: wall-overlay surface lifted {lift} m along its normals ({vertices} vertices; the authored moss sits up to 1.2 cm (LOD0) / 8.2 cm (LOD1) inside the wall and flickers in 0.26)"));
-                }
-            }
-        }
         if let Some(stem) = path
             .strip_prefix("textures/")
             .and_then(|p| p.strip_suffix(".options"))
@@ -2991,6 +3967,15 @@ pub fn build(
                 }
             }
         }
+        if let Some(grade) = m.texture_grades.get(path) {
+            bytes = grade::grade_dds(&bytes, grade)
+                .with_context(|| format!("grading {path}"))?
+                .with_context(|| format!("{path} is not a DXT1/DXT5 texture to grade"))?;
+            compatibility_notes.push(format!(
+                "{path}: graded (saturation {}, contrast {}): {}",
+                grade.saturation, grade.contrast, grade.reason
+            ));
+        }
         if path.starts_with("textures/") && path.ends_with(".dds") {
             if let Some((bc3, report)) = crate::dds_bc3::bc2_to_bc3(&bytes)
                 .with_context(|| format!("re-encoding BC2 texture {path}"))?
@@ -3001,13 +3986,25 @@ pub fn build(
                     report.blocks, report.max_alpha_error, report.threshold_crossings
                 ));
             }
+            if m.source_build.early() {
+                if let Some(fixed) = early::native_dds_header(&bytes)
+                    .with_context(|| format!("checking the DDS header of {path}"))?
+                {
+                    bytes = fixed;
+                    dds_headers_fixed += 1;
+                }
+            }
         }
         if path.ends_with(".veg") {
             vegetation_instances.insert(
                 path.clone(),
-                early::vegetation_instances(&bytes)
+                grass::instances(&bytes)
                     .with_context(|| format!("checking original vegetation {path}"))?,
             );
+            bytes = grass_plan.layer(path, &bytes)?;
+            if let Some((total, kept)) = grass_plan.map_of(path).filter(|(total, kept)| total > kept) {
+                thinned_grass.insert(path.rsplit_once("/vegetation/").map_or(path.as_str(), |(map, _)| map).to_owned(), (total, kept));
+            }
         }
         if m.source_build.early() && path.ends_with(".single_sound_options") {
             bytes = target.read("sounds/single/weather/wind/wind_day.raw_options")?;
@@ -3022,15 +4019,35 @@ pub fn build(
                 null_texture_used |= note.contains("bound to the all-zero texture");
                 compatibility_notes.push(format!("{path}: {note}"));
             }
-            bytes = BinaryConfig {
+            let mut emitted = BinaryConfig {
                 root: converted.root,
             }
             .to_bytes()?;
+            if m.source_build.early() && path.starts_with("material_instances/ported/") {
+                let dropped = drop_template_only_stages(&mut emitted, &bytes)
+                    .with_context(|| format!("matching the render stages of {path}"))?;
+                if !dropped.is_empty() {
+                    compatibility_notes.push(format!(
+                        "{path}: render stages the source material does not have dropped ({}): the 0.26 template's distortion pass bends the scene behind X-Ray light rays and glows into banded contours",
+                        dropped.join(", ")
+                    ));
+                }
+            }
+            bytes = emitted;
             converted_materials.insert(path.clone(), converted.template_path);
         }
         if is_config_resource(path) {
             let mut c =
                 BinaryConfig::parse(&bytes).with_context(|| format!("decoding config {path}"))?;
+            if m.source_build.early()
+                && path.starts_with("material_instances/")
+                && early::matte_colour_gloss(&mut c.root).with_context(|| format!("the gloss of {path}"))?
+            {
+                compatibility_notes.push(format!(
+                    "{path}: its colour texture is its gloss map: gloss {} at both ends of the range",
+                    early::COLOUR_GLOSS
+                ));
+            }
             if let Some(overrides) = path
                 .strip_suffix("/exported_primitives")
                 .and_then(|dir| m.collision_primitive_overrides.get(dir))
@@ -3039,10 +4056,18 @@ pub fn build(
                     .with_context(|| format!("overriding primitives of {path}"))?;
                 collision_repairs.insert(path.clone(), overrides.reason.clone());
             }
+            if let Some(&(vertices, indices)) = cut_counts.get(path) {
+                c.root.set_path("source.vertices", ConfigValue::Integer(i32::try_from(vertices)?))?;
+                c.root.set_path("source.indices", ConfigValue::Integer(i32::try_from(indices)?))?;
+                c.root.set_path("source.primitives", ConfigValue::Integer(i32::try_from(indices / 3)?))?;
+            }
             if path.ends_with(".particle") && adapt_particle(&mut c.root, &particle_defaults)? {
                 adapted_particles.insert(path.clone());
             }
             if let Some(model) = path.strip_suffix(".model/settings") {
+                for material in &hidden_campfire_materials {
+                    hidden_campfire_surfaces += campfire::hide_surfaces(&mut c.root, material)?.len();
+                }
                 if m.source_build.early() && c.root.named("game_material_settings").is_some() {
                     let bindings = classify_early_game_materials(
                         path,
@@ -3114,7 +4139,18 @@ pub fn build(
             }
             rewrite(&mut c.root, &m.reference_replacements);
             rewrite_inner(&mut c.root, &substitutions, true, None);
+            if m.strict_finite {
+                check_finite_config(path, &c.root)?;
+            }
             bytes = c.to_bytes()?;
+        }
+        if m.strict_finite && m.source_build.early() && path.ends_with("/converted_model") {
+            let defects = early::audit_static_vertices(&bytes)
+                .with_context(|| format!("auditing vertices of {path}"))?;
+            ensure!(
+                defects.is_clean(),
+                "{path}: emitted vertices are unusable in 0.26: {defects:?}"
+            );
         }
         let dest = substitutions.get(path).context("missing output mapping")?;
         ensure!(
@@ -3186,12 +4222,38 @@ pub fn build(
         }
     }
     for map in &m.maps {
-        let mode_name = format!("{}_{}", m.source_build.prefix(), map.mode());
+        let (mode_name, name) = match &map.donor_project {
+            // Several converted maps can share one native template mode.
+            Some(project) => (
+                format!("{}_{project}_{}", m.source_build.prefix(), map.mode()),
+                format!("{}_{project}_{}", m.source_build.prefix(), map.mode_number()),
+            ),
+            None => (
+                format!("{}_{}", m.source_build.prefix(), map.mode()),
+                format!("{}_{}_{}", m.source_build.prefix(), map.level, map.mode_number()),
+            ),
+        };
         let mut mode = cfg(&mut target, &format!("gameplay/game_modes/{}", map.mode()))?;
-        mode.set_path(
-            "mode.name",
-            ConfigValue::String(format!("{}_{}_2", m.source_build.prefix(), map.level)),
-        )?;
+        mode.set_path("mode.name", ConfigValue::String(name))?;
+        if let Some(id) = map.map_name_id() {
+            mode.set_path("mode.ui.map_name", ConfigValue::String(id))?;
+        }
+        if let Some(level) = map.level_number {
+            ensure!(
+                matches!(mode.named("mode").and_then(|v| v.named("match_making_params")).and_then(|v| v.named("map_id")),
+                         Some(ConfigValue::Integer(_))),
+                "template mode has no match_making_params.map_id"
+            );
+            mode.set_path("mode.match_making_params.map_id", ConfigValue::Integer(level.into()))?;
+        }
+        if let Some(id) = map.loading_screen_id.or_else(|| loading_screen_id(&m.maps, map.id)) {
+            ensure!(
+                matches!(mode.named("mode").and_then(|v| v.named("ui")).and_then(|v| v.named("loading_screen_id")),
+                         Some(ConfigValue::Integer(_))),
+                "template mode has no ui.loading_screen_id"
+            );
+            mode.set_path("mode.ui.loading_screen_id", ConfigValue::Integer(id))?;
+        }
         mode.set_path(
             "mode.match_making_params.map_name",
             ConfigValue::String(map.project_name(m.source_build)),
@@ -3213,6 +4275,10 @@ pub fn build(
         }
         let path = format!("gameplay/game_modes/{mode_name}");
         ensure!(!target.contains(&path), "mode already exists");
+        ensure!(
+            !files.iter().any(|f| f.path == path),
+            "two maps would write the same mode {path}"
+        );
         emit(
             output,
             &path,
@@ -3241,6 +4307,75 @@ pub fn build(
         "0.26g+additive-map-registration",
         &mut files,
     )?;
+    let names: Vec<(String, String)> = m
+        .maps
+        .iter()
+        .filter_map(|map| Some((map.map_name_id()?, map.map_name.clone()?)))
+        .collect();
+    if !names.is_empty() {
+        let tables: Vec<String> = target
+            .paths_with_prefix("localization/")
+            .filter(|path| path.ends_with("/localization"))
+            .map(str::to_owned)
+            .collect();
+        ensure!(!tables.is_empty(), "the target has no localization tables");
+        for table in &tables {
+            let mut strings = cfg(&mut target, table)?;
+            let language = table.trim_start_matches("localization/").trim_end_matches("/localization");
+            let names: Vec<(String, String)> = m
+                .maps
+                .iter()
+                .filter_map(|map| {
+                    let id = map.map_name_id()?;
+                    let text = map.map_names.get(language).or(map.map_name.as_ref())?;
+                    Some((id, text.clone()))
+                })
+                .collect();
+            add_map_names(&mut strings, &names).with_context(|| format!("adding map names to {table}"))?;
+            emit(
+                output,
+                table,
+                &BinaryConfig { root: strings }.to_bytes()?,
+                "0.26g+additive-map-names",
+                &mut files,
+            )?;
+        }
+        compatibility_notes.push(format!(
+            "{}: map names {}",
+            tables.join(", "),
+            names.iter().map(|(id, name)| format!("{id} = {name:?}")).collect::<Vec<_>>().join(", ")
+        ));
+    }
+    for path in m.texture_grades.keys() {
+        ensure!(plan.donor_files.contains(path), "texture grade names a texture the maps do not import: {path}");
+    }
+    for (map, (total, kept)) in &thinned_grass {
+        compatibility_notes.push(format!(
+            "{map}: grass thinned evenly from {total} to {kept} instances (0.26's grass cook overflows its 2 MiB thread at about 130,000)"
+        ));
+    }
+    if !hidden_campfire_materials.is_empty() {
+        ensure!(hidden_campfire_surfaces > 0, "no surface uses the campfire materials {hidden_campfire_materials:?}");
+        compatibility_notes.push(format!("{hidden_campfire_surfaces} X-Ray campfire log surfaces hidden (empty material)"));
+    }
+    for (cut, (surfaces, meshes)) in map_cuts.iter().zip(&cut_hits) {
+        ensure!(
+            surfaces.meshes > 0 && meshes.meshes > 0,
+            "cut {} changes {} render surfaces and {} collision meshes; it must open both",
+            cut.name,
+            surfaces.meshes,
+            meshes.meshes
+        );
+        compatibility_notes.push(format!(
+            "cut {}: box {:?} +- {:?} removed from {} static surfaces and {} collision meshes under {} ({}); closed where it goes through something solid with {} render and {} collision cap triangles ({} / {} edges left uncapped: a nearer surface faces them)",
+            cut.name, cut.centre, cut.half, surfaces.meshes, meshes.meshes, cut.models, cut.reason, surfaces.caps, meshes.caps, surfaces.uncapped, meshes.uncapped
+        ));
+    }
+    if dds_headers_fixed > 0 {
+        compatibility_notes.push(format!(
+            "{dds_headers_fixed} DDS headers given the native pitch field (DDSD_PITCH set, dwPitchOrLinearSize = payload + colour-space byte): with the payload alone the 0.26 streamer misplaces the packed mip tail and distant mips render as colour noise"
+        ));
+    }
     if null_texture_used {
         let dds = format!("textures/{null_texture}.dds");
         ensure!(!target.contains(&dds), "null texture overwrites native resource {dds}");
@@ -3438,6 +4573,33 @@ mod tests {
         let unrelated = project((0..12).map(|i| visual(&format!("m{i}"), [i as f32 * 3., 1., 0.])).collect());
         assert!(layout_offset(&donor, &unrelated).is_err());
     }
+    #[test]
+    fn a_set_number_keeps_an_integer_only_for_a_whole_value() {
+        let mut root = named(vec![
+            ("ao_saturation", ConfigValue::Integer(2)),
+            ("lens_flares_multiplier", ConfigValue::Integer(2)),
+            ("god_rays_intensity", ConfigValue::Float(1.)),
+            ("effect", named(vec![("min", named(vec![("value", ConfigValue::Integer(1))]))])),
+            ("use_sun", ConfigValue::Boolean(true)),
+        ]);
+        set_number(&mut root, "ao_saturation", 1.).unwrap();
+        set_number(&mut root, "lens_flares_multiplier", 0.7).unwrap();
+        set_number(&mut root, "god_rays_intensity", 3.).unwrap();
+        set_number(&mut root, "effect.min.value", 0.04).unwrap();
+        assert_eq!(root.named("ao_saturation"), Some(&ConfigValue::Integer(1)));
+        assert_eq!(root.named("lens_flares_multiplier"), Some(&ConfigValue::Float(0.7)));
+        assert_eq!(root.named("god_rays_intensity"), Some(&ConfigValue::Float(3.)));
+        assert_eq!(
+            root.named("effect").and_then(|e| e.named("min")).and_then(|m| m.named("value")),
+            Some(&ConfigValue::Float(0.04))
+        );
+        // Only a number that is there: no new key, no other type.
+        assert!(set_number(&mut root, "god_rays_attenuation", 3.).is_err());
+        assert!(set_number(&mut root, "use_sun", 0.).is_err());
+        assert!(set_number(&mut root, "ao_saturation", f32::NAN).is_err());
+        assert!(root.named("god_rays_attenuation").is_none());
+    }
+
     #[test]
     fn shared_particle_and_texture_names_do_not_follow_a_material_alias() {
         let paths = BTreeSet::from(["material_instances/fx/lights/oil_lamp.material".into()]);
@@ -3736,6 +4898,23 @@ mod tests {
     }
 
     #[test]
+    fn template_only_stages_are_dropped() {
+        let named = |fields: Vec<(&str, ConfigValue)>| {
+            ConfigValue::Named(fields.into_iter().map(|(n, v)| NamedValue { name: n.into(), value: v }).collect())
+        };
+        let material = |stages: &[&str]| {
+            let mut sections: Vec<(&str, ConfigValue)> = stages.iter().map(|s| (*s, named(vec![]))).collect();
+            sections.push(("common", named(vec![("stages", named(stages.iter().map(|s| (*s, ConfigValue::Integer(1))).collect()))])));
+            BinaryConfig { root: named(vec![("material", named(sections))]) }.to_bytes().unwrap()
+        };
+        let source = material(&["forward"]);
+        let mut converted = material(&["distortion", "forward"]);
+        assert_eq!(drop_template_only_stages(&mut converted, &source).unwrap(), vec!["distortion".to_string()]);
+        assert_eq!(converted, material(&["forward"]));
+        assert!(drop_template_only_stages(&mut converted, &source).unwrap().is_empty());
+    }
+
+    #[test]
     fn imported_project_retains_hud_key_without_losing_resource_namespace() {
         let occluder = named(vec![
             (
@@ -3782,21 +4961,7 @@ mod tests {
             weather: "rain".into(),
             environment_look: Default::default(),
             native_ambient_fill: false,
-            native_lighting: false,
-            environment_overrides: BTreeMap::new(),
-            legacy_fog_021: false,
-            legacy_sky_021: false,
-            legacy_clouds_021: false,
-            legacy_scattering_021: false,
-            legacy_particle_fog_021: false,
-            legacy_water_fog_021: false,
-            legacy_rain_albedo_021: false,
-            legacy_ambient_occlusion_021: false,
-            legacy_god_rays_falloff_021: false,
-            legacy_sun_lighting_021: false,
-            legacy_tonemap_021: false,
-            map_id: None,
-            name: None,
+            ..Default::default()
         };
         let output = adapt_project(donor.clone(), &donor, &map, &[], [0., 0.12, 0.]).unwrap();
         assert_eq!(string(&output, "project_name"), Some("level_02"));
@@ -4466,21 +5631,7 @@ mod tests {
             weather: "day".into(),
             environment_look: Default::default(),
             native_ambient_fill: false,
-            native_lighting: false,
-            environment_overrides: BTreeMap::new(),
-            legacy_fog_021: false,
-            legacy_sky_021: false,
-            legacy_clouds_021: false,
-            legacy_scattering_021: false,
-            legacy_particle_fog_021: false,
-            legacy_water_fog_021: false,
-            legacy_rain_albedo_021: false,
-            legacy_ambient_occlusion_021: false,
-            legacy_god_rays_falloff_021: false,
-            legacy_sun_lighting_021: false,
-            legacy_tonemap_021: false,
-            map_id: None,
-            name: None,
+            ..Default::default()
         };
         let converted = adapt_project(donor.clone(), &donor, &map, &[], [0., 0.12, 0.]).unwrap();
         let visual = &array(converted.named("render_visuals").unwrap()).unwrap()[0];
@@ -4696,5 +5847,211 @@ mod tests {
             rewrite(&mut v, &swaps);
             assert_eq!(v, ConfigValue::String(after.into()));
         }
+    }
+
+    fn dm_map() -> Map {
+        Map {
+            id: 197,
+            level: "level_03".into(),
+            weather: "day".into(),
+            mode: Some(4),
+            donor_project: Some("soc_mp_pool".into()),
+            deathmatch: Some(Deathmatch {
+                source: "test".into(),
+                respawns: vec![[1.0, 0.0, 2.0, 0.5], [3.0, 5.35, 4.0, -1.0]],
+                teams: Vec::new(),
+                dropped: BTreeMap::new(),
+                adjusted: BTreeMap::new(),
+            }),
+            ..Default::default()
+        }
+    }
+
+    #[test]
+    fn own_hud_key_and_map_name_leave_native_entries_alone() {
+        let mut map = dm_map();
+        assert_eq!(map.hud_key(), "level_03");
+        assert_eq!(map.map_name_id(), None);
+        map.hud_key = Some("cs_mp_sport_center".into());
+        map.map_name = Some("Sports Center".into());
+        assert_eq!(map.hud_key(), "cs_mp_sport_center");
+        assert_eq!(map.map_name_id().as_deref(), Some("st_cs_mp_sport_center_name"));
+        assert!(NATIVE_HUD_KEYS.contains(&"level_03") && !NATIVE_HUD_KEYS.contains(&map.hud_key()));
+        let native = || {
+            named(vec![(
+                "strings",
+                named(vec![("st_level_03_name", ConfigValue::String("Vostok Radar Station".into()))]),
+            )])
+        };
+        let mut table = native();
+        let names = vec![(map.map_name_id().unwrap(), "Sports Center".to_owned())];
+        add_map_names(&mut table, &names).unwrap();
+        assert_eq!(
+            table.named("strings").and_then(|s| s.named("st_level_03_name")),
+            native().named("strings").and_then(|s| s.named("st_level_03_name"))
+        );
+        assert_eq!(
+            string(table.named("strings").unwrap(), "st_cs_mp_sport_center_name"),
+            Some("Sports Center")
+        );
+        // Loading screens follow the 26 native ones, in manifest order.
+        let mut maps = vec![dm_map(), dm_map(), dm_map()];
+        maps[1].id = 198;
+        maps[2].id = 199;
+        maps[0].loading_image = Some("a.jpg".into());
+        maps[2].loading_image = Some("c.jpg".into());
+        assert_eq!(loading_screen_id(&maps, 197), Some(26));
+        assert_eq!(loading_screen_id(&maps, 198), None);
+        assert_eq!(loading_screen_id(&maps, 199), Some(27));
+        // Never overwrite an id the game already has.
+        assert!(add_map_names(&mut table, &names).is_err());
+        let clash = vec![("st_level_03_name".to_owned(), "x".to_owned())];
+        assert!(add_map_names(&mut native(), &clash).is_err());
+    }
+
+    #[test]
+    fn deathmatch_map_uses_the_native_mode_four_project_and_options() {
+        let map = dm_map();
+        assert_eq!(map.donor_project(SourceBuild::V010b), "projects/soc_mp_pool/client_project");
+        assert_eq!(map.target_project(), "projects/level_03/day_4/client_project");
+        assert_eq!(map.mode(), "level_03_day_4.options");
+        assert_eq!(map.project_name(SourceBuild::V010b), "v010b_soc_mp_pool/day_4");
+        assert_eq!(map.output_project(SourceBuild::V010b), "projects/v010b_soc_mp_pool/day_4/client_project");
+        assert_eq!(map.variant(), "day_4");
+        assert_eq!(map.ramp_model(SourceBuild::V010b), "models/ported/v010b/srp/soc_mp_pool_ramps.model");
+        // The retail maps keep their established mode-2 names.
+        let factory = Map { id: 180, level: "level_03".into(), weather: "day".into(), ..Default::default() };
+        assert_eq!(factory.target_project(), "projects/level_03/day_2/client_project");
+        assert_eq!(factory.mode(), "level_03_day_2.options");
+        assert_eq!(factory.project_name(SourceBuild::V010b), "v010b_level_03/day_2");
+        let manifest: Manifest = serde_json::from_str(
+            r#"{"source_build": "0.10b", "donor_sha256": "a", "target_sha256": "b",
+                "maps": [{"id": 197, "level": "level_03", "weather": "day", "mode": 4,
+                          "donor_project": "soc_mp_pool", "height_ambient": true,
+                          "deathmatch": {"source": "s", "respawns": [[0, 0, 0, 0]]},
+                          "walker_ramps": [{"name": "r", "from": [0, 0, 0], "to": [4, 2, 0],
+                                            "width": 1, "reason": "ladder"}]}]}"#,
+        )
+        .unwrap();
+        assert!(manifest.maps[0].height_ambient && manifest.maps[0].walker_ramps.len() == 1);
+    }
+
+    #[test]
+    fn deathmatch_points_serve_both_teams_with_native_rules_and_no_zones() {
+        let template = named(vec![
+            ("position", ConfigValue::Float3([70.0, 1.0, 12.0])),
+            ("rotation", ConfigValue::Float3([3.1, 1.4, 3.1])),
+            ("team", ConfigValue::Integer(1)),
+            ("invulnerability_time", ConfigValue::Integer(6)),
+            ("enemy_check_radius", ConfigValue::Float(1.2)),
+            ("ally_zones", named(vec![])),
+            ("enemy_zones", named(vec![])),
+            ("name", ConfigValue::String("respawn_point(13)".into())),
+        ]);
+        let target = named(vec![(
+            "server_objects",
+            named(vec![("respawn_points", ConfigValue::Indexed(vec![template]))]),
+        )]);
+        let map = dm_map();
+        let mut notes = Vec::new();
+        let groups =
+            early::deathmatch_groups(map.deathmatch.as_ref().unwrap(), &target, "p", &mut notes).unwrap();
+        let ConfigValue::Named(fields) = &groups else { panic!() };
+        assert_eq!(fields.len(), 1, "only respawn points survive");
+        let points = array(groups.named("respawn_points").unwrap()).unwrap();
+        assert_eq!(points.len(), 4);
+        let teams: Vec<_> = points.iter().map(|p| p.named("team").cloned()).collect();
+        assert_eq!(
+            teams,
+            [0, 0, 1, 1].map(|t| Some(ConfigValue::Integer(t))).to_vec()
+        );
+        assert_eq!(points[1].named("position"), Some(&ConfigValue::Float3([3.0, 5.35, 4.0])));
+        assert_eq!(points[1].named("rotation"), Some(&ConfigValue::Float3([0.0, -1.0, 0.0])));
+        assert_eq!(points[3].named("invulnerability_time"), Some(&ConfigValue::Integer(6)));
+        assert!(points.iter().all(|p| p.named("ally_zones").is_none() && p.named("enemy_zones").is_none()));
+        // Mode 4 validation: both teams, and no battery objectives anywhere.
+        let project = named(vec![
+            ("client_objects", ConfigValue::Indexed(vec![])),
+            ("server_objects", groups.clone()),
+        ]);
+        validate_deathmatch(&project).unwrap();
+        let mut with_collector = project.clone();
+        with_collector
+            .set_path(
+                "server_objects.victory_items_containers",
+                ConfigValue::Indexed(vec![named(vec![])]),
+            )
+            .unwrap();
+        assert!(validate_deathmatch(&with_collector).is_err());
+    }
+
+    #[test]
+    fn ladder_ramp_slab_top_runs_through_both_landings() {
+        let check = |from: [f32; 3], to: [f32; 3]| {
+            let ramp = WalkerRamp { name: "r".into(), from, to, width: 1.0, reason: String::new(), planks: true };
+            let (rotation, half, centre) = ramp_box(&ramp).unwrap();
+            let r = primitive_rotation(rotation);
+            // Local x points from `from` to `to`; local y is the up-facing normal.
+            let d: [f32; 3] = std::array::from_fn(|i| to[i] - from[i]);
+            let len = (d[0] * d[0] + d[1] * d[1] + d[2] * d[2]).sqrt();
+            for i in 0..3 {
+                assert!((r[0][i] - d[i] / len).abs() < 1e-5, "{from:?}->{to:?} axis {i}");
+            }
+            assert!(r[1][1] > 0.5 && r[2][1].abs() < 1e-5, "normal up, width level");
+            // Top face centre (centre + normal * half thickness) is the midpoint.
+            for i in 0..3 {
+                let top = centre[i] + r[1][i] * half[1];
+                assert!((top - (from[i] + to[i]) * 0.5).abs() < 1e-5);
+            }
+            assert!((half[0] - (len * 0.5 + RAMP_OVERLAP)).abs() < 1e-5 && half[2] == 0.5);
+        };
+        check([16.0, -2.93, -39.0], [11.97, 0.0, -39.0]);
+        check([18.2, 0.0, -31.75], [25.64, 5.35, -31.75]);
+        check([21.0, 16.4, 8.0], [21.0, 19.0, 3.5]);
+        check([0.0, 0.0, 0.0], [3.0, 1.5, 3.0]);
+        let steep = WalkerRamp { name: "s".into(), from: [0.0; 3], to: [1.0, 2.0, 0.0], width: 1.0, reason: String::new(), planks: false };
+        assert!(ramp_box(&steep).is_err());
+    }
+
+    #[test]
+    fn planks_lie_on_the_ramp_side_by_side_and_cover_its_length() {
+        let ramp = WalkerRamp {
+            name: "pool_exit".into(),
+            from: [16.0, -2.93, -39.0],
+            to: [11.97, 0.0, -39.0],
+            width: 1.0,
+            reason: String::new(),
+            planks: true,
+        };
+        let (rotation, _, _) = ramp_box(&ramp).unwrap();
+        let r = primitive_rotation(rotation);
+        let length = 4.99_f32;
+        let planks = plank_strip(&ramp.name, ramp.from, r[0], r[1], length + 0.25, 3);
+        assert_eq!(planks.len(), 3 * 3, "three lanes of three 2 m boards");
+        for (position, euler, scale) in &planks {
+            let p = primitive_rotation(*euler);
+            // Each board's long axis stays within 2 degrees of the ramp and its
+            // face normal is the ramp normal; it rests on (just above) the slab top.
+            let along: f32 = (0..3).map(|i| p[1][i] * r[0][i]).sum();
+            assert!(along > 0.999, "{along}");
+            let up: f32 = (0..3).map(|i| p[2][i] * r[1][i]).sum();
+            assert!(up > 0.9999);
+            let height: f32 = (0..3).map(|i| (position[i] - ramp.from[i]) * r[1][i]).sum();
+            assert!((0.0..0.06).contains(&height), "{height}");
+            assert_eq!(*scale, [1.0, 1.0, 1.0]);
+        }
+        // Lanes spread across the width, not on top of each other.
+        let lateral: Vec<f32> = planks
+            .iter()
+            .step_by(3)
+            .map(|(p, _, _)| (0..3).map(|i| (p[i] - ramp.from[i]) * r[2][i]).sum())
+            .collect();
+        assert!((lateral[2] - lateral[0]).abs() > 0.5);
+        // Deterministic.
+        assert_eq!(plank_strip(&ramp.name, ramp.from, r[0], r[1], length + 0.25, 3), planks);
+        // A short cover is one stretched board per lane.
+        let lid = plank_strip("lid", [0.0; 3], [1.0, 0.0, 0.0], [0.0, 1.0, 0.0], 1.9, 7);
+        assert_eq!(lid.len(), 7);
+        assert!((lid[0].2[1] - 0.95).abs() < 1e-6);
     }
 }

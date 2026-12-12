@@ -14,7 +14,7 @@ use std::collections::BTreeMap;
 use std::fs;
 use std::path::{Path, PathBuf};
 
-use anyhow::{Context, Result, bail};
+use anyhow::{Context, Result, bail, ensure};
 
 use super::codec::archive::SocArchiveSet;
 
@@ -30,6 +30,15 @@ pub enum SocSource {
         root: PathBuf,
         /// Normalised relative path -> real path.
         index: BTreeMap<String, PathBuf>,
+    },
+    /// Loose `gamedata` files over a base source: a level folder recompiled
+    /// in the SDK, read with the game's own archives for everything else.
+    /// Opened from a directory holding `base` (the installation or tree)
+    /// and `overlay` (gamedata-relative files, e.g. `levels/<level>/...`).
+    Layered {
+        root: PathBuf,
+        index: BTreeMap<String, PathBuf>,
+        base: Box<SocSource>,
     },
 }
 
@@ -58,10 +67,24 @@ impl SocSource {
         Ok(Self::Directory { root, index })
     }
 
+    /// Open a layered source: `root/overlay` files over `root/base`.
+    pub fn open_layered(root: impl AsRef<Path>) -> Result<Self> {
+        let root = root.as_ref().to_path_buf();
+        let base = Self::open(root.join("base"))?;
+        let overlay = root.join("overlay");
+        let mut index = BTreeMap::new();
+        walk(&overlay, &overlay, &mut index)?;
+        ensure!(!index.is_empty(), "{} contains no files", overlay.display());
+        Ok(Self::Layered { root, index, base: Box::new(base) })
+    }
+
     /// Open whichever backend `root` is: an installation if it holds packed
     /// archives, an unpacked tree otherwise.
     pub fn open(root: impl AsRef<Path>) -> Result<Self> {
         let root = root.as_ref();
+        if root.join("base").is_dir() && root.join("overlay").is_dir() {
+            return Self::open_layered(root);
+        }
         let packed_at_root = fs::read_dir(root)
             .with_context(|| format!("listing {}", root.display()))?
             .filter_map(|entry| entry.ok())
@@ -94,7 +117,7 @@ impl SocSource {
 
     pub fn root(&self) -> &Path {
         match self {
-            Self::Archives { root, .. } | Self::Directory { root, .. } => root,
+            Self::Archives { root, .. } | Self::Directory { root, .. } | Self::Layered { root, .. } => root,
         }
     }
 
@@ -102,6 +125,7 @@ impl SocSource {
         match self {
             Self::Archives { set, .. } => set.contains(relative),
             Self::Directory { index, .. } => index.contains_key(&normalize(relative)),
+            Self::Layered { index, base, .. } => index.contains_key(&normalize(relative)) || base.contains(relative),
         }
     }
 
@@ -115,6 +139,10 @@ impl SocSource {
                     .with_context(|| format!("{relative} is missing from {}", root.display()))?;
                 fs::read(path).with_context(|| format!("reading {}", path.display()))
             }
+            Self::Layered { index, base, .. } => match index.get(&normalize(relative)) {
+                Some(path) => fs::read(path).with_context(|| format!("reading {}", path.display())),
+                None => base.read(relative),
+            },
         }
     }
 
@@ -183,6 +211,11 @@ impl SocSource {
         let names: Vec<String> = match self {
             Self::Archives { set, .. } => set.names().map(ToOwned::to_owned).collect(),
             Self::Directory { index, .. } => index.keys().cloned().collect(),
+            Self::Layered { index, base, .. } => {
+                let mut names: Vec<String> = index.keys().cloned().collect();
+                names.extend(base.levels().into_iter().map(|l| format!("levels/{l}/")));
+                names
+            }
         };
         let mut levels: Vec<String> = names
             .iter()
@@ -342,8 +375,11 @@ fn chain_bytes(info: DdsInfo, levels: u32) -> Result<usize> {
 /// texture cooker substitute its visible `missing texture` fallback:
 ///
 /// * the mip chain stops at the last complete 4x4 block, not at 1x1;
-/// * `dwPitchOrLinearSize` holds the *whole retained payload*, with
-///   `DDSD_LINEARSIZE` set;
+/// * `dwPitchOrLinearSize` holds every byte after the header -- the retained
+///   payload plus the colour-space byte below -- with `DDSD_PITCH` and
+///   `DDSD_LINEARSIZE` set, exactly as in every retail v0.100b and 0.26 DDS
+///   (flags 0xA100F). One byte short, 0.26's streamer reads the packed mip
+///   tail one byte early and distant mips render as colour noise;
 /// * one trailing byte follows the payload, carrying the colour space — 1 for
 ///   sRGB colour, 0 for linear data such as a normal map.
 ///
@@ -353,8 +389,16 @@ fn chain_bytes(info: DdsInfo, levels: u32) -> Result<usize> {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum NormalPacking {
     /// X-Ray `_bump`: `deffer_impl` reads `tex.wzyx`, so X is alpha, Y blue
-    /// and Z green.
+    /// and Z green. Its Y also points the other way: against the +V binormal
+    /// the converted vertices carry (as native v0.100b and 0.26 vertices do),
+    /// every X-Ray bump's Y runs opposite to every native normal map's, so the
+    /// relief along V is lit upside down. Horizontal grooves (stair risers,
+    /// plank joints) then read as ridges whose shading slides against the
+    /// geometry as the camera moves.
     XRayBump,
+    /// Clear Sky's terrain shader uses normalize((bump.wzy - .5) * (1,1,.5)).
+    /// Bake that stronger slope into a separate DXT5nm texture.
+    XRayTerrainBump,
     /// Plain RGB: X red, Y green, Z blue (F.E.A.R. `_n`).
     Rgb,
 }
@@ -372,7 +416,7 @@ pub fn repack_normal_dds(bytes: &[u8], packing: NormalPacking, label: &str) -> R
     static SEQUENCE: AtomicU64 = AtomicU64::new(0);
     let info = parse_dds(bytes, label)?;
     let swap = match packing {
-        NormalPacking::XRayBump => "green<=>blue",
+        NormalPacking::XRayBump | NormalPacking::XRayTerrainBump => "green<=>blue",
         NormalPacking::Rgb => "red<=>alpha",
     };
     // Beside the work, not in TMPDIR: a nix-shell TMPDIR is not always visible
@@ -387,15 +431,51 @@ pub fn repack_normal_dds(bytes: &[u8], packing: NormalPacking, label: &str) -> R
     let input = stem.with_extension("in.dds");
     let output = stem.with_extension("out.dds");
     fs::write(&input, bytes)?;
-    let result = std::process::Command::new("magick")
-        .arg(&input)
-        .args(["-channel-fx", swap, "-define", "dds:compression=dxt5"])
+    let raw = stem.with_extension("rgba");
+    let mut command = std::process::Command::new("magick");
+    if packing == NormalPacking::XRayTerrainBump {
+        let decoded = std::process::Command::new("magick")
+            .arg(format!("{}[0]", input.display()))
+            .args(["-depth", "8", "rgba:-"])
+            .output()
+            .context("decoding an X-Ray terrain normal map")?;
+        if !decoded.status.success() {
+            let _ = fs::remove_file(&input);
+            bail!(
+                "could not decode {label}: {}",
+                String::from_utf8_lossy(&decoded.stderr)
+            );
+        }
+        let mut pixels = decoded.stdout;
+        ensure!(
+            pixels.len() == info.width as usize * info.height as usize * 4,
+            "unexpected RGBA size for {label}"
+        );
+        for pixel in pixels.chunks_exact_mut(4) {
+            let converted = xray_terrain_normal((&*pixel).try_into().unwrap());
+            pixel.copy_from_slice(&converted);
+        }
+        fs::write(&raw, pixels)?;
+        command
+            .args([
+                "-size",
+                &format!("{}x{}", info.width, info.height),
+                "-depth",
+                "8",
+            ])
+            .arg(format!("rgba:{}", raw.display()));
+    } else {
+        command.arg(&input).args(["-channel-fx", swap]);
+    }
+    let result = command
+        .args(["-define", "dds:compression=dxt5"])
         .arg("-define")
         .arg(format!("dds:mipmaps={}", info.mip_levels.saturating_sub(1)))
         .arg(&output)
         .output()
         .context("starting ImageMagick to repack a normal map")?;
     let _ = fs::remove_file(&input);
+    let _ = fs::remove_file(&raw);
     if !result.status.success() {
         let _ = fs::remove_file(&output);
         bail!(
@@ -403,9 +483,56 @@ pub fn repack_normal_dds(bytes: &[u8], packing: NormalPacking, label: &str) -> R
             String::from_utf8_lossy(&result.stderr).trim()
         );
     }
-    let repacked = fs::read(&output)?;
+    let mut repacked = fs::read(&output)?;
     let _ = fs::remove_file(&output);
+    if packing == NormalPacking::XRayBump {
+        negate_dxt5_green(&mut repacked).with_context(|| format!("flipping the Y of {label}"))?;
+    }
     Ok(repacked)
+}
+
+/// Source WZY, doubled slope, and the target's opposite Y convention.
+/// Red and blue are unused by DXT5nm; keep them constant so BC3's colour
+/// endpoints spend their precision on the green (Y) channel.
+fn xray_terrain_normal(pixel: [u8; 4]) -> [u8; 4] {
+    let x = f32::from(pixel[3]) / 127.5 - 1.;
+    let y = f32::from(pixel[2]) / 127.5 - 1.;
+    let z = f32::from(pixel[1]) / 255. - 0.5;
+    let length = (x * x + y * y + z * z).sqrt().max(f32::EPSILON);
+    let encode = |v: f32| ((v / length * 0.5 + 0.5) * 255.).round().clamp(0., 255.) as u8;
+    [0, encode(-y), 0, encode(x)]
+}
+
+/// Negate the green channel (DXT5nm Y) of every block of a DXT5 chain,
+/// losslessly: 6-bit green g becomes 63 - g, whose 8-bit expansion is exactly
+/// 255 minus that of g, and the colour palette interpolates linearly between
+/// the endpoints. A block whose endpoint order flips is swapped and its
+/// indices remapped, so it keeps its order.
+pub fn negate_dxt5_green(bytes: &mut [u8]) -> Result<()> {
+    let info = parse_dds(bytes, "normal map")?;
+    ensure!(&info.four_cc == b"DXT5", "expected a DXT5 normal map, found {:?}", info.four_cc);
+    let end = 128 + chain_bytes(info, info.mip_levels.max(1))?;
+    ensure!(bytes.len() >= end, "DDS is shorter than its mip chain");
+    for block in bytes[128..end].chunks_exact_mut(16) {
+        let colour = &mut block[8..16];
+        let flip = |c: u16| (c & !0x07e0) | ((63 - ((c >> 5) & 63)) << 5);
+        let (c0, c1) = (u16::from_le_bytes([colour[0], colour[1]]), u16::from_le_bytes([colour[2], colour[3]]));
+        let (mut n0, mut n1) = (flip(c0), flip(c1));
+        let mut indices = u32::from_le_bytes(colour[4..8].try_into().unwrap());
+        if (c0 > c1) != (n0 > n1) && n0 != n1 {
+            std::mem::swap(&mut n0, &mut n1);
+            let mut remapped = 0_u32;
+            for texel in 0..16 {
+                let index = (indices >> (2 * texel)) & 3;
+                remapped |= [1, 0, 3, 2][index as usize] << (2 * texel);
+            }
+            indices = remapped;
+        }
+        colour[0..2].copy_from_slice(&n0.to_le_bytes());
+        colour[2..4].copy_from_slice(&n1.to_le_bytes());
+        colour[4..8].copy_from_slice(&indices.to_le_bytes());
+    }
+    Ok(())
 }
 
 pub fn canonicalize_dds(bytes: &[u8], info: DdsInfo, srgb: bool) -> Result<Vec<u8>> {
@@ -428,6 +555,7 @@ pub fn canonicalize_dds(bytes: &[u8], info: DdsInfo, srgb: bool) -> Result<Vec<u
     const DDSD_CAPS: u32 = 0x1;
     const DDSD_HEIGHT: u32 = 0x2;
     const DDSD_WIDTH: u32 = 0x4;
+    const DDSD_PITCH: u32 = 0x8;
     const DDSD_PIXELFORMAT: u32 = 0x1000;
     const DDSD_MIPMAPCOUNT: u32 = 0x2_0000;
     const DDSD_LINEARSIZE: u32 = 0x8_0000;
@@ -441,11 +569,12 @@ pub fn canonicalize_dds(bytes: &[u8], info: DdsInfo, srgb: bool) -> Result<Vec<u
         DDSD_CAPS
             | DDSD_HEIGHT
             | DDSD_WIDTH
+            | DDSD_PITCH
             | DDSD_PIXELFORMAT
             | DDSD_MIPMAPCOUNT
             | DDSD_LINEARSIZE,
     );
-    write(&mut output, 20, u32::try_from(payload)?);
+    write(&mut output, 20, u32::try_from(payload + 1)?);
     write(&mut output, 28, levels);
     output[32..76].fill(0);
 
@@ -486,6 +615,36 @@ pub fn parse_dds(bytes: &[u8], label: &str) -> Result<DdsInfo> {
 mod tests {
     use super::*;
 
+    #[test]
+    fn terrain_normal_preserves_xrays_doubled_slope_and_target_handedness() {
+        for source in [
+            [0, 255, 128, 128],
+            [15, 240, 160, 200],
+            [90, 240, 96, 56],
+            [255, 200, 180, 80],
+        ] {
+            let encoded = xray_terrain_normal(source);
+            let x = f32::from(encoded[3]) / 127.5 - 1.;
+            // The target shader negates Y when it unpacks DXT5nm.
+            let y = -(f32::from(encoded[1]) / 127.5 - 1.);
+            let actual = [x, y, (1. - x * x - y * y).max(0.).sqrt()];
+            let mut expected = [
+                f32::from(source[3]) / 255. - 0.5,
+                f32::from(source[2]) / 255. - 0.5,
+                (f32::from(source[1]) / 255. - 0.5) * 0.5,
+            ];
+            let length = expected.iter().map(|v| v * v).sum::<f32>().sqrt();
+            for value in &mut expected {
+                *value /= length;
+            }
+            let dot = actual.iter().zip(expected).map(|(a, b)| a * b).sum::<f32>();
+            assert!(
+                dot > 0.999,
+                "source {source:?}, encoded {encoded:?}, dot {dot}"
+            );
+        }
+    }
+
     fn dds(width: u32, height: u32, mips: u32, four_cc: &[u8; 4]) -> Vec<u8> {
         let mut bytes = vec![0_u8; 128];
         bytes[0..4].copy_from_slice(b"DDS ");
@@ -495,6 +654,62 @@ mod tests {
         bytes[28..32].copy_from_slice(&mips.to_le_bytes());
         bytes[84..88].copy_from_slice(four_cc);
         bytes
+    }
+
+    #[test]
+    fn negating_dxt5_green_flips_y_exactly_and_keeps_the_rest() {
+        let expand = |g: u16| ((g << 2) | (g >> 4)) as i32;
+        let decode = |block: &[u8], texel: usize| {
+            let c0 = u16::from_le_bytes([block[8], block[9]]);
+            let c1 = u16::from_le_bytes([block[10], block[11]]);
+            let (g0, g1) = (expand((c0 >> 5) & 63), expand((c1 >> 5) & 63));
+            let (r0, r1) = (expand5((c0 >> 11) & 31), expand5((c1 >> 11) & 31));
+            let index = (u32::from_le_bytes(block[12..16].try_into().unwrap()) >> (2 * texel)) & 3;
+            let mix = |a: i32, b: i32| match index {
+                0 => a * 3,
+                1 => b * 3,
+                2 => 2 * a + b,
+                _ => a + 2 * b,
+            };
+            (mix(r0, r1), mix(g0, g1))
+        };
+        fn expand5(r: u16) -> i32 {
+            ((r << 3) | (r >> 2)) as i32
+        }
+        // Two blocks: one whose endpoint order survives the flip (red decides)
+        // and one whose order flips (equal red, green decides).
+        let mut texture = dds(8, 4, 1, b"DXT5");
+        let alpha = [200_u8, 40, 0x24, 0x49, 0x92, 0x24, 0x49, 0x92];
+        for (c0, c1) in [
+            ((20_u16 << 11) | (50 << 5) | 4, (3_u16 << 11) | (10 << 5) | 30),
+            ((5_u16 << 11) | (50 << 5) | 4, (5_u16 << 11) | (10 << 5) | 30),
+        ] {
+            texture.extend(alpha);
+            texture.extend(c0.to_le_bytes());
+            texture.extend(c1.to_le_bytes());
+            texture.extend(0xe4e4_e4e4_u32.to_le_bytes());
+        }
+        texture.push(0);
+        let before = texture.clone();
+        negate_dxt5_green(&mut texture).unwrap();
+        assert_eq!(texture[..136], before[..136], "header and X untouched");
+        assert_eq!(texture[144..152], before[144..152], "X untouched");
+        assert_eq!(texture.last(), Some(&0));
+        for block in [128, 144] {
+            let (b, a) = (&before[block..block + 16], &texture[block..block + 16]);
+            assert!(u16::from_le_bytes([a[8], a[9]]) > u16::from_le_bytes([a[10], a[11]]), "order kept");
+            for texel in 0..16 {
+                let ((red_before, green_before), (red_after, green_after)) =
+                    (decode(b, texel), decode(a, texel));
+                assert_eq!(red_after, red_before, "block {block} texel {texel}");
+                assert_eq!(green_after, 3 * 255 - green_before, "block {block} texel {texel}");
+            }
+        }
+        negate_dxt5_green(&mut texture).unwrap();
+        assert_eq!(texture, before, "an involution");
+        let mut dxt1 = dds(4, 4, 1, b"DXT1");
+        dxt1.extend([0; 8]);
+        assert!(negate_dxt5_green(&mut dxt1).is_err());
     }
 
     #[test]

@@ -8,7 +8,7 @@ import time
 from pathlib import Path
 
 
-def capture(control, poses, output, timeout=30):
+def capture(control, poses, output, timeout=30, size=(1280, 720)):
     names = [p['name'] for p in poses]
     if len(names) != len(set(names)):
         raise ValueError('duplicate pose names')
@@ -23,11 +23,11 @@ def capture(control, poses, output, timeout=30):
         destination = (output / (name + '.bmp')).resolve()
         if destination.exists():
             raise FileExistsError(destination)
-        values = pose['position'] + pose['forward'] + [pose.get('fov', 65), pose.get('aspect', 1280/720), pose.get('near', .05), pose.get('far', 500)]
+        values = pose['position'] + pose['forward'] + [pose.get('fov', 65), pose.get('aspect', size[0]/size[1]), pose.get('near', .05), pose.get('far', 500)]
         if len(values) != 10 or not all(math.isfinite(v) for v in values):
             raise ValueError('invalid camera values')
         temporary = control.with_suffix('.tmp')
-        mode = 1 if pose.get('buffers', True) else 2
+        mode = pose.get('mode', 1 if pose.get('buffers', True) else 2)
         temporary.write_text(f'{request} {mode} ' + ' '.join(map(str, values)) + f" {pose.get('settle_ms', 3000)}\nZ:" + str(destination).replace('/', '\\') + '\n')
         temporary.replace(control)
         deadline = time.monotonic() + timeout
@@ -39,14 +39,14 @@ def capture(control, poses, output, timeout=30):
                 if not destination.is_file() or destination.stat().st_size < 54:
                     raise RuntimeError('hook acknowledged a missing image')
                 for actual, expected in zip(status['position'], pose['position']):
-                    if abs(actual - expected) > .001:
+                    if mode != 3 and abs(actual - expected) > .001:
                         raise RuntimeError('captured camera position differs from request')
-                if any(abs(a-b) > .001 for a, b in zip(status['forward'], pose['forward'])):
+                if mode != 3 and any(abs(a-b) > .001 for a, b in zip(status['forward'], pose['forward'])):
                     raise RuntimeError('captured camera direction differs from request')
-                if abs(status['fov'] - pose.get('fov', 65)) > .001:
+                if mode != 3 and abs(status['fov'] - pose.get('fov', 65)) > .001:
                     raise RuntimeError('captured field of view differs from request')
-                if (status['width'], status['height']) != (1280, 720):
-                    raise RuntimeError('expected a 1280x720 backbuffer; run viewport.exe')
+                if (status['width'], status['height']) != tuple(size):
+                    raise RuntimeError(f'expected a {size[0]}x{size[1]} backbuffer; run viewport.exe')
                 record = {'pose': pose, 'status': status, 'image': str(destination),
                           'sha256': hashlib.sha256(destination.read_bytes()).hexdigest()}
                 (output / (name + '.json')).write_text(json.dumps(record, indent=2) + '\n')
