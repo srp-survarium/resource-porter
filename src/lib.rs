@@ -8,6 +8,7 @@ pub mod bandit_026;
 pub mod body_fit;
 pub mod binary_config;
 pub mod bundle_reuse;
+pub mod clip_pose_patch;
 pub mod collision_check;
 pub mod config_patch;
 pub mod content_pack;
