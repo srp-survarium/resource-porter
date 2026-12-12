@@ -41,8 +41,9 @@ pub mod modules;
 pub mod resources;
 pub mod animation_set;
 pub mod tactical;
+pub mod reverb;
 
-pub use build::{BuildReport, build, conform_material, environment_layer};
+pub use build::{BuildReport, build, conform_material, relayer_bundle};
 pub use config::conform;
 pub use donor::strip_mesh_statistics;
 
