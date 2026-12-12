@@ -1190,6 +1190,14 @@ pub(crate) fn bind_pose_origins(bytes: &[u8], label: &str) -> Result<Vec<(String
         .collect())
 }
 
+/// Each bone of a bind pose and its frame, row by row.
+pub(crate) fn bind_pose_frames(bytes: &[u8], label: &str) -> Result<Vec<(String, Vec<f32>)>> {
+    Ok(parse_bind_pose(bytes, label)?
+        .into_iter()
+        .map(|bone| (bone.name, bone.frame.0.iter().flatten().copied().collect()))
+        .collect())
+}
+
 fn parse_bind_pose(bytes: &[u8], label: &str) -> Result<Vec<BindBone>> {
     let count = usize::from(read_u16(bytes, 0)?);
     let mut offset = 2_usize;
@@ -2245,7 +2253,7 @@ fn packed_basis(mut vector: [f32; 3], alpha: u8) -> u32 {
         | component(vector[2])
 }
 
-fn quantized_uv_fraction(value: f32) -> u8 {
+pub(crate) fn quantized_uv_fraction(value: f32) -> u8 {
     let rebased = value * 1024.0;
     let primary = rebased.floor().clamp(-32768.0, 32767.0);
     (255.5 * (rebased - primary)).floor().clamp(0.0, 255.0) as u8

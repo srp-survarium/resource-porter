@@ -4,6 +4,7 @@ use std::path::PathBuf;
 use anyhow::{Context, Result};
 use clap::{Parser, Subcommand};
 use vostok_resource_porter::armor;
+use vostok_resource_porter::armour_069d;
 use vostok_resource_porter::config_patch;
 use vostok_resource_porter::dependency;
 use vostok_resource_porter::map_compare;
@@ -44,6 +45,9 @@ enum Command {
         db: PathBuf,
         #[arg(long, default_value = "")]
         prefix: String,
+        /// Also each file's size and stored CRC-32, tab-separated.
+        #[arg(long)]
+        long: bool,
     },
     /// Print archive metadata for one virtual resource path.
     Stat {
@@ -218,6 +222,132 @@ enum Command {
         #[arg(long)]
         output: Option<PathBuf>,
     },
+    /// Port later builds' weapons to v0.26g from a port manifest
+    /// (`ports/weapons-*.json`; docs/weapons-026.md): a bundle for
+    /// `pack from-bundle`.
+    PortWeapons {
+        #[arg(long)]
+        manifest: PathBuf,
+        /// The donor build: a resources.db or a `.split` list of volumes.
+        #[arg(long)]
+        donor: PathBuf,
+        /// The stock 0.26g resources.db.
+        #[arg(long)]
+        target_db: PathBuf,
+        /// The patches players have, in mount order.
+        #[arg(long)]
+        target_patch: Vec<PathBuf>,
+        #[arg(long)]
+        output: PathBuf,
+    },
+    /// A 0.69d0 weapon port: `port-weapons` with 0.69d0 as the donor (its
+    /// guns' composed models, PBR materials) and its sidecar
+    /// (`ports/donor-weapons-*.json`: rigs, modules left out, new rounds).
+    #[command(name = "port-weapons-069d")]
+    PortWeapons069d {
+        #[arg(long)]
+        manifest: PathBuf,
+        /// The donor sidecar.
+        #[arg(long)]
+        donor_spec: PathBuf,
+        /// An archive of the 0.69d0 files the guns draw, with
+        /// `gameplay/game.options` (`scripts/weapons-069d-donor.py`).
+        #[arg(long)]
+        donor: PathBuf,
+        #[arg(long)]
+        target_db: PathBuf,
+        #[arg(long)]
+        target_patch: Vec<PathBuf>,
+        #[arg(long)]
+        output: PathBuf,
+    },
+    /// 0.69d0's module system for 0.26g's guns (docs/modules-069d-026.md): each sidecar gun's
+    /// whole and bare bodies, every module as a static model, the modules table and the check
+    /// against 0.69d0.
+    PortModules {
+        /// The bundle's id (the pack's).
+        #[arg(long)]
+        id: String,
+        /// The remodel sidecar (skhid-srp's scripts/remodel-069/remodel-069d.json).
+        #[arg(long)]
+        donor_spec: PathBuf,
+        /// The live items of the sidecar's guns (items.tsv beside it).
+        #[arg(long)]
+        items: PathBuf,
+        /// Camouflage items that dress a live weapon as one of 0.69d0's paints of it (skhid-srp's
+        /// scripts/weapon-own-camo/camouflages.tsv): a gun record each, keyed by its own dict id,
+        /// after the live items'.
+        #[arg(long)]
+        paints: Option<PathBuf>,
+        /// The fitted modules' dict ids (skhid-srp's scripts/weapon-modules/ids.tsv).
+        #[arg(long)]
+        ids: PathBuf,
+        /// Only these 0.69d0 items (a quick build).
+        #[arg(long)]
+        only: Vec<String>,
+        /// The scope pairs released before the modules table (skhid-srp's
+        /// scripts/scope-fits/released-pairs.tsv): one 0.69d0 does not give is a legacy row.
+        #[arg(long)]
+        released: Option<PathBuf>,
+        /// A folder for the check's pictures: each gun and fit as 0.69d0 places it (left) and
+        /// as the table and the bundle draw it (right), <item>/<module>.png.
+        #[arg(long)]
+        renders: Option<PathBuf>,
+        #[arg(long)]
+        donor: PathBuf,
+        #[arg(long)]
+        target_db: PathBuf,
+        #[arg(long)]
+        target_patch: Vec<PathBuf>,
+        #[arg(long)]
+        output: PathBuf,
+    },
+    /// Live guns remodelled on 0.69d0's models (`donor_069d::remodel_069d`):
+    /// the sidecar's guns, each at its `model_path`; models, materials and
+    /// textures only, for `pack from-bundle`.
+    #[command(name = "remodel-weapons-069d")]
+    RemodelWeapons069d {
+        /// The bundle's id (the pack's).
+        #[arg(long)]
+        id: String,
+        /// The sidecar (`ports/remodel-*.json`).
+        #[arg(long)]
+        donor_spec: PathBuf,
+        #[arg(long)]
+        donor: PathBuf,
+        #[arg(long)]
+        target_db: PathBuf,
+        #[arg(long)]
+        target_patch: Vec<PathBuf>,
+        #[arg(long)]
+        output: PathBuf,
+    },
+    /// A side view of a model's meshes (`<model>/render/*/converted_model`
+    /// of a folder): a weapon's verification render.
+    RenderWeapon {
+        /// The model folder (`.../<name>.skinned_model` or `.model`).
+        #[arg(long)]
+        model: PathBuf,
+        #[arg(long, default_value_t = 1200)]
+        width: usize,
+        #[arg(long)]
+        output: PathBuf,
+    },
+    /// Compare a weapon bundle with files players have (a patch), file by
+    /// file; exits non-zero on an unexplained difference.
+    CompareWeapons {
+        #[arg(long)]
+        bundle: PathBuf,
+        /// The archive (or archives, laid over one another) to compare with.
+        #[arg(long, required = true)]
+        reference: Vec<PathBuf>,
+        /// Known differences (`ports/*.known.tsv`).
+        #[arg(long)]
+        known: Option<PathBuf>,
+        /// Writes every row here (TSV).
+        #[arg(long)]
+        report: Option<PathBuf>,
+    },
     /// Build a new-weapon overlay bundle from a declarative manifest.
     BuildWeapon {
         #[arg(long)]
@@ -243,6 +373,25 @@ enum Command {
         donor_texture_dir: Option<PathBuf>,
         #[arg(long)]
         target_db: PathBuf,
+        #[arg(long)]
+        output: PathBuf,
+    },
+    /// Bring 0.69d armour pieces (models, materials, textures) to the native
+    /// 0.26g player, at the donor's paths, measuring their fit (a manifest of
+    /// `ports/survarium-069d-*-to-026g.json`).
+    #[command(name = "build-armour-069d")]
+    BuildArmour069d {
+        #[arg(long)]
+        manifest: PathBuf,
+        /// The 0.69d resources the pieces use, extracted at their archive paths.
+        #[arg(long)]
+        source_root: PathBuf,
+        /// The stock 0.26g resources.db.
+        #[arg(long)]
+        target_db: PathBuf,
+        /// Released `resources.db.patch_<n>` over it (repeatable).
+        #[arg(long = "patch")]
+        patches: Vec<PathBuf>,
         #[arg(long)]
         output: PathBuf,
     },
@@ -1091,10 +1240,13 @@ fn main() -> Result<()> {
             println!("unique_paths={}", archive.paths().count());
             println!("stored_bytes={stored_bytes}");
         }
-        Command::List { db, prefix } => {
+        Command::List { db, prefix, long } => {
             let archive = ResourceDb::open(db)?;
             for path in archive.paths_with_prefix(&prefix) {
-                println!("{path}");
+                match archive.entry(path).filter(|_| long) {
+                    Some((_, entry)) => println!("{path}\t{}\t{:08x}", entry.size, entry.hash),
+                    None => println!("{path}"),
+                }
             }
         }
         Command::Stat { db, path } => {
@@ -1337,6 +1489,199 @@ fn main() -> Result<()> {
                 println!("{json}");
             }
         }
+        Command::PortWeapons {
+            manifest,
+            donor,
+            target_db,
+            target_patch,
+            output,
+        } => {
+            use vostok_resource_porter::weapons_026::{donor::ArchiveDonor, manifest::WeaponPort};
+            let port = WeaponPort::load(&manifest)?;
+            let mut donor = ArchiveDonor::open(&donor, port.donor_build)?;
+            let mut layers = vec![target_db];
+            layers.extend(target_patch);
+            let report =
+                vostok_resource_porter::weapons_026::build(&port, &mut donor, &layers, &output)?;
+            for (config, notes) in &report.notes {
+                for note in notes {
+                    println!("{config}: {note}");
+                }
+            }
+            println!(
+                "Built {}: {} files, {} reused from the target",
+                port.id, report.files, report.reused
+            );
+        }
+        Command::PortWeapons069d {
+            manifest,
+            donor_spec,
+            donor,
+            target_db,
+            target_patch,
+            output,
+        } => {
+            use vostok_resource_porter::weapons_026::{donor_069d, manifest::WeaponPort};
+            let port = WeaponPort::load(&manifest)?;
+            let spec = donor_069d::Spec069::load(&donor_spec)?;
+            let mut layers = vec![target_db];
+            layers.extend(target_patch);
+            let report = donor_069d::build_069d(&port, &spec, &donor, &layers, &output)?;
+            for (config, notes) in &report.notes {
+                for note in notes {
+                    println!("{config}: {note}");
+                }
+            }
+            println!(
+                "Built {}: {} files, {} reused from the target",
+                port.id, report.files, report.reused
+            );
+        }
+        Command::PortModules {
+            id,
+            donor_spec,
+            items,
+            paints,
+            ids,
+            only,
+            released,
+            renders,
+            donor,
+            target_db,
+            target_patch,
+            output,
+        } => {
+            use vostok_resource_porter::weapons_026::donor_069d::{self, modules};
+            let released = released.map(|path| modules::read_released(&path)).transpose()?.unwrap_or_default();
+            let spec = donor_069d::Spec069::load(&donor_spec)?;
+            modules::refuse_typed_offsets(&spec)?;
+            let mut layers = vec![target_db];
+            layers.extend(target_patch);
+            let mut items = modules::read_items(&items)?;
+            if let Some(paints) = paints {
+                items.extend(modules::read_paints(&paints)?);
+            }
+            let report = modules::port_modules(
+                &id,
+                &spec,
+                &items,
+                &modules::read_ids(&ids)?,
+                &only,
+                &released,
+                renders.as_deref(),
+                &donor,
+                &layers,
+                &output,
+            )?;
+            let failures: Vec<_> = report.failures().collect();
+            for c in &failures {
+                println!("FAIL {} + {}: {} {} mm {}", c.gun, c.fit, c.what, c.mm, c.note);
+            }
+            for module in &report.without_item {
+                println!("no item: {module}");
+            }
+            for l in &report.lost {
+                println!("LOST {} + scope {}: {}", l.gun, l.scope, l.why);
+            }
+            let worst = |nth: usize| report.centres.iter().map(|c| c.off_mrad[nth]).fold(0.0, f64::max);
+            println!(
+                "Scopes: {} optics, {} legacy rows, {} released pairs lost; {} reticles, off the eye's line at most {} mrad at rest, {} and {} through the idle clip",
+                report.optics.len(),
+                report.legacy.len(),
+                report.lost.len(),
+                report.centres.len(),
+                worst(0),
+                worst(1),
+                worst(2)
+            );
+            let second: Vec<_> = report.centres.iter().filter(|c| c.second_sight.is_some()).collect();
+            let sides = report.guns.values().flat_map(|g| &g.plan.fits).filter(|f| f.kind == donor_069d::plan::Kind::SecondSight).count();
+            println!(
+                "Second sights: {sides} fits a side on {} guns; {} reticles, off the second eye's line at most {} mrad at rest",
+                report.guns.values().filter(|g| g.plan.fits.iter().any(|f| f.kind == donor_069d::plan::Kind::SecondSight)).count(),
+                second.len(),
+                second.iter().map(|c| c.off_mrad[0]).fold(0.0, f64::max)
+            );
+            println!(
+                "Built {id}: {} guns ({} items), {} module rows, a table of {} bytes, {} files; {} checks, {} over {} mm",
+                report.guns.len(),
+                report.items.len(),
+                report.modules,
+                report.table_bytes,
+                report.files,
+                report.checks.len(),
+                failures.len(),
+                modules::LIMIT * 1000.0
+            );
+        }
+        Command::RemodelWeapons069d {
+            id,
+            donor_spec,
+            donor,
+            target_db,
+            target_patch,
+            output,
+        } => {
+            use vostok_resource_porter::weapons_026::donor_069d;
+            let spec = donor_069d::Spec069::load(&donor_spec)?;
+            let mut layers = vec![target_db];
+            layers.extend(target_patch);
+            let files = donor_069d::remodel_069d(&id, &spec, &donor, &layers, &output)?;
+            println!(
+                "Built {id}: {} guns remodelled, {files} files",
+                spec.guns.len()
+            );
+        }
+        Command::RenderWeapon {
+            model,
+            width,
+            output,
+        } => {
+            use vostok_resource_porter::weapons_026::modules::{Mesh, png, render_side};
+            let mut meshes = vec![];
+            for entry in std::fs::read_dir(model.join("render"))? {
+                let path = entry?.path().join("converted_model");
+                if path.is_file() {
+                    meshes.push(Mesh::parse(&std::fs::read(&path)?)?);
+                }
+            }
+            anyhow::ensure!(!meshes.is_empty(), "{} has no meshes", model.display());
+            let parts: Vec<_> = meshes
+                .iter()
+                .map(|m| {
+                    (
+                        m.positions.as_slice(),
+                        m.triangles.as_slice(),
+                        [190u8, 190, 180],
+                    )
+                })
+                .collect();
+            let (w, h, rgba) = render_side(&parts, width)?;
+            std::fs::write(&output, png(w, h, &rgba)?)?;
+            println!("{}: {w}x{h}", output.display());
+        }
+        Command::CompareWeapons {
+            bundle,
+            reference,
+            known,
+            report,
+        } => {
+            use vostok_resource_porter::weapons_026::compare;
+            let known = match known {
+                Some(path) => compare::load_known(&path)?,
+                None => Vec::new(),
+            };
+            let mut reference = ResourceDb::open_layers(&reference)?;
+            let result = compare::compare(&bundle.join("overlay"), &mut reference, &known)?;
+            if let Some(path) = report {
+                std::fs::write(path, result.tsv())?;
+            }
+            print!("{}", result.summary());
+            let unexplained = result.unexplained().count();
+            if unexplained > 0 {
+                anyhow::bail!("{unexplained} unexplained differences");
+            }
+        }
         Command::BuildWeapon {
             manifest,
             donor_db,
@@ -1371,6 +1716,17 @@ fn main() -> Result<()> {
             println!("asset={}", record.asset_id);
             println!("files={}", record.files.len());
             println!("armor_dict_ids={:?}", record.armor_dict_ids);
+            println!("bundle={}", output.display());
+        }
+        Command::BuildArmour069d {
+            manifest,
+            source_root,
+            target_db,
+            patches,
+            output,
+        } => {
+            let manifest = armour_069d::Manifest::load(&manifest)?;
+            armour_069d::build(&manifest, &source_root, &target_db, &patches, &output)?;
             println!("bundle={}", output.display());
         }
         Command::BuildStk2Content {

@@ -236,6 +236,97 @@ fn replace_file_detects_drift() {
 }
 
 #[test]
+fn a_pack_replaces_over_the_file_of_a_pack_it_requires() {
+    let fixture = Fixture::new();
+    let lower = fixture.pack(
+        "lower",
+        json!([{"op": "replace_file", "path": TEXTURE, "base_sha256": sha256_hex(b"stock texture")}]),
+        &[(&format!("files/{TEXTURE}"), b"lower texture")],
+    );
+    let over = |id: &str, base: &[u8], requires: Json| {
+        fixture.pack_with(
+            id,
+            json!([{"op": "replace_file", "path": TEXTURE, "base_sha256": sha256_hex(base)}]),
+            &[(&format!("files/{TEXTURE}"), b"upper texture")],
+            json!({"requires": requires}),
+        )
+    };
+    // Without `requires` the two replaces conflict, as before.
+    let stranger = over("stranger", b"lower texture", json!([]));
+    assert!(
+        error_text(check(&[lower.clone(), stranger], None, &[]))
+            .contains("both add or replace misc/stock/body.bin")
+    );
+    // A pack that requires the lower one names the lower pack's bytes...
+    let stale = over("stale", b"stock texture", json!(["lower"]));
+    assert!(
+        error_text(fixture.check(&[lower.clone(), stale]))
+            .contains("drift: lower's misc/stock/body.bin")
+    );
+    // ...and its file wins; the base's own drift check still holds below it.
+    let upper = over("upper", b"lower texture", json!(["lower"]));
+    fixture.check(&[lower.clone(), upper.clone()]).unwrap();
+    let record = fixture
+        .compose("layered", &[lower.clone(), upper.clone()])
+        .unwrap();
+    assert_eq!(record.replaced_files, vec![TEXTURE.to_owned()]);
+    assert_eq!(
+        fixture.output("layered").read(TEXTURE).unwrap(),
+        b"upper texture"
+    );
+    let output_db = fixture.temp.path().join("layered.db");
+    verify(&output_db, &[], &[lower.clone(), upper.clone()]).unwrap();
+    // The lower pack alone is not what that database holds.
+    assert!(
+        error_text(verify(&output_db, &[], std::slice::from_ref(&lower)))
+            .contains("differs from the pack's file")
+    );
+    let drifted_base = fixture.pack(
+        "lower-drifted",
+        json!([{"op": "replace_file", "path": TEXTURE, "base_sha256": sha256_hex(b"older texture")}]),
+        &[(&format!("files/{TEXTURE}"), b"lower texture")],
+    );
+    let upper_of_drifted = over(
+        "upper-of-drifted",
+        b"lower texture",
+        json!(["lower-drifted"]),
+    );
+    assert!(
+        error_text(fixture.check(&[drifted_base, upper_of_drifted]))
+            .contains("drift: base misc/stock/body.bin")
+    );
+}
+
+#[test]
+fn a_pack_replaces_over_a_file_a_required_pack_adds() {
+    let fixture = Fixture::new();
+    let new = "misc/ported/new.bin";
+    let adder = fixture.pack(
+        "adder",
+        json!([{"op": "add_file", "path": new}]),
+        &[(&format!("files/{new}"), b"added")],
+    );
+    let upper = fixture.pack_with(
+        "upper",
+        json!([{"op": "replace_file", "path": new, "base_sha256": sha256_hex(b"added")}]),
+        &[(&format!("files/{new}"), b"replaced")],
+        json!({"requires": ["adder"]}),
+    );
+    let record = fixture
+        .compose("over-add", &[adder.clone(), upper.clone()])
+        .unwrap();
+    assert_eq!(record.added_files, vec![new.to_owned()]);
+    assert!(record.replaced_files.is_empty());
+    assert_eq!(fixture.output("over-add").read(new).unwrap(), b"replaced");
+    verify(
+        &fixture.temp.path().join("over-add.db"),
+        &[],
+        &[adder, upper],
+    )
+    .unwrap();
+}
+
+#[test]
 fn config_set_edits_fields_and_conflicts_on_different_values() {
     let fixture = Fixture::new();
     let set = |value: Json| json!([{"op": "config_set", "path": ITEM, "values": {"parameters.armor": value}}]);
@@ -379,7 +470,7 @@ fn icon_png(dir: &Path, name: &str, fill: u8) -> (String, Vec<u8>) {
     let pixels = icon(fill);
     let path = dir.join(name);
     fs::create_dir_all(path.parent().unwrap()).unwrap();
-    atlas::write_icon_png(&path, &pixels).unwrap();
+    atlas::write_icon_png(&path, &pixels, atlas::EQUIPMENT_GRID).unwrap();
     (
         fs::read(&path).unwrap().len().to_string(),
         fs::read(path).unwrap(),
@@ -1148,4 +1239,142 @@ fn an_icon_redraws_only_the_cell_it_names() {
         &[("icons/i.png", &blue)],
     );
     assert!(error_text(fixture.check(&[empty])).contains("empty cell"));
+}
+
+/// A bundle that draws into the weapon atlas becomes an `atlas_icons_add` of
+/// that atlas; the equipment atlas is left alone.
+#[test]
+fn from_bundle_finds_the_weapon_icon_atlas() {
+    let temp = TempDir::new().unwrap();
+    let tree = temp.path().join("base-tree");
+    write(
+        &tree,
+        DICTIONARY,
+        &dictionary(json!([item_entry(3, ITEM)]), json!([])),
+    );
+    write(
+        &tree,
+        &localization_path("english"),
+        &localization(json!({"st_stock": "Stock"})),
+    );
+    let weapons = "LobbyMenu_WeaponIcons";
+    let base_swf =
+        atlas::tests::synthetic_swf_with(&[(atlas::DEFAULT_SYMBOL, 342, 182), (weapons, 513, 728)]);
+    write(&tree, atlas::DEFAULT_SWF, &base_swf);
+    let base = temp.path().join("base.db");
+    crate::archive::write_folder(&tree, &base).unwrap();
+
+    let bundle = temp.path().join("bundle");
+    let mut swf = atlas::Swf::parse(&base_swf).unwrap();
+    let mut bitmap = swf.bitmap(weapons).unwrap();
+    bitmap.put_cell(7, 3, &icon(77)).unwrap();
+    swf.set_bitmap(weapons, &bitmap).unwrap();
+    let bytes = swf.to_bytes().unwrap();
+    write(&bundle.join("overlay"), atlas::DEFAULT_SWF, &bytes);
+    write(
+        &bundle,
+        "port-manifest.json",
+        &serde_json::to_vec(&json!({"asset_id": "rifles", "files": [
+            {"path": atlas::DEFAULT_SWF, "sha256": sha256_hex(&bytes), "size": bytes.len(), "source": "test"}
+        ]}))
+        .unwrap(),
+    );
+    let output = temp.path().join("pack");
+    let manifest = from_bundle(&FromBundleOptions {
+        base_db: &base,
+        base_patches: &[],
+        build_base_db: None,
+        bundle: &bundle,
+        output: &output,
+        id: "rifles",
+        version: "1",
+    })
+    .unwrap();
+    let operations = serde_json::to_value(&manifest.operations).unwrap();
+    assert_eq!(operations.as_array().unwrap().len(), 1, "{operations}");
+    assert_eq!(operations[0]["op"], "atlas_icons_add");
+    assert_eq!(operations[0]["symbol"], weapons);
+    assert_eq!(operations[0]["icons"][0]["row"], 7);
+    assert_eq!(operations[0]["icons"][0]["col"], 3);
+
+    let installed = temp.path().join("out.db");
+    compose(&ComposeOptions {
+        base_db: &base,
+        packs: &[output],
+        work_dir: &temp.path().join("work"),
+        output_db: &installed,
+        server_export: None,
+        force: false,
+    })
+    .unwrap();
+    let movie = atlas::Swf::parse(
+        &ResourceDb::open(&installed)
+            .unwrap()
+            .read(atlas::DEFAULT_SWF)
+            .unwrap(),
+    )
+    .unwrap();
+    assert_eq!(movie.bitmap(weapons).unwrap().cell(7, 3).unwrap(), icon(77));
+    assert!(
+        movie
+            .same_except_bitmap(&atlas::Swf::parse(&base_swf).unwrap(), weapons)
+            .unwrap()
+    );
+}
+
+/// Two atlases of one movie, drawn by one pack: both cells land (each
+/// atlas used to start again from the base movie, the last one winning).
+#[test]
+fn icons_of_two_atlases_of_one_movie_all_land() {
+    let temp = TempDir::new().unwrap();
+    let tree = temp.path().join("base-tree");
+    write(
+        &tree,
+        DICTIONARY,
+        &dictionary(json!([item_entry(3, ITEM)]), json!([])),
+    );
+    write(
+        &tree,
+        &localization_path("english"),
+        &localization(json!({"st_stock": "Stock"})),
+    );
+    let (weapons, ammo) = ("LobbyMenu_WeaponIcons", "LobbyMenu_AmmoIcons");
+    let base_swf = atlas::tests::synthetic_swf_with(&[(ammo, 513, 1456), (weapons, 513, 728)]);
+    write(&tree, atlas::DEFAULT_SWF, &base_swf);
+    let base = temp.path().join("base.db");
+    crate::archive::write_folder(&tree, &base).unwrap();
+    let pack = temp.path().join("pack");
+    for (name, fill) in [("w.png", 60u8), ("a.png", 90)] {
+        let path = pack.join("icons").join(name);
+        fs::create_dir_all(path.parent().unwrap()).unwrap();
+        atlas::write_icon_png(&path, &icon(fill), atlas::EQUIPMENT_GRID).unwrap();
+    }
+    write(
+        &pack,
+        MANIFEST_FILE,
+        &serde_json::to_vec(&json!({"format_version": 1, "id": "two", "version": "1", "target_build": "0.26g", "operations": [
+            {"op": "atlas_icons_add", "symbol": weapons, "icons": [{"row": 7, "col": 3, "source": "icons/w.png", "premultiplied": true}]},
+            {"op": "atlas_icons_add", "symbol": ammo, "icons": [{"row": 16, "col": 3, "source": "icons/a.png", "premultiplied": true}]},
+        ]}))
+        .unwrap(),
+    );
+    let installed = temp.path().join("out.db");
+    compose(&ComposeOptions {
+        base_db: &base,
+        packs: &[pack],
+        work_dir: &temp.path().join("work"),
+        output_db: &installed,
+        server_export: None,
+        force: false,
+    })
+    .unwrap();
+    let movie = atlas::Swf::parse(
+        &ResourceDb::open(&installed)
+            .unwrap()
+            .read(atlas::DEFAULT_SWF)
+            .unwrap(),
+    )
+    .unwrap();
+    assert_eq!(movie.bitmap(weapons).unwrap().cell(7, 3).unwrap(), icon(60));
+    assert_eq!(movie.bitmap(ammo).unwrap().cell(16, 3).unwrap(), icon(90));
 }

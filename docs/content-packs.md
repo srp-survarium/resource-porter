@@ -44,15 +44,20 @@ line, then in each pack's listed order.
 | op | fields | rules |
 | --- | --- | --- |
 | `add_file` | `path`, `source`? | The path must not exist in the base or be added by another pack. `source` defaults to `files/<path>`. |
-| `replace_file` | `path`, `source`?, `base_sha256` | The base file must hash to `base_sha256` (drift check). It conflicts with any other add or replace of the same path. |
+| `replace_file` | `path`, `source`?, `base_sha256` | The base file must hash to `base_sha256` (drift check). It conflicts with any other add or replace of the same path, unless the pack `requires` the pack that adds or replaces it: it then replaces that pack's file, whose bytes `base_sha256` names (a layered replace; the lower pack's own precondition still holds against the base). |
 | `config_set` | `path`, `values: {"dotted.path": value}` | Sets fields of a binary config. A numeric segment indexes an array. A missing final named key is created. Two packs may set a field, or a parent/child of it, only to the same value. |
 | `config_append` | `path`, `array_path`, `values: [..]` | Appends to an indexed table. Appends from several packs accumulate in order. |
 | `dictionary_add` | `table`, `entries: [{..}]`, `id_field`? | Appends rows to an indexed table of `gameplay/db_static_dictionaries`. The id field defaults to `dict_id` for `items_dict` and `id` otherwise (`maps_dict`, `shop_bundles_dict`, …). An id already in the base is an error, unless the base row is identical (then it is a no-op). Two packs adding the same id is a conflict. |
 | `localization_add` | `strings: {key: text}`, `languages`? | Adds to `localization/<lang>/localization` `strings`. Without `languages` it applies to every language in the base. A key that exists with different text, in the base or in another pack, is a conflict. Identical text is a no-op. |
-| `atlas_icons_add` | `icons: [{row, col, source, premultiplied?}]`, `swf`?, `symbol`? | Draws 171x83 PNG icons into empty cells of the `LobbyMenu_EquipmentIcons` bitmap in `flash_movies/lobby_menu.swf`. Cells are 1-based `[row, col]` on a 171x91 grid, the same as an item's `ui_desc.icon`. The bitmap widens to new columns; existing cells never move. An occupied base cell, or two packs drawing the same cell, is a conflict, unless the icon gives `replaces_sha256`: the SHA-256 of the base cell's pixels (an icon an earlier patch drew); the base cell must then be exactly that one. PNGs hold straight alpha unless `premultiplied: true`. |
+| `atlas_icons_add` | `icons: [{row, col, source, premultiplied?, replaces_sha256?}]`, `swf`?, `symbol`? | Draws PNG icons into empty cells of an icon atlas of `flash_movies/lobby_menu.swf`: `symbol` names it (`LobbyMenu_EquipmentIcons` by default). Cells are 1-based `[row, col]`, the same as an item's `ui_desc.icon`, of the atlas's own size: 171x83 on a 171x91 grid for the equipment, weapon, ammo and voucher atlases, 82x82 for `LobbyMenu_DecalsIcons`, 72x72 for `LobbyMenu_CamoIcons`, 140x140 for `LobbyMenu_CamoIconsBig` (any other atlas is refused). The bitmap widens to new columns; existing cells never move. An occupied base cell, or two packs drawing the same cell, is a conflict, unless the icon gives `replaces_sha256`: the SHA-256 of the base cell's pixels (an icon an earlier patch drew); the base cell must then be exactly that one. `LobbyMenu_CamoIconsBig` is a JPEG (`DefineBitsJPEG2`) whose empty cells are solid red: it is read as decoded and written back lossless (`DefineBitsLossless2`, the same character id), and an icon there always gives `replaces_sha256` (the red cell's, as `pack check` reports it). PNGs hold straight alpha unless `premultiplied: true`. |
 
 An edit of a file that another pack adds or replaces is allowed only when the
 editing pack `requires` that pack.
+
+A layered replace is for a file no field-level operation reaches (a movie's
+code): `pack verify` checks the top layer's bytes, and a lower layer's
+`replace_file` counts as carried when a later pack of the set replaces over
+exactly its bytes.
 
 ### Config values
 

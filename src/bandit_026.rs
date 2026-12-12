@@ -149,32 +149,47 @@ pub fn pose_clearances(
     mask: &[u8],
     head: &[u8],
 ) -> Result<Vec<(String, crate::mask_fit::PosedClearance)>> {
-    use crate::skeleton_animation::{Clip, Rig};
-    let bind_pose = db.read(HEAD_BIND_POSE)?;
-    let rig = Rig::parse(&bind_pose, &db.read(PLAYER_SKELETON)?)?;
-    let bind = rig.rest();
-    let mut out = vec![(
-        "bind pose".to_owned(),
-        crate::mask_fit::posed_clearance(mask, head, &bind_pose, &bind, &bind)?,
-    )];
-    for name in POSE_CLIPS {
-        let path = format!("animations/single/weapons/{name}");
-        let clip = Clip::parse(
-            &db.read(&format!("{path}.b-spline"))?,
-            &db.read(&format!("{path}.bones_names"))?,
+    pose_clearances_rim(db, mask, head, 0.0)
+}
+
+/// As [`pose_clearances`], not measuring where the head shows through an
+/// opening (`mask_fit::posed_clearance_rim`).
+pub fn pose_clearances_rim(
+    db: &mut ResourceDb,
+    mask: &[u8],
+    head: &[u8],
+    rim_zone: f64,
+) -> Result<Vec<(String, crate::mask_fit::PosedClearance)>> {
+    pose_clearances_at(db, mask, head, rim_zone, false)
+}
+
+/// As [`pose_clearances_rim`]; with `dense`, measured through the head's
+/// edge and triangle middles too, as [`relieve_poses`] clears them.
+pub fn pose_clearances_at(
+    db: &mut ResourceDb,
+    mask: &[u8],
+    head: &[u8],
+    rim_zone: f64,
+    dense: bool,
+) -> Result<Vec<(String, crate::mask_fit::PosedClearance)>> {
+    let poses = SampledPoses::read(db)?;
+    let check = |pose: &[crate::skeleton_animation::Frame]| {
+        crate::mask_fit::posed_clearance_at(
+            mask,
+            head,
+            &poses.bind_pose,
+            &poses.bind,
+            pose,
+            rim_zone,
+            dense,
         )
-        .with_context(|| path.clone())?;
-        ensure!(
-            clip.animation_type == 0,
-            "{path}: animation type {}; only whole-body clips are checked",
-            clip.animation_type
-        );
-        let end = clip.duration();
+    };
+    let all = poses.map(check)?;
+    let mut out = vec![("bind pose".to_owned(), all[0])];
+    for (k, (name, _)) in poses.clips.iter().enumerate() {
+        let clip = &all[1 + k * POSE_SAMPLES..1 + (k + 1) * POSE_SAMPLES];
         let mut worst: Option<crate::mask_fit::PosedClearance> = None;
-        for k in 0..POSE_SAMPLES {
-            let time = end * k as f32 / (POSE_SAMPLES - 1) as f32;
-            let pose = rig.pose(&clip, time);
-            let c = crate::mask_fit::posed_clearance(mask, head, &bind_pose, &bind, &pose)?;
+        for &c in clip {
             if worst.is_none_or(|w| c.min < w.min) {
                 worst = Some(c);
             }
@@ -182,6 +197,241 @@ pub fn pose_clearances(
         out.push(((*name).to_owned(), worst.context("no poses sampled")?));
     }
     Ok(out)
+}
+
+/// The native head's bind pose and rig at rest, and [`POSE_SAMPLES`] poses
+/// across each of [`POSE_CLIPS`].
+pub struct SampledPoses {
+    pub bind_pose: Vec<u8>,
+    pub bind: Vec<crate::skeleton_animation::Frame>,
+    pub clips: Vec<(&'static str, Vec<Vec<crate::skeleton_animation::Frame>>)>,
+}
+
+impl SampledPoses {
+    pub fn read(db: &mut ResourceDb) -> Result<Self> {
+        use crate::skeleton_animation::{Clip, Rig};
+        let bind_pose = db.read(HEAD_BIND_POSE)?;
+        let rig = Rig::parse(&bind_pose, &db.read(PLAYER_SKELETON)?)?;
+        let bind = rig.rest();
+        let mut clips = vec![];
+        for name in POSE_CLIPS {
+            let path = format!("animations/single/weapons/{name}");
+            let clip = Clip::parse(
+                &db.read(&format!("{path}.b-spline"))?,
+                &db.read(&format!("{path}.bones_names"))?,
+            )
+            .with_context(|| path.clone())?;
+            ensure!(
+                clip.animation_type == 0,
+                "{path}: animation type {}; only whole-body clips are checked",
+                clip.animation_type
+            );
+            let end = clip.duration();
+            let poses = (0..POSE_SAMPLES)
+                .map(|k| rig.pose(&clip, end * k as f32 / (POSE_SAMPLES - 1) as f32))
+                .collect();
+            clips.push((*name, poses));
+        }
+        Ok(Self {
+            bind_pose,
+            bind,
+            clips,
+        })
+    }
+
+    /// Every sampled pose, the bind pose first.
+    pub fn all(&self) -> impl Iterator<Item = &[crate::skeleton_animation::Frame]> {
+        std::iter::once(self.bind.as_slice()).chain(
+            self.clips
+                .iter()
+                .flat_map(|(_, c)| c.iter().map(Vec::as_slice)),
+        )
+    }
+
+    /// `f` of every pose of [`Self::all`], in that order, on a few threads.
+    pub fn map<T: Send>(
+        &self,
+        f: impl Fn(&[crate::skeleton_animation::Frame]) -> Result<T> + Sync,
+    ) -> Result<Vec<T>> {
+        let poses: Vec<_> = self.all().collect();
+        let threads = std::thread::available_parallelism().map_or(1, |n| n.get().min(8));
+        let chunk = poses.len().div_ceil(threads);
+        std::thread::scope(|scope| {
+            let workers: Vec<_> = poses
+                .chunks(chunk)
+                .map(|part| scope.spawn(|| part.iter().map(|p| f(p)).collect::<Result<Vec<T>>>()))
+                .collect();
+            let mut out = Vec::with_capacity(poses.len());
+            for w in workers {
+                out.extend(
+                    w.join()
+                        .map_err(|_| anyhow::anyhow!("a pose thread panicked"))??,
+                );
+            }
+            Ok(out)
+        })
+    }
+}
+
+/// What [`relieve_poses`] did.
+#[derive(Debug, Clone, Copy, Default)]
+pub struct Relief {
+    pub rounds: usize,
+    pub moved: usize,
+    pub farthest: f64,
+}
+
+/// The gap the relief leaves over the head in every sampled pose (m): the
+/// gate, [`POSED_CLEARANCE`], with a margin.
+pub const RELIEF_TARGET: f64 = 0.0005;
+/// Rounds of relief before giving up.
+const RELIEF_ROUNDS: usize = 6;
+/// The most the relief moves one vertex (m), by default: it smooths over
+/// where a pose pulls the skin out under the cloth (behind the jaw, at the
+/// nape: the Army balaclava needs 2.6 mm at 13 vertices under the jaw),
+/// within the 4 mm the fit keeps elsewhere; it does not refit the mask.
+pub const RELIEF_MAX: f64 = 0.003;
+/// For masks made on the native rig (0.69d): their cloth was made over
+/// 0.69d's own heads, and the native ear stands out through it between the
+/// head's vertices (the keffiyeh needs about 7 mm over the left ear).
+pub const RELIEF_MAX_SAME_RIG: f64 = 0.01;
+
+/// After the fit: where a sampled pose of the game's clips brings the head
+/// within [`RELIEF_TARGET`] of the cloth (the skin slides out under it where
+/// the Head and Neck weights blend), the cloth over that place is moved out
+/// along its normals by the shortfall, round after round until every pose
+/// keeps the target. Each round reads every pose; most masks need none.
+pub fn relieve_poses(
+    db: &mut ResourceDb,
+    mask: &mut [u8],
+    head: &[u8],
+    rim_zone: f64,
+    max: f64,
+) -> Result<Relief> {
+    let poses = SampledPoses::read(db)?;
+    let vertices = crate::mask_fit::read_u32(mask, 8)?;
+    let mut total = vec![0.0_f64; vertices];
+    let mut relief = Relief::default();
+    for round in 0..=RELIEF_ROUNDS {
+        let mut need = vec![0.0_f64; vertices];
+        let shortfalls = poses.map(|pose| {
+            crate::mask_fit::posed_shortfall(
+                mask,
+                head,
+                &poses.bind_pose,
+                &poses.bind,
+                pose,
+                rim_zone,
+                RELIEF_TARGET,
+            )
+        })?;
+        for short in shortfalls {
+            for (n, s) in need.iter_mut().zip(short) {
+                *n = n.max(s);
+            }
+        }
+        if need.iter().all(|&n| n <= 0.0) {
+            return Ok(relief);
+        }
+        ensure!(
+            round < RELIEF_ROUNDS,
+            "the cloth still comes within {:.2} mm of the head in a pose after {RELIEF_ROUNDS} rounds of relief",
+            RELIEF_TARGET * 1000.0
+        );
+        // A little past the shortfall, so a round settles it.
+        for n in &mut need {
+            if *n > 0.0 {
+                *n += 0.0001;
+            }
+        }
+        crate::mask_fit::push_along_normals(mask, &need)?;
+        for (t, n) in total.iter_mut().zip(&need) {
+            *t += n;
+        }
+        let (at, farthest) = total
+            .iter()
+            .copied()
+            .enumerate()
+            .fold((0, 0.0), |a, (i, t)| if t > a.1 { (i, t) } else { a });
+        ensure!(
+            farthest <= max,
+            "the relief would move the cloth {:.2} mm (vertex {at} at {:?}, round {round}): more than smoothing, refit it",
+            farthest * 1000.0,
+            crate::mask_fit::parse_mesh(mask, 48, "mask")?.positions[at]
+        );
+        relief = Relief {
+            rounds: round + 1,
+            moved: total.iter().filter(|&&t| t > 0.0).count(),
+            farthest,
+        };
+    }
+    Ok(relief)
+}
+
+/// Texels of the 1024² diffuse kept around the balaclava's UVs, so the
+/// smaller mips still see the cloth's surroundings as before.
+const ATLAS_MARGIN: f64 = 16.0;
+/// Sizes of the cropped maps (width, height). The island is about 790 x 560
+/// texels of the 1024² diffuse: its width keeps every texel (the knit's ribs
+/// run across it), its height loses about a tenth. The donor's 1:2
+/// diffuse:normal ratio stays.
+const ATLAS_DIFFUSE: [u32; 2] = [1024, 512];
+const ATLAS_NORMAL: [u32; 2] = [2048, 1024];
+const VERTEX: usize = 48;
+
+fn vertex_uvs(mask: &[u8]) -> Result<impl Iterator<Item = (usize, [f32; 2])> + '_> {
+    let count = crate::mask_fit::read_u32(mask, 8)?;
+    ensure!(mask.len() >= 12 + count * VERTEX, "truncated mask vertices");
+    let f = move |at: usize| f32::from_le_bytes(mask[at..at + 4].try_into().unwrap());
+    Ok((0..count).map(move |i| {
+        let at = 12 + i * VERTEX;
+        (at, [f(at + 40), f(at + 44)])
+    }))
+}
+
+/// The rectangle of the atlas the mask's UVs cover, widened by
+/// `ATLAS_MARGIN` and put on the 1/1024 grid.
+pub(crate) fn atlas_crop(mask: &[u8]) -> Result<crate::outfit_026::AtlasCrop> {
+    let (mut lo, mut hi) = ([f64::INFINITY; 2], [f64::NEG_INFINITY; 2]);
+    for (_, uv) in vertex_uvs(mask)? {
+        for k in 0..2 {
+            lo[k] = lo[k].min(f64::from(uv[k]));
+            hi[k] = hi[k].max(f64::from(uv[k]));
+        }
+    }
+    ensure!(
+        lo.iter().chain(&hi).all(|c| (0.0..=1.0).contains(c)),
+        "the mask's UVs leave the atlas: {lo:?}..{hi:?}"
+    );
+    let grid = |c: f64, up: bool| {
+        let t = c * 1024.0 + if up { ATLAS_MARGIN } else { -ATLAS_MARGIN };
+        (if up { t.ceil() } else { t.floor() }).clamp(0.0, 1024.0) / 1024.0
+    };
+    Ok(crate::outfit_026::AtlasCrop {
+        uv_min: [grid(lo[0], false), grid(lo[1], false)],
+        uv_max: [grid(hi[0], true), grid(hi[1], true)],
+        diffuse: ATLAS_DIFFUSE,
+        normal: ATLAS_NORMAL,
+    })
+}
+
+/// Moves every UV into the cropped maps: the float pair and the sub-texel
+/// fraction kept in the tangent's and binormal's top bytes.
+pub(crate) fn remap_to_crop(mask: &mut [u8], crop: &crate::outfit_026::AtlasCrop) -> Result<()> {
+    let uvs: Vec<_> = vertex_uvs(mask)?.collect();
+    for (at, uv) in uvs {
+        for k in 0..2 {
+            let scaled =
+                ((f64::from(uv[k]) - crop.uv_min[k]) / (crop.uv_max[k] - crop.uv_min[k])) as f32;
+            ensure!(
+                (0.0..=1.0).contains(&scaled),
+                "UV outside the crop at vertex byte {at}"
+            );
+            mask[at + 40 + 4 * k..at + 44 + 4 * k].copy_from_slice(&scaled.to_le_bytes());
+            mask[at + 35 + 4 * k] = crate::armor::quantized_uv_fraction(scaled);
+        }
+    }
+    Ok(())
 }
 
 pub fn build(source: &Path, db: &Path, output: &Path) -> Result<()> {
@@ -250,6 +500,14 @@ pub fn build(source: &Path, db: &Path, output: &Path) -> Result<()> {
         worst * 1000.0,
         face * 1000.0
     );
+    // The balaclava samples about a quarter of the donor's attachment atlas;
+    // the rest is other bandit gear. Its maps keep only that part.
+    let crop = atlas_crop(&mask)?;
+    remap_to_crop(&mut mask, &crop)?;
+    println!(
+        "Balaclava atlas: UV {:?}..{:?}, maps resampled to {:?} diffuse and {:?} normal",
+        crop.uv_min, crop.uv_max, crop.diffuse, crop.normal
+    );
     out.raw(mask_path, &mask, files)?;
     // The fit refines the cloth over the skull; the surface's properties
     // carry its counts.
@@ -296,6 +554,7 @@ pub fn build(source: &Path, db: &Path, output: &Path) -> Result<()> {
         "attach",
         &textures.join("bandit_01_attach"),
         crate::outfit_026::Finish::CLOTH,
+        Some(&crop),
         files,
     )?;
     let mut dictionary =
@@ -424,6 +683,47 @@ pub fn build(source: &Path, db: &Path, output: &Path) -> Result<()> {
 mod tests {
     use super::*;
     use crate::{ConfigValue, NamedValue};
+
+    fn mask_with_uvs(uvs: &[[f32; 2]]) -> Vec<u8> {
+        let mut mask = vec![3, 0, 0, 0, 0, 0, 0, 0];
+        mask.extend((uvs.len() as u32).to_le_bytes());
+        for uv in uvs {
+            let mut v = [0_u8; 48];
+            v[40..44].copy_from_slice(&uv[0].to_le_bytes());
+            v[44..48].copy_from_slice(&uv[1].to_le_bytes());
+            mask.extend(v);
+        }
+        mask
+    }
+
+    #[test]
+    fn the_atlas_crop_keeps_the_island_and_its_margin() {
+        let mut mask = mask_with_uvs(&[[0.25, 0.5], [0.75, 0.875], [0.5, 0.6]]);
+        let crop = atlas_crop(&mask).unwrap();
+        assert_eq!(crop.uv_min, [240.0 / 1024.0, 496.0 / 1024.0]);
+        assert_eq!(crop.uv_max, [784.0 / 1024.0, 912.0 / 1024.0]);
+        remap_to_crop(&mut mask, &crop).unwrap();
+        let uvs: Vec<_> = vertex_uvs(&mask).unwrap().map(|(_, uv)| uv).collect();
+        // The same atlas point before and after: old = min + new * size.
+        for (old, new) in [[0.25_f32, 0.5], [0.75, 0.875], [0.5, 0.6]]
+            .iter()
+            .zip(&uvs)
+        {
+            for k in 0..2 {
+                let back = crop.uv_min[k] + f64::from(new[k]) * (crop.uv_max[k] - crop.uv_min[k]);
+                assert!((back - f64::from(old[k])).abs() < 1e-6);
+            }
+        }
+        // The fraction bytes follow the new UVs.
+        assert_eq!(
+            mask[12 + 35],
+            crate::armor::quantized_uv_fraction(uvs[0][0])
+        );
+        assert_eq!(
+            mask[12 + 39],
+            crate::armor::quantized_uv_fraction(uvs[0][1])
+        );
+    }
 
     #[test]
     fn the_balaclava_is_named_and_described_in_every_client_language() {
