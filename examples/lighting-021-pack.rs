@@ -1,6 +1,6 @@
 //! Shared original atmosphere, lighting and tone arithmetic, using the existing
 //! fingerprinted shader adapters. No geometry, objects or local light edits.
-//! lighting-021-pack MANIFEST DONOR_DB STOCK_DB OUT [--donor-025c DB_025C] [LIVE_PATCH ...]
+//! lighting-021-pack MANIFEST DONOR_DB STOCK_DB OUT [LIVE_PATCH ...]
 use std::{collections::BTreeSet, fs, path::PathBuf};
 
 use anyhow::{Context, Result, ensure};
@@ -32,18 +32,6 @@ struct Manifest {
     /// 0.31a2's rain_shadow_diffuse_multiplier 0.7 for 0.26g's fixed 0.85).
     #[serde(default)]
     shelter_profiles: Vec<ShelterProfileSpec>,
-    /// 0.25c's atmosphere (`shaders::twin_025c`): its scenes' marker and its
-    /// resources.db (`--donor-025c`).
-    #[serde(default)]
-    v025c: Option<V025c>,
-}
-
-#[derive(Deserialize)]
-#[serde(deny_unknown_fields)]
-struct V025c {
-    donor_sha256: String,
-    /// The `mie_fog_base_height` every 0.25c scene carries.
-    markers: Vec<f32>,
 }
 
 #[derive(Deserialize)]
@@ -109,18 +97,8 @@ fn main() -> Result<()> {
     check_hash(&args[2], &manifest.target_sha256)?;
     ensure!(!args[3].exists(), "output must be new");
     let mut donor = ResourceDb::open(&args[1])?;
-    let mut rest = &args[4..];
-    let mut donor_025c = None;
-    if rest.first().is_some_and(|a| a == "--donor-025c") {
-        let path = rest.get(1).context("--donor-025c needs its resources.db")?;
-        let spec = manifest.v025c.as_ref().context("--donor-025c without the manifest's v025c")?;
-        check_hash(path, &spec.donor_sha256)?;
-        donor_025c = Some(ResourceDb::open(path)?);
-        rest = &rest[2..];
-    }
-    ensure!(manifest.v025c.is_none() || donor_025c.is_some(), "the manifest's v025c needs --donor-025c");
     let mut layers = vec![args[2].clone()];
-    layers.extend_from_slice(rest);
+    layers.extend_from_slice(&args[4..]);
     let mut native = ResourceDb::open_layers(&layers)?;
     let mut profiles = Vec::new();
     let mut scattering = Vec::new();
@@ -450,52 +428,6 @@ fn main() -> Result<()> {
         let after = shaders::build_local_light(path, &donor.read(source_path)?, &before, &markers)?;
         converted.push((path.into(), before, after));
     }
-    if let (Some(spec), Some(db)) = (&manifest.v025c, donor_025c.as_mut()) {
-        // After the 0.21 branches: a 0.25c scene's program is 0.25c's, ahead of them.
-        let mut twins = 0;
-        let mut skipped = 0;
-        for prefix in shaders::twin_025c::FAMILIES {
-            let paths: Vec<String> = native.paths_with_prefix(prefix).filter(|p| native.is_file(p)).map(str::to_owned).collect();
-            ensure!(!paths.is_empty(), "no native programs of {prefix}");
-            for path in paths {
-                ensure!(db.is_file(&path), "0.25c has no {path}");
-                let native_now = match converted.iter().find(|(p, _, _)| *p == path) {
-                    Some((_, _, after)) => after.clone(),
-                    None => native.read(&path)?,
-                };
-                if (prefix.contains("forward_water") || prefix.contains("particle")) && !shaders::twin_025c::reads_fog(&native_now)? {
-                    continue;
-                }
-                let source = db.read(&path)?;
-                let forward = prefix.contains("forward_water") || prefix.contains("particle");
-                let (moved, count) = match shaders::twin_025c::rebound(&source) {
-                    Err(e) if forward => {
-                        println!("0.25c {path}: left 0.26g's ({e})");
-                        skipped += 1;
-                        continue;
-                    }
-                    other => other?,
-                };
-                // A forward program 0.25c built over other material constants (water's foam, ...) keeps
-                // 0.26g's fog, with 0.25c's values; the atmosphere's own programs must all be twinned.
-                let twin = match shaders::twin_025c::build(&source, &native_now, &spec.markers) {
-                    Err(e) if forward => {
-                        println!("0.25c {path}: left 0.26g's ({e})");
-                        skipped += 1;
-                        continue;
-                    }
-                    other => other.with_context(|| path.clone())?,
-                };
-                match converted.iter_mut().find(|(p, _, _)| *p == path) {
-                    Some((_, _, after)) => *after = twin,
-                    None => converted.push((path.clone(), native.read(&path)?, twin)),
-                }
-                println!("0.25c {path}: {count} instructions, {moved} read at 0.26g's atmosphere_parameters3 slots");
-                twins += 1;
-            }
-        }
-        println!("0.25c atmosphere on markers {:?}: {twins} programs, {skipped} forward programs left 0.26g's", spec.markers);
-    }
     let mut operations = Vec::new();
     for (path, before, after) in converted {
         let file = args[3].join("files").join(&path);
@@ -520,7 +452,7 @@ fn main() -> Result<()> {
     let pack = PackManifest {
         format_version: 1, id: manifest.id, version: manifest.version,
         target_build: TARGET_BUILD.into(),
-        description: Some("Original 0.21 atmosphere, direct-sun lighting, quality-1 AO, ray falloff and tone curve for all six 0.21 maps in day, rain and evening; 0.25c's sky, haze, cloud fog and cloud lighting for the 0.25c maps; unchanged native shader fallback for unmarked scenes; the environment_probe_tier_* programs exe patch 203 draws a 0.69d scene's local probes with".into()),
+        description: Some("Original 0.21 atmosphere, direct-sun lighting, quality-1 AO, ray falloff and tone curve for all six 0.21 maps in day, rain and evening; unchanged native shader fallback for unmarked scenes; the environment_probe_tier_* programs exe patch 203 draws a 0.69d scene's local probes with".into()),
         requires: vec!["maps-021d-school-fort".into(), "maps-021d-rudnya".into()],
         base_db_sha256: Some(manifest.target_sha256), operations, server: None,
         notes: vec!["Built by examples/lighting-021-pack.rs from fingerprinted retail programs. Projects opt in with their explicit mie_fog_base_height marker; authored fog inputs are preserved by the content edit lists.".into()],

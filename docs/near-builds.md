@@ -41,9 +41,8 @@ from its executable), and its executable fills the environment and the renderer'
 - `environment_renames`: 0.25c's `mie_fog_falloff` and `mie_fog_height_falloff` are 0.26g's
   `mie_fog_sun_color_falloff` and `mie_fog_falloff_height` (the same offsets, read into the same constants);
   without the rename 0.26g reads neither. 0.25c has no `mie_fog_base_height`: the profile marker is added.
-- The scenes' marker -1 runs 0.25c's own sky, haze, cloud and particle-fog programs
-  (`weather_fog_021/twin_025c.rs`, in three-maps-021-lighting@29), with 0.25c's reads of
-  `atmosphere_parameters3` moved to the slots 0.26g's `set_static_frame_parameters` gives the same values.
+- The scenes are drawn by the 0.21 maps' rules (their 0.21 redux): skhid-srp's edit list gives them a 0.21 day's
+  marker in `mie_fog_base_height`, so three-maps-021-lighting draws them with that day's 0.21 programs.
 - The live map has the same layout, so the port plays the live map's game on 0.25c's scene: `gameplay_from`
   (a players' project: its server objects, its `logic/` client objects), `players_statics` (`editor/`: the
   invisible walls), `players_collisions` (`level/07/`: the collision of a building both place),
