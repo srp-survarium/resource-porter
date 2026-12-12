@@ -1,0 +1,463 @@
+{
+  "pack": {
+    "id": "vector-v025",
+    "version": "1",
+    "description": "Vector Laboratory (v0.25): 0.25c's Vector Laboratory (level_07, build 1550, the earliest archived build with the map) as a map of its own, level 34, projects v025c_level_07/<weather>_<mode>, from 0.25c's own day, evening and rain projects, with every mode the live map has, on its spawns, mode objects, invisible walls and building collision"
+  },
+  "donor_build": "0.25c",
+  "stock_sha256": "c74078be702d17113b9ca23f59aa2b0087238481e7f01fb793620d51d875492c",
+  "namespace": "ported/v025c",
+  "donor_level": "level_07",
+  "level": "v025c_level_07",
+  "map_id": 34,
+  "map_name_key": "st_level_34_name",
+  "client_fields": "near-build/client-fields-026g.tsv",
+  "shader_keys": {
+    "target": "near-build/shader-key-order-026g.tsv",
+    "donor": "near-build/shader-key-order-025c.tsv",
+    "families": [
+      "gbuffer_pass.ps",
+      "gbuffer_emissive_pass.ps",
+      "z_only.ps",
+      "depth_accumulate.ps",
+      "depth_accumulate_batched.ps",
+      "motion_vectors_accumulation.ps",
+      "fill_reflective_shadow_map.ps",
+      "gbuffer_nomaterial_pass.ps",
+      "vertex_base.vs",
+      "vertex_base_shadow.vs",
+      "vertex_base_shadow_batched.vs",
+      "vertex_base_z_shifted.vs",
+      "vertex_base_lpv.vs",
+      "vertex_base_unwrap.vs",
+      "vertex_base_bake_decal_occlusion.vs"
+    ]
+  },
+  "profile_markers": {
+    "day": -1,
+    "evening": -1,
+    "rain": -1
+  },
+  "box_projected_probes": false,
+  "environment_renames": {
+    "mie_fog_falloff": "mie_fog_sun_color_falloff",
+    "mie_fog_height_falloff": "mie_fog_falloff_height"
+  },
+  "players_statics": [
+    "editor/"
+  ],
+  "projects": [
+    {
+      "donor": "day_2",
+      "project": "day_2",
+      "layer": "day",
+      "gameplay_from": "level_07/day_2",
+      "map": {
+        "id": 711,
+        "options": "v025c_level_07_day_2",
+        "options_from": "gameplay/game_modes/level_07_day_2.options",
+        "weather_id": 1,
+        "loading_screen_id": 18
+      },
+      "more_maps": [
+        {
+          "id": 715,
+          "options": "blackout/v025c_level_07_day_2",
+          "options_from": "gameplay/game_modes/blackout/level_07_day_2.options",
+          "weather_id": 1,
+          "loading_screen_id": 18
+        }
+      ]
+    },
+    {
+      "donor": "day_3",
+      "project": "day_3",
+      "layer": "day",
+      "gameplay_from": "level_07/day_3",
+      "map": {
+        "id": 712,
+        "options": "v025c_level_07_day_3",
+        "options_from": "gameplay/game_modes/level_07_day_3.options",
+        "weather_id": 1,
+        "loading_screen_id": 18
+      }
+    },
+    {
+      "donor": "day_2",
+      "project": "day_4",
+      "layer": "day",
+      "without_lists": [
+        "victory_items_containers",
+        "victory_item_spawners",
+        "victory_item_spawn_points"
+      ],
+      "gameplay_from": "level_07/day_4",
+      "map": {
+        "id": 713,
+        "options": "v025c_level_07_day_4",
+        "options_from": "gameplay/game_modes/level_07_day_4.options",
+        "weather_id": 1,
+        "loading_screen_id": 18
+      },
+      "more_maps": [
+        {
+          "id": 717,
+          "options": "freeze/v025c_level_07_day_4",
+          "options_from": "gameplay/game_modes/freeze/level_07_day_4.options",
+          "weather_id": 1,
+          "loading_screen_id": 18
+        }
+      ]
+    },
+    {
+      "donor": "day_2",
+      "project": "day_5",
+      "layer": "day",
+      "without_lists": [
+        "victory_items_containers",
+        "victory_item_spawners",
+        "victory_item_spawn_points"
+      ],
+      "gameplay_from": "level_07/day_5",
+      "gameplay_base": "level_07/day_4",
+      "map": {
+        "id": 714,
+        "options": "v025c_level_07_day_5",
+        "options_from": "gameplay/game_modes/level_07_day_5.options",
+        "weather_id": 1,
+        "loading_screen_id": 18
+      }
+    },
+    {
+      "donor": "day_2",
+      "project": "day_8",
+      "layer": "day",
+      "without_lists": [
+        "victory_items_containers",
+        "victory_item_spawners",
+        "victory_item_spawn_points"
+      ],
+      "gameplay_from": "level_07/day_8",
+      "gameplay_base": "level_07/day_4",
+      "map": {
+        "id": 716,
+        "options": "ffa/v025c_level_07_day_8",
+        "options_from": "gameplay/game_modes/ffa/level_07_day_8.options",
+        "weather_id": 1,
+        "loading_screen_id": 18
+      },
+      "more_maps": [
+        {
+          "id": 719,
+          "options": "catch_battery/v025c_level_07_day_8",
+          "options_from": "gameplay/game_modes/catch_battery/level_07_day_8.options",
+          "weather_id": 1,
+          "loading_screen_id": 18
+        },
+        {
+          "id": 720,
+          "options": "arms_race/v025c_level_07_day_8",
+          "options_from": "gameplay/game_modes/arms_race/level_07_day_8.options",
+          "weather_id": 1,
+          "loading_screen_id": 18
+        }
+      ]
+    },
+    {
+      "donor": "day_2",
+      "project": "day_ah",
+      "layer": "day",
+      "without_lists": [
+        "victory_items_containers",
+        "victory_item_spawners",
+        "victory_item_spawn_points"
+      ],
+      "gameplay_from": "level_07/day_ah",
+      "gameplay_base": "level_07/day_4",
+      "map": {
+        "id": 718,
+        "options": "artefact_hunt/v025c_level_07_day_ah",
+        "options_from": "gameplay/game_modes/artefact_hunt/level_07_day_ah.options",
+        "weather_id": 1,
+        "loading_screen_id": 18
+      }
+    },
+    {
+      "donor": "evening_2",
+      "project": "evening_2",
+      "layer": "evening",
+      "gameplay_from": "level_07/evening_2",
+      "map": {
+        "id": 721,
+        "options": "v025c_level_07_evn_2",
+        "options_from": "gameplay/game_modes/level_07_evn_2.options",
+        "weather_id": 3,
+        "loading_screen_id": 20
+      },
+      "more_maps": [
+        {
+          "id": 725,
+          "options": "blackout/v025c_level_07_evn_2",
+          "options_from": "gameplay/game_modes/blackout/level_07_evn_2.options",
+          "weather_id": 3,
+          "loading_screen_id": 20
+        }
+      ]
+    },
+    {
+      "donor": "evening_3",
+      "project": "evening_3",
+      "layer": "evening",
+      "gameplay_from": "level_07/evening_3",
+      "map": {
+        "id": 722,
+        "options": "v025c_level_07_evn_3",
+        "options_from": "gameplay/game_modes/level_07_evn_3.options",
+        "weather_id": 3,
+        "loading_screen_id": 20
+      }
+    },
+    {
+      "donor": "evening_2",
+      "project": "evening_4",
+      "layer": "evening",
+      "without_lists": [
+        "victory_items_containers",
+        "victory_item_spawners",
+        "victory_item_spawn_points"
+      ],
+      "gameplay_from": "level_07/evening_4",
+      "map": {
+        "id": 723,
+        "options": "v025c_level_07_evn_4",
+        "options_from": "gameplay/game_modes/level_07_evn_4.options",
+        "weather_id": 3,
+        "loading_screen_id": 20
+      },
+      "more_maps": [
+        {
+          "id": 727,
+          "options": "freeze/v025c_level_07_evn_4",
+          "options_from": "gameplay/game_modes/freeze/level_07_evn_4.options",
+          "weather_id": 3,
+          "loading_screen_id": 20
+        }
+      ]
+    },
+    {
+      "donor": "evening_2",
+      "project": "evening_5",
+      "layer": "evening",
+      "without_lists": [
+        "victory_items_containers",
+        "victory_item_spawners",
+        "victory_item_spawn_points"
+      ],
+      "gameplay_from": "level_07/evening_5",
+      "gameplay_base": "level_07/evening_4",
+      "map": {
+        "id": 724,
+        "options": "v025c_level_07_evn_5",
+        "options_from": "gameplay/game_modes/level_07_evn_5.options",
+        "weather_id": 3,
+        "loading_screen_id": 20
+      }
+    },
+    {
+      "donor": "evening_2",
+      "project": "evening_8",
+      "layer": "evening",
+      "without_lists": [
+        "victory_items_containers",
+        "victory_item_spawners",
+        "victory_item_spawn_points"
+      ],
+      "gameplay_from": "level_07/evening_8",
+      "gameplay_base": "level_07/evening_4",
+      "map": {
+        "id": 726,
+        "options": "ffa/v025c_level_07_evn_8",
+        "options_from": "gameplay/game_modes/ffa/level_07_evn_8.options",
+        "weather_id": 3,
+        "loading_screen_id": 20
+      },
+      "more_maps": [
+        {
+          "id": 729,
+          "options": "catch_battery/v025c_level_07_evn_8",
+          "options_from": "gameplay/game_modes/catch_battery/level_07_evn_8.options",
+          "weather_id": 3,
+          "loading_screen_id": 20
+        },
+        {
+          "id": 730,
+          "options": "arms_race/v025c_level_07_evn_8",
+          "options_from": "gameplay/game_modes/arms_race/level_07_evn_8.options",
+          "weather_id": 3,
+          "loading_screen_id": 20
+        }
+      ]
+    },
+    {
+      "donor": "evening_2",
+      "project": "evening_ah",
+      "layer": "evening",
+      "without_lists": [
+        "victory_items_containers",
+        "victory_item_spawners",
+        "victory_item_spawn_points"
+      ],
+      "gameplay_from": "level_07/evening_ah",
+      "gameplay_base": "level_07/evening_4",
+      "map": {
+        "id": 728,
+        "options": "artefact_hunt/v025c_level_07_evn_ah",
+        "options_from": "gameplay/game_modes/artefact_hunt/level_07_evn_ah.options",
+        "weather_id": 3,
+        "loading_screen_id": 20
+      }
+    },
+    {
+      "donor": "rain_2",
+      "project": "rain_2",
+      "layer": "rain",
+      "gameplay_from": "level_07/rain_2",
+      "map": {
+        "id": 731,
+        "options": "v025c_level_07_rain_2",
+        "options_from": "gameplay/game_modes/level_07_rain_2.options",
+        "weather_id": 2,
+        "loading_screen_id": 19
+      },
+      "more_maps": [
+        {
+          "id": 735,
+          "options": "blackout/v025c_level_07_rain_2",
+          "options_from": "gameplay/game_modes/blackout/level_07_rain_2.options",
+          "weather_id": 2,
+          "loading_screen_id": 19
+        }
+      ]
+    },
+    {
+      "donor": "rain_3",
+      "project": "rain_3",
+      "layer": "rain",
+      "gameplay_from": "level_07/rain_3",
+      "map": {
+        "id": 732,
+        "options": "v025c_level_07_rain_3",
+        "options_from": "gameplay/game_modes/level_07_rain_3.options",
+        "weather_id": 2,
+        "loading_screen_id": 19
+      }
+    },
+    {
+      "donor": "rain_2",
+      "project": "rain_4",
+      "layer": "rain",
+      "without_lists": [
+        "victory_items_containers",
+        "victory_item_spawners",
+        "victory_item_spawn_points"
+      ],
+      "gameplay_from": "level_07/rain_4",
+      "map": {
+        "id": 733,
+        "options": "v025c_level_07_rain_4",
+        "options_from": "gameplay/game_modes/level_07_rain_4.options",
+        "weather_id": 2,
+        "loading_screen_id": 19
+      },
+      "more_maps": [
+        {
+          "id": 737,
+          "options": "freeze/v025c_level_07_rain_4",
+          "options_from": "gameplay/game_modes/freeze/level_07_rain_4.options",
+          "weather_id": 2,
+          "loading_screen_id": 19
+        }
+      ]
+    },
+    {
+      "donor": "rain_2",
+      "project": "rain_5",
+      "layer": "rain",
+      "without_lists": [
+        "victory_items_containers",
+        "victory_item_spawners",
+        "victory_item_spawn_points"
+      ],
+      "gameplay_from": "level_07/rain_5",
+      "gameplay_base": "level_07/rain_4",
+      "map": {
+        "id": 734,
+        "options": "v025c_level_07_rain_5",
+        "options_from": "gameplay/game_modes/level_07_rain_5.options",
+        "weather_id": 2,
+        "loading_screen_id": 19
+      }
+    },
+    {
+      "donor": "rain_2",
+      "project": "rain_8",
+      "layer": "rain",
+      "without_lists": [
+        "victory_items_containers",
+        "victory_item_spawners",
+        "victory_item_spawn_points"
+      ],
+      "gameplay_from": "level_07/rain_8",
+      "gameplay_base": "level_07/rain_4",
+      "map": {
+        "id": 736,
+        "options": "ffa/v025c_level_07_rain_8",
+        "options_from": "gameplay/game_modes/ffa/level_07_rain_8.options",
+        "weather_id": 2,
+        "loading_screen_id": 19
+      },
+      "more_maps": [
+        {
+          "id": 739,
+          "options": "catch_battery/v025c_level_07_rain_8",
+          "options_from": "gameplay/game_modes/catch_battery/level_07_rain_8.options",
+          "weather_id": 2,
+          "loading_screen_id": 19
+        },
+        {
+          "id": 740,
+          "options": "arms_race/v025c_level_07_rain_8",
+          "options_from": "gameplay/game_modes/arms_race/level_07_rain_8.options",
+          "weather_id": 2,
+          "loading_screen_id": 19
+        }
+      ]
+    },
+    {
+      "donor": "rain_2",
+      "project": "rain_ah",
+      "layer": "rain",
+      "without_lists": [
+        "victory_items_containers",
+        "victory_item_spawners",
+        "victory_item_spawn_points"
+      ],
+      "gameplay_from": "level_07/rain_ah",
+      "gameplay_base": "level_07/rain_4",
+      "map": {
+        "id": 738,
+        "options": "artefact_hunt/v025c_level_07_rain_ah",
+        "options_from": "gameplay/game_modes/artefact_hunt/level_07_rain_ah.options",
+        "weather_id": 2,
+        "loading_screen_id": 19
+      }
+    }
+  ],
+  "players_collisions": [
+    "level/07/"
+  ],
+  "requires": [
+    "three-maps-021-lighting"
+  ],
+  "still_without_wind_weights": false
+}
