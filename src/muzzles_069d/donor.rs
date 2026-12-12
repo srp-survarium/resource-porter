@@ -96,9 +96,6 @@ impl Out<'_> {
     pub(super) fn has(&self, path: &str) -> bool {
         self.written.contains(path)
     }
-    pub(super) fn read(&self, path: &str) -> Result<Vec<u8>> {
-        Ok(fs::read(crate::archive::safe_join(self.overlay, path)?)?)
-    }
 }
 
 pub(super) fn donor_config(donor: &mut ResourceDb, path: &str) -> Result<BinaryConfig> {
