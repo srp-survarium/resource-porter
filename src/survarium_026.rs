@@ -107,6 +107,10 @@ pub struct Manifest {
     #[serde(default)]
     pub server_project_fallback: Option<ServerProjectFallback>,
     pub maps: Vec<Map>,
+    /// Additional native projects supplying missing object schemas, after the
+    /// selected maps' own templates. No objects or placements are imported.
+    #[serde(default)]
+    pub object_template_projects: BTreeSet<String>,
     #[serde(default)]
     pub reference_replacements: BTreeMap<String, String>,
     #[serde(default)]
@@ -1053,6 +1057,7 @@ fn adapt_objects(
     objects: &mut ConfigValue,
     templates: &[ConfigValue],
     battery_offset: [f32; 3],
+    replaced: &[&str],
 ) -> Result<()> {
     let ConfigValue::Indexed(objects) = objects else {
         return Ok(());
@@ -1083,10 +1088,16 @@ fn adapt_objects(
                 templates
                     .iter()
                     .find(|p| string(p, "game_object_type") == Some(&kind))
-            })
-            .with_context(|| format!("no 0.26 object template for {kind}"))?;
-        // Native spawned_item is a body-centre transform; the authored parent
-        // is the mesh origin. Existing native transforms are already converted.
+            });
+        let Some(template) = template else {
+            ensure!(
+                replaced.contains(&kind.as_str()),
+                "no 0.26 object template for {kind}"
+            );
+            continue;
+        };
+        // A new nested world-space transform must come from this spawn, never
+        // from an unrelated point in the template map.
         if kind == "victory_item_spawner" && object.named("spawned_item").is_none() {
             object.set_path(
                 "spawned_item",
@@ -1223,7 +1234,7 @@ pub fn original_lighting_objects(donor: &ConfigValue, native: &ConfigValue) -> R
         string(object, "game_object_type").is_some_and(|kind| LIGHTING_OBJECT_TYPES.contains(&kind))
     }).cloned().collect());
     // Lighting objects hold no battery spawns: no battery offset applies.
-    adapt_objects(&mut lighting, templates, [0.0; 3])?;
+    adapt_objects(&mut lighting, templates, [0.0; 3], &[])?;
     Ok(lighting)
 }
 
@@ -1312,6 +1323,16 @@ fn adopt_native_lighting(
     Ok((removed, added))
 }
 
+fn object_templates(project: &ConfigValue) -> Result<Vec<ConfigValue>> {
+    let mut templates = array(project.named("client_objects").context("target objects missing")?)?.to_vec();
+    if let Some(ConfigValue::Named(groups)) = project.named("server_objects") {
+        for group in groups {
+            templates.extend(array(&group.value)?.iter().cloned());
+        }
+    }
+    Ok(templates)
+}
+
 fn adapt_project(
     mut donor: ConfigValue,
     target: &ConfigValue,
@@ -1319,22 +1340,17 @@ fn adapt_project(
     all_templates: &[ConfigValue],
     battery_offset: [f32; 3],
 ) -> Result<ConfigValue> {
-    let mut templates = array(
-        target
-            .named("client_objects")
-            .context("target objects missing")?,
-    )?
-    .to_vec();
-    if let Some(ConfigValue::Named(groups)) = target.named("server_objects") {
-        for group in groups {
-            templates.extend(array(&group.value)?.iter().cloned());
-        }
-    }
+    let mut templates = object_templates(target)?;
     templates.extend_from_slice(all_templates);
     let donor_objects = donor
         .named_mut("client_objects")
         .context("source project lacks client_objects")?;
-    adapt_objects(donor_objects, &templates, battery_offset)?;
+    let replaced: &[&str] = if map.native_lighting {
+        &LIGHTING_OBJECT_TYPES
+    } else {
+        &[]
+    };
+    adapt_objects(donor_objects, &templates, battery_offset, replaced)?;
     let ConfigValue::Named(groups) = donor
         .named_mut("server_objects")
         .context("source project lacks server_objects")?
@@ -1342,7 +1358,7 @@ fn adapt_project(
         bail!("invalid server_objects")
     };
     for group in groups {
-        adapt_objects(&mut group.value, &templates, battery_offset)?;
+        adapt_objects(&mut group.value, &templates, battery_offset, replaced)?;
     }
     // Add root-level fields only. Recursing across heterogeneous object arrays
     // would incorrectly copy another map's objects and transforms.
@@ -3189,20 +3205,7 @@ pub fn build(
     let mut target_projects = BTreeMap::new();
     for map in &m.maps {
         let project = cfg(&mut target, &map.target_project())?;
-        templates.extend(
-            array(
-                project
-                    .named("client_objects")
-                    .context("target objects missing")?,
-            )?
-            .iter()
-            .cloned(),
-        );
-        if let Some(ConfigValue::Named(groups)) = project.named("server_objects") {
-            for group in groups {
-                templates.extend(array(&group.value)?.iter().cloned());
-            }
-        }
+        templates.extend(object_templates(&project)?);
         target_projects.insert(map.target_project(), project);
     }
     if m.source_build.early() || m.source_build == SourceBuild::V020e {
@@ -3218,6 +3221,9 @@ pub fn build(
             .iter()
             .cloned(),
         );
+    }
+    for path in &m.object_template_projects {
+        templates.extend(object_templates(&cfg(&mut target, path)?)?);
     }
     let mut overrides = BTreeMap::new();
     let mut collision_repairs = BTreeMap::new();
@@ -4732,6 +4738,31 @@ mod tests {
     }
 
     #[test]
+    fn extra_project_templates_fill_schema_without_replacing_authored_light() {
+        let mut donor = ConfigValue::Indexed(vec![named(vec![
+            ("game_object_type", ConfigValue::String("light".into())),
+            ("position", ConfigValue::Float3([1., 2., 3.])),
+            ("properties", named(vec![("intensity", ConfigValue::Float(7.5))])),
+        ])]);
+        assert!(adapt_objects(&mut donor.clone(), &[], [0.; 3], &[]).is_err());
+        let extra = named(vec![("client_objects", ConfigValue::Indexed(vec![named(vec![
+            ("game_object_type", ConfigValue::String("light".into())),
+            ("position", ConfigValue::Float3([9., 9., 9.])),
+            ("properties", named(vec![
+                ("intensity", ConfigValue::Float(1.)),
+                ("is_editor_visible", ConfigValue::Boolean(true)),
+            ])),
+        ])]))]);
+        adapt_objects(&mut donor, &object_templates(&extra).unwrap(), [0.; 3], &[]).unwrap();
+        let objects = array(&donor).unwrap();
+        assert_eq!(objects.len(), 1);
+        assert_eq!(objects[0].named("position"), Some(&ConfigValue::Float3([1., 2., 3.])));
+        let properties = objects[0].named("properties").unwrap();
+        assert_eq!(properties.named("intensity"), Some(&ConfigValue::Float(7.5)));
+        assert_eq!(properties.named("is_editor_visible"), Some(&ConfigValue::Boolean(true)));
+    }
+
+    #[test]
     fn a_particle_missing_a_donor_emitter_is_told_apart_from_a_retune() {
         let emitter = |id: &str, material: &str, rate: f32| {
             (id.to_owned(), named(vec![
@@ -4799,7 +4830,7 @@ mod tests {
             ("game_object_type", ConfigValue::String("environment_probe".into())),
             ("textures", named(vec![("day_4", ConfigValue::String("native/tdm".into()))])),
         ]);
-        adapt_objects(&mut donor, &[native], [0., 0.12, 0.]).unwrap();
+        adapt_objects(&mut donor, &[native], [0., 0.12, 0.], &[]).unwrap();
         let textures = array(&donor).unwrap()[0].named("textures").unwrap();
         for key in ["day", "day_2", "day_3", "day_4", "day_5", "day_8"] {
             assert_eq!(textures.named(key), Some(&ConfigValue::String("donor/day".into())));
@@ -5041,7 +5072,7 @@ mod tests {
             ("scale", ConfigValue::Float3([39.459, 11.679, 21.743])),
         ]);
         let mut objects = ConfigValue::Indexed(vec![occluder.clone()]);
-        adapt_objects(&mut objects, &[], [0., 0.12, 0.]).unwrap();
+        adapt_objects(&mut objects, &[], [0., 0.12, 0.], &[]).unwrap();
         for field in ["position", "rotation", "scale"] {
             assert_eq!(
                 array(&objects).unwrap()[0].named(field),
@@ -5177,7 +5208,7 @@ mod tests {
                 .set_path("is_temporary", ConfigValue::Boolean(false))
                 .unwrap();
             let mut objects = ConfigValue::Indexed(vec![donor]);
-            adapt_objects(&mut objects, &[template], [0., 0.12, 0.]).unwrap();
+            adapt_objects(&mut objects, &[template], [0., 0.12, 0.], &[]).unwrap();
             assert_eq!(objects, ConfigValue::Indexed(vec![expected]));
         }
         // Respawn rules absent from the source keep the loader defaults; an
@@ -5202,7 +5233,7 @@ mod tests {
                     .unwrap();
             }
             let mut objects = ConfigValue::Indexed(vec![donor]);
-            adapt_objects(&mut objects, &[spawn_template.clone()], [0., 0.12, 0.])
+            adapt_objects(&mut objects, &[spawn_template.clone()], [0., 0.12, 0.], &[])
                 .unwrap();
             let spawn = &array(&objects).unwrap()[0];
             assert_eq!(spawn.named("ally_check_radius"), None);
@@ -5244,7 +5275,7 @@ mod tests {
                     .unwrap();
             }
             let mut objects = ConfigValue::Indexed(vec![donor]);
-            adapt_objects(&mut objects, &[template.clone()], [0., 0.12, 0.]).unwrap();
+            adapt_objects(&mut objects, &[template.clone()], [0., 0.12, 0.], &[]).unwrap();
             let result = &array(&objects).unwrap()[0];
             assert_eq!(result.named("position"), light.named("position"));
             assert_eq!(
@@ -5828,6 +5859,15 @@ mod tests {
         );
     }
     #[test]
+    fn a_replaced_type_needs_no_template() {
+        // Retail 0.21d level_01 has a "light" (its sun) that native level_01
+        // has no template for; under native_lighting the native's replaces it.
+        let light = named(vec![("game_object_type", ConfigValue::String("light".into()))]);
+        let mut objects = ConfigValue::Indexed(vec![light]);
+        assert!(adapt_objects(&mut objects, &[], [0.; 3], &[]).is_err());
+        adapt_objects(&mut objects, &[], [0.; 3], &LIGHTING_OBJECT_TYPES).unwrap();
+    }
+    #[test]
     fn battery_spawn_uses_its_own_transform() {
         let make = |x| {
             named(vec![
@@ -5851,7 +5891,7 @@ mod tests {
             )
             .unwrap();
         let mut objects = ConfigValue::Indexed(vec![donor]);
-        adapt_objects(&mut objects, &[template.clone()], [0., 0.12, 0.]).unwrap();
+        adapt_objects(&mut objects, &[template.clone()], [0., 0.12, 0.], &[]).unwrap();
         let o = &array(&objects).unwrap()[0];
         assert_eq!(
             o.named("spawned_item").unwrap().named("position"),
@@ -5862,7 +5902,7 @@ mod tests {
             Some(&ConfigValue::Float3([10., 2., 3.]))
         );
         let once = objects.clone();
-        adapt_objects(&mut objects, &[template], [0., 0.12, 0.]).unwrap();
+        adapt_objects(&mut objects, &[template], [0., 0.12, 0.], &[]).unwrap();
         assert_eq!(
             objects, once,
             "existing body origins must not receive a second offset"
