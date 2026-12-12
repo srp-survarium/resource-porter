@@ -65,6 +65,7 @@ pub mod probe_parallax;
 pub mod probe_specular;
 pub mod weather_delta;
 pub mod weather_fog_021;
+pub mod muzzles_069d;
 
 pub use archive::ResourceDb;
 pub use binary_config::{BinaryConfig, ConfigValue, NamedValue};
