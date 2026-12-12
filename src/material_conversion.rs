@@ -2095,6 +2095,10 @@ mod tests {
             }
         };
         let catalog = MaterialCatalog {
+            gbuffer_projections: None,
+            shader_catalog_sha256: String::new(),
+            runtime_proven: BTreeMap::new(),
+            null_texture: None,
             materials: vec![
                 target("material_instances/fx/level_4_anomaly/bugs.material", true),
                 target("material_instances/fx/level_2_anomaly/smoke.material", false),
