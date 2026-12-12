@@ -923,6 +923,21 @@ fn an_empty_resource_name_is_refused() {
     );
 }
 
+/// A sound's SPL preset is a file it needs (0.46c2's
+/// `main_3rd_view_suppressed`, which 0.26g lacks, crashed matches).
+#[test]
+fn a_sounds_spl_preset_is_a_file_it_needs() {
+    use super::resources::{spl_file, spl_preset};
+    let options = |p: &str| t(vec![("options", t(vec![("spl_preset", s(p))]))]);
+    assert_eq!(
+        spl_preset(&options("main_3rd_view_suppressed")),
+        Some("main_3rd_view_suppressed")
+    );
+    assert_eq!(spl_file("default"), "sounds/spl/default.spl");
+    assert_eq!(spl_preset(&options("")), None);
+    assert_eq!(spl_preset(&t(vec![])), None);
+}
+
 /// Screen shake is the template's (the live class's), not the donor's: a
 /// 0.31a2 gun on 0.2/0.4 gets the live 0.8/1.0 x8.
 #[test]
@@ -944,21 +959,6 @@ fn screen_shake_is_the_templates() {
     config::template_shake(&mut cfg, &template, &mut notes).unwrap();
     assert_eq!(cfg, template);
     assert_eq!(notes.len(), 2);
-}
-
-/// A sound's SPL preset is a file it needs (0.46c2's
-/// `main_3rd_view_suppressed`, which 0.26g lacks, crashed matches).
-#[test]
-fn a_sounds_spl_preset_is_a_file_it_needs() {
-    use super::resources::{spl_file, spl_preset};
-    let options = |p: &str| t(vec![("options", t(vec![("spl_preset", s(p))]))]);
-    assert_eq!(
-        spl_preset(&options("main_3rd_view_suppressed")),
-        Some("main_3rd_view_suppressed")
-    );
-    assert_eq!(spl_file("default"), "sounds/spl/default.spl");
-    assert_eq!(spl_preset(&options("")), None);
-    assert_eq!(spl_preset(&t(vec![])), None);
 }
 
 /// Kill feed icons: a new number belongs to one gun, an image of its own
@@ -991,4 +991,29 @@ fn kill_feed_icons_do_not_clash() {
     assert!(check_kill_feed(&[("ppsh_drum", &own_over_live)], &live).is_err());
     let twice = feed(99, None);
     assert!(check_kill_feed(&[("colt_m1911", &colt), ("other", &twice)], &live).is_err());
+}
+
+/// The card's dispersion is the one the game reads (dispersion/): the live
+/// guns lost their parameters/ copy (skhid-srp's dead-keys-1).
+#[test]
+fn the_cards_dispersion_is_the_one_the_game_reads() {
+    let p = |v: f32| V::Float(v);
+    let cfg = t(vec![
+        (
+            "parameters",
+            t(vec![
+                ("bullet_damage", p(0.5)),
+                ("bullet_pierce", p(0.3)),
+                ("aim_time", p(0.25)),
+                ("stopping_power", p(0.2)),
+                ("min_damage_distance", V::Integer(20)),
+                ("rounds_per_minute", V::Integer(700)),
+                ("magazine_capacity", V::Integer(30)),
+                ("weight", p(3.4)),
+            ]),
+        ),
+        ("dispersion", t(vec![("base_dispersion", p(0.25))])),
+    ]);
+    let props = config::card_props(&cfg).unwrap();
+    assert!(props.contains(&(2, "0.25".to_owned())), "{props:?}");
 }

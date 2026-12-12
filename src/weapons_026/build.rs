@@ -30,10 +30,15 @@ use serde_json::json;
 
 use super::config::weapon_config;
 use super::donor::{Donor, is_config};
+use super::hands::{
+    CHEST, Gun, HEAD, HandsClip, Skeleton, Stance, Target, bake_ik, contact, drift, grip_apart,
+    hands_pairs, rebase, regrip,
+};
 use super::icons::{cell_png, erase_rects, kill_feed_name, kill_feed_png};
 use super::manifest::{Weapon, WeaponPort};
 use super::{field, get, s, string_of};
 use crate::manifest::BuiltFile;
+use crate::skeleton_animation::Clip;
 use crate::weapon::{parse_config, prepare_empty_output, record_file, write_generated_config};
 use crate::{BinaryConfig, ConfigValue as V, ResourceDb};
 
@@ -104,6 +109,12 @@ pub(crate) struct Carry<'a, D: Donor> {
     file_values: BTreeMap<String, BTreeMap<String, serde_json::Value>>,
     warnings: Vec<String>,
     material_templates: BTreeMap<String, V>,
+    /// Hands clips as [`Carry::hands`] makes them, by path (a `.b-spline`,
+    /// and a gun's own copy's `.bones_names`): what [`Carry::file`] ships.
+    rebased: BTreeMap<String, Vec<u8>>,
+    /// Each carried hands clip as it ships (`.b-spline` path), and the gun
+    /// config whose gun made it so: another gun playing it must agree.
+    hands_made: BTreeMap<String, (String, Clip)>,
 }
 
 impl<'a, D: Donor> Carry<'a, D> {
@@ -124,6 +135,8 @@ impl<'a, D: Donor> Carry<'a, D> {
             file_values: BTreeMap::new(),
             warnings: vec![],
             material_templates: BTreeMap::new(),
+            rebased: BTreeMap::new(),
+            hands_made: BTreeMap::new(),
         }
     }
 
@@ -200,6 +213,9 @@ impl<'a, D: Donor> Carry<'a, D> {
         if self.target.contains(path) {
             self.reused.insert(path.into());
             return Ok(());
+        }
+        if let Some(bytes) = self.rebased.remove(path) {
+            return self.raw(path, &bytes);
         }
         ensure!(
             self.donor.contains(path),
@@ -360,6 +376,355 @@ impl<'a, D: Donor> Carry<'a, D> {
         Ok(())
     }
 
+    /// A file as the bundle will have it: the target's, else the donor's.
+    fn read_any(&mut self, path: &str) -> Result<Vec<u8>> {
+        if self.target.contains(path) {
+            self.target.read(path)
+        } else {
+            self.donor.read(path)
+        }
+    }
+
+    fn read_clip(&mut self, name: &str) -> Result<Clip> {
+        let name = name.trim_start_matches("resources/");
+        Clip::parse(
+            &self.read_any(&format!("{name}.b-spline"))?,
+            &self.read_any(&format!("{name}.bones_names"))?,
+        )
+        .with_context(|| name.to_owned())
+    }
+
+    /// The first-person stance of a gun's `user_animations` set (its
+    /// `stand_hud[0]`), in `cfg`'s build: the body the hands clips play on
+    /// in the first view.
+    fn stance(&mut self, cfg: &V, skeleton: &Skeleton, donor: bool) -> Result<(String, Stance)> {
+        let set = string_of(cfg.named("user_animations"))
+            .context("user_animations")?
+            .to_owned();
+        let set_cfg = if donor {
+            self.donor.config(&set)?
+        } else {
+            parse_config(self.target, &set, "native user animations")?.root
+        };
+        let clip = string_of(get(&set_cfg, "stand_hud.0"))
+            .with_context(|| format!("{set} has no stand_hud[0]"))?
+            .to_owned();
+        let body = if donor {
+            let name = clip.trim_start_matches("resources/");
+            Clip::parse(
+                &self.donor.read(&format!("{name}.b-spline"))?,
+                &self.donor.read(&format!("{name}.bones_names"))?,
+            )
+            .with_context(|| name.to_owned())?
+        } else {
+            self.read_clip(&clip)?
+        };
+        let stance = Stance::of(skeleton, &body).with_context(|| clip.clone())?;
+        Ok((clip, stance))
+    }
+
+    /// The gun's hands clips the bundle carries, each made to put the hands
+    /// where the donor's first view shows them ([`super::hands`]): where the
+    /// donor's first-person stance holds the gun elsewhere in the view than
+    /// 0.26g's ([`SAME_STANCE`]; 0.46c2's pistols: 22 cm further out), the
+    /// clip is re-based onto 0.26g's first; then, unless its hands are on
+    /// the gun's contact bones all through ([`ON_THE_GUN`]), what the hand
+    /// IK does to it is baked in ([`bake_ik`]): 0.26g's first view shows the
+    /// clip's own hands. A clip the two change by less than 1 mm (a hand or
+    /// the gun) ships as the donor has it. Where the stances differ (the
+    /// pistols), 0.26g's own clips the gun plays from its `template` (the
+    /// melee, the grenade) are made to hold it as they hold the template's
+    /// gun ([`Carry::regripped`]).
+    #[allow(clippy::too_many_arguments)]
+    fn hands(
+        &mut self,
+        config: &str,
+        cfg: &mut V,
+        donor_cfg: &V,
+        template: &V,
+        model: &str,
+        skeleton: &str,
+        notes: &mut Vec<String>,
+    ) -> Result<()> {
+        let player = Skeleton::parse(&self.read_any(super::resources::PLAYER_SKELETON)?)?;
+        let gun = Gun::read(&mut |p| self.read_any(p), model, skeleton)?;
+        let pairs = cfg.named("states").map(hands_pairs).unwrap_or_default();
+        let ((theirs_clip, theirs), (ours_clip, ours)) = (
+            self.stance(donor_cfg, &player, true)?,
+            self.stance(cfg, &player, false)?,
+        );
+        let (apart, turned) = theirs.gun_apart(&ours, &player)?;
+        let same_stance = apart < SAME_STANCE.0 && turned < SAME_STANCE.1;
+        let mut done = BTreeSet::new();
+        let mut copies: Vec<(String, String)> = vec![];
+        for HandsClip { state, user, item } in pairs {
+            let name = user.trim_start_matches("resources/").to_owned();
+            let path = format!("{name}.b-spline");
+            if !done.insert(path.clone()) {
+                continue;
+            }
+            if self.target.contains(&path) {
+                // 0.26g's own clip (the template's melee, grenade): the
+                // later builds' pistols hang the gun elsewhere on the
+                // `Weapon` bone than 0.26g's pistol clips (as their stances
+                // hold it elsewhere); their rifles as 0.26g's, the grips
+                // apart by the guns' shapes, for the IK.
+                if !same_stance {
+                    copies.extend(
+                        self.regripped(
+                            config, template, &name, &gun, &item, &ours, &player, notes,
+                        )?
+                        .map(|c| (name.clone(), c)),
+                    );
+                }
+                continue;
+            }
+            let hands = self.read_clip(&user)?;
+            if hands.animation_type != super::hands::ADDITIVE {
+                continue;
+            }
+            let item = self.read_clip(&item)?;
+            let (theirs, ours) = (&theirs, &ours);
+            let rebased = if same_stance {
+                None
+            } else {
+                let rebased = rebase(&player, &hands, theirs, ours)?;
+                let exact = drift(&player, (theirs, &hands), (ours, &rebased), CHEST)?;
+                ensure!(
+                    exact < 1e-3,
+                    "{name}: re-based, the arms and the gun are {:.1} mm off the donor's pose",
+                    exact * 1000.0
+                );
+                Some(rebased)
+            };
+            let played = rebased.as_ref().unwrap_or(&hands);
+            let held = contact(&player, ours, played, &gun, &item)?;
+            let bytes = self.donor.read(&path)?;
+            if held.worst() <= ON_THE_GUN {
+                // Its hands are on the gun's contact bones all through: the IK
+                // has nothing to put right (patch 19's 0.29a3 clips).
+                if rebased.is_some() {
+                    notes.push(format!(
+                        "{name}: re-based from the donor's first-person stance {theirs_clip} \
+                         onto 0.26g's {ours_clip}; the hands on the gun's contact bones within \
+                         {:.1} mm",
+                        held.worst() * 1000.0
+                    ));
+                }
+                self.made(
+                    config,
+                    &path,
+                    &bytes,
+                    &hands,
+                    played.clone(),
+                    ours,
+                    &player,
+                    notes,
+                )?;
+                continue;
+            }
+            let events = [
+                super::clips::event_channel(&bytes, "left_hand_ik")?.unwrap_or_default(),
+                super::clips::event_channel(&bytes, "right_hand_ik")?.unwrap_or_default(),
+            ];
+            let (milliseconds, start) = state_playback(cfg, &state, &name, &hands)?;
+            let (baked, short) = bake_ik(
+                &player,
+                ours,
+                played,
+                [&events[0], &events[1]],
+                &gun,
+                &item,
+                milliseconds,
+                start,
+            )
+            .with_context(|| format!("{name}: the hand IK"))?;
+            let moved = drift(&player, (ours, &hands), (ours, &baked), HEAD)?;
+            if moved < 1e-3 {
+                self.made(
+                    config,
+                    &path,
+                    &bytes,
+                    &hands,
+                    hands.clone(),
+                    ours,
+                    &player,
+                    notes,
+                )?;
+                continue;
+            }
+            let mm = |c: f32| c * 1000.0;
+            let (before, after) = (
+                contact(&player, ours, &hands, &gun, &item)?,
+                contact(&player, ours, &baked, &gun, &item)?,
+            );
+            let from = match &rebased {
+                Some(_) => format!(
+                    "re-based from the donor's first-person stance {theirs_clip} onto 0.26g's \
+                     {ours_clip}, "
+                ),
+                None => String::new(),
+            };
+            notes.push(format!(
+                "{name}: {from}the hand IK baked in ({state}, {milliseconds:.1} ms a frame): \
+                 the hands move up to {:.1} mm in the view; off the \
+                 gun's contact bones {:.1} mm (worst {:.1} mm), before {:.1} mm (worst {:.1} \
+                 mm); a hand short of its target at worst {:.1} mm",
+                mm(moved),
+                mm(after.median()),
+                mm(after.worst()),
+                mm(before.median()),
+                mm(before.worst()),
+                mm(short)
+            ));
+            copies.extend(
+                self.made(config, &path, &bytes, &hands, baked, ours, &player, notes)?
+                    .map(|c| (name.clone(), c)),
+            );
+        }
+        for (from, to) in copies {
+            rename_clip(
+                cfg,
+                &format!("resources/{from}"),
+                &format!("resources/{to}"),
+            );
+        }
+        Ok(())
+    }
+
+    /// 0.26g's own hands clip `name` (no extension), which `config`'s gun
+    /// plays with its clip `item` as its `template` plays it, made to hold
+    /// the gun by its grip where it holds the template's ([`regrip`]), as
+    /// this gun's own copy `<clip>_<gun>`; returns that name. None where the
+    /// two guns' grips are within [`ON_THE_GUN`] and a degree of each other
+    /// (the clip holds this gun as it is), or the template does not play the
+    /// clip.
+    #[allow(clippy::too_many_arguments)]
+    fn regripped(
+        &mut self,
+        config: &str,
+        template: &V,
+        name: &str,
+        gun: &Gun,
+        item: &str,
+        stance: &Stance,
+        player: &Skeleton,
+        notes: &mut Vec<String>,
+    ) -> Result<Option<String>> {
+        let user = format!("resources/{name}");
+        let Some(theirs) = template
+            .named("states")
+            .map(hands_pairs)
+            .unwrap_or_default()
+            .into_iter()
+            .find(|p| p.user == user)
+        else {
+            return Ok(None);
+        };
+        let drawn = Gun::read(
+            &mut |p| self.read_any(p),
+            string_of(get(template, "object.model")).context("the template's object.model")?,
+            string_of(get(template, "object.skeleton"))
+                .context("the template's object.skeleton")?,
+        )?;
+        let (drawn_item, item) = (self.read_clip(&theirs.item)?, self.read_clip(item)?);
+        let (apart, turned) = grip_apart((&drawn, &drawn_item), (gun, &item));
+        if apart <= ON_THE_GUN && turned <= REGRIP_TURN {
+            return Ok(None);
+        }
+        let hands = self.read_clip(&user)?;
+        let held = regrip(player, stance, &hands, (&drawn, &drawn_item), (gun, &item))
+            .with_context(|| format!("{name}: re-gripped"))?;
+        let mm = |c: f32| c * 1000.0;
+        let (theirs_on, before, after) = (
+            contact(player, stance, &hands, &drawn, &drawn_item)?,
+            contact(player, stance, &hands, gun, &item)?,
+            contact(player, stance, &held, gun, &item)?,
+        );
+        let median = |v: &[f32]| {
+            let mut s = v.to_vec();
+            s.sort_by(f32::total_cmp);
+            mm(s[s.len() / 2])
+        };
+        let copy = format!("{name}_{}", gun_name(config)?);
+        notes.push(format!(
+            "{name}: 0.26g's, held by this gun's grip where it holds the template's \
+             ({:.1} mm and {:.1} degrees from it in the gun), as {copy}: the hands off this \
+             gun's contact bones left/right {:.1}/{:.1} mm (median), before {:.1}/{:.1} mm; \
+             the template's gun {:.1}/{:.1} mm",
+            mm(apart),
+            turned.to_degrees(),
+            median(&after.left),
+            median(&after.right),
+            median(&before.left),
+            median(&before.right),
+            median(&theirs_on.left),
+            median(&theirs_on.right),
+        ));
+        let bytes = self.target.read(&format!("{name}.b-spline"))?;
+        let names = self.target.read(&format!("{name}.bones_names"))?;
+        self.rebased.insert(
+            format!("{copy}.b-spline"),
+            super::clips::with_curves(&bytes, &held)?,
+        );
+        self.rebased.insert(format!("{copy}.bones_names"), names);
+        Ok(Some(copy))
+    }
+
+    /// `config`'s gun makes the hands clip at `path` (the donor's `bytes`,
+    /// `donor` parsed) `made`: shipped so. Where another gun made it first
+    /// and needs its hands more than [`SHARED_HANDS`] elsewhere (two guns
+    /// reloading at other speeds take the IK's blends at other frames), this
+    /// gun gets a copy of its own, `<clip>_<gun>`; returns its name (no
+    /// extension) for `config` to play.
+    #[allow(clippy::too_many_arguments)]
+    fn made(
+        &mut self,
+        config: &str,
+        path: &str,
+        bytes: &[u8],
+        donor: &Clip,
+        made: Clip,
+        stance: &Stance,
+        player: &Skeleton,
+        notes: &mut Vec<String>,
+    ) -> Result<Option<String>> {
+        if let Some((first, theirs)) = self.hands_made.get(path) {
+            let apart = drift(player, (stance, theirs), (stance, &made), HEAD)?;
+            if apart <= SHARED_HANDS {
+                notes.push(format!(
+                    "{path}: as {first} makes it ({:.1} mm from what this gun would make)",
+                    apart * 1000.0
+                ));
+                return Ok(None);
+            }
+            let gun = gun_name(config)?;
+            let name = path.trim_end_matches(".b-spline");
+            let copy = format!("{name}_{gun}");
+            notes.push(format!(
+                "{path}: {first} makes it otherwise ({:.1} mm apart): this gun plays its own \
+                 copy, {copy}",
+                apart * 1000.0
+            ));
+            let names = self.donor.read(&format!("{name}.bones_names"))?;
+            self.rebased.insert(
+                format!("{copy}.b-spline"),
+                super::clips::with_curves(bytes, &made)?,
+            );
+            self.rebased.insert(format!("{copy}.bones_names"), names);
+            self.hands_made
+                .insert(format!("{copy}.b-spline"), (config.to_owned(), made));
+            return Ok(Some(copy));
+        }
+        if drift(player, (stance, donor), (stance, &made), HEAD)? > 0.0 {
+            self.rebased
+                .insert(path.to_owned(), super::clips::with_curves(bytes, &made)?);
+        }
+        self.hands_made
+            .insert(path.to_owned(), (config.to_owned(), made));
+        Ok(None)
+    }
+
     /// The clips and sounds an item config names.
     /// The clips and sounds `cfg` names. A clip the template names that no
     /// archive has (the stock pistols' `on_site/death_fwd`) stays named, as
@@ -395,6 +760,71 @@ impl<'a, D: Donor> Carry<'a, D> {
         Ok(())
     }
 }
+
+/// How a state plays its hands clip: a frame's length (milliseconds: 30
+/// frames a second, the reload in `reload_time`, the draw in `show_time`,
+/// the holster in `hide_time`, as `computed_*_animation_time_scale`) and
+/// the hands' IK target as it starts (the draw from the hands' own place,
+/// as a holster leaves them; anything else from the idle's locator).
+fn state_playback(cfg: &V, state: &str, hands_name: &str, hands: &Clip) -> Result<(f32, Target)> {
+    let frame = 1000.0 / 30.0;
+    let length = |key: &str| -> Result<Option<f32>> {
+        Ok(match get(cfg, &format!("parameters.{key}")) {
+            Some(V::Float(t)) => Some(*t),
+            Some(V::Integer(t)) => Some(*t as f32),
+            None => None,
+            Some(other) => bail!("parameters.{key} is {other:?}"),
+        })
+    };
+    let lasting = match state {
+        "reload" if hands_is_tactical(hands_name) => length("tactical_reload_time")?
+            .map(Some)
+            .unwrap_or(length("reload_time")?),
+        "reload" => length("reload_time")?,
+        "show" => length("show_time")?,
+        "hide" => length("hide_time")?,
+        _ => None,
+    };
+    let milliseconds = match lasting {
+        Some(seconds) => seconds * 1000.0 / hands.duration(),
+        None => frame,
+    };
+    let start = if state == "show" {
+        Target::Own
+    } else {
+        Target::Locator(super::hands::Locator::Idle)
+    };
+    Ok((milliseconds, start))
+}
+
+/// `gameplay/items/weapons/wpn_<name>.options`'s `<name>`.
+fn gun_name(config: &str) -> Result<&str> {
+    config
+        .rsplit('/')
+        .next()
+        .and_then(|f| f.strip_suffix(".options"))
+        .and_then(|f| f.strip_prefix("wpn_"))
+        .with_context(|| format!("{config} is not a wpn_<name>.options"))
+}
+
+/// Two guns whose grips are turned this far apart (radians) or more, or
+/// further apart than [`ON_THE_GUN`], are held otherwise by one clip: one
+/// degree.
+const REGRIP_TURN: f32 = 0.0175;
+
+/// Two guns that play one hands clip may need its hands this far apart
+/// (metres) at most: the clip ships as the first makes it.
+const SHARED_HANDS: f32 = 0.005;
+
+/// A hands clip whose hands are never further than this from the gun's
+/// contact bones (metres) holds the gun as it is: 0.26g's own clips and
+/// patch 19's 0.29a3 ones keep them within 0.1 mm.
+const ON_THE_GUN: f32 = 0.001;
+
+/// Two first-person stances that hold the gun within this of each other in
+/// the view (metres, radians) are one: the later builds' rifle stance is
+/// 0.26g's there (to 1 mm and 0.1 degrees), their pistol stance 22 cm off.
+const SAME_STANCE: (f32, f32) = (0.01, 0.0175);
 
 fn collect_sound_lists(v: &V, out: &mut Vec<(i32, String)>) {
     if let V::Named(fields) = v {
@@ -484,16 +914,51 @@ pub fn conform_material(donor: &V, template: &V) -> Result<V> {
                 );
             }
         }
+        // The template's switches: 0.26g draws only the switch combinations
+        // its own materials compile (a later build's combination hung the
+        // lobby, skhid-srp's equipment-046), so a donor material takes the
+        // native one's `use_*` values and keeps its own maps and constants.
         let effect = V::Named(
             dk.iter()
-                .filter(|f| tk.iter().any(|k| k.name == f.name))
-                .cloned()
+                .filter_map(|f| {
+                    let native = tk.iter().find(|k| k.name == f.name)?;
+                    let mut f = f.clone();
+                    if let (Some(V::Boolean(_)), Some(own @ V::Boolean(_))) =
+                        (f.value.named("value"), native.value.named("value"))
+                    {
+                        f.value.set_path("value", own.clone()).ok()?;
+                    }
+                    Some(f)
+                })
                 .collect(),
         );
         out.set_path(&format!("material.{stage}.effect"), effect)?;
     }
     ensure!(stages > 0, "material without an effect stage");
     Ok(out)
+}
+
+/// Keys skhid-srp's edit lists add to every weapon config (`weapon-camo-1`,
+/// `weapon-decals-1`; the card's properties are written anew): a template
+/// from the players' patches without them.
+const EDIT_KEYS: [(&str, &str); 3] = [
+    ("parameters", "camo_available"),
+    ("parameters", "decal_available"),
+    ("", "data"),
+];
+
+fn without_edit_keys(mut root: V) -> V {
+    for (table, key) in EDIT_KEYS {
+        let fields = if table.is_empty() {
+            Some(&mut root)
+        } else {
+            root.named_mut(table)
+        };
+        if let Some(V::Named(fields)) = fields {
+            fields.retain(|f| f.name != key);
+        }
+    }
+    root
 }
 
 /// The port's rows in `items_dict` (each its template's row with the gun's
@@ -645,23 +1110,18 @@ pub fn build<D: Donor>(
         .iter()
         .flat_map(|w| w.file_values.clone())
         .collect();
-    let mut carry = Carry {
+    let mut carry = Carry::new(
         donor,
-        target: &mut target,
-        overlay: &overlay,
-        files: vec![],
-        written: BTreeSet::new(),
-        reused: BTreeSet::new(),
-        source: format!(
+        &mut target,
+        &overlay,
+        format!(
             "converted:{}",
             serde_json::to_value(port.donor_build)?
                 .as_str()
                 .unwrap_or("?")
         ),
-        file_values,
-        warnings: vec![],
-        material_templates: BTreeMap::new(),
-    };
+    );
+    carry.file_values = file_values;
     let mut report = BuildReport::default();
     let natives: Vec<V> = stock
         .paths_with_prefix("gameplay/items/weapons/wpn_")
@@ -699,7 +1159,15 @@ pub fn build<D: Donor>(
     for w in &port.weapons {
         ensure!(!carry.target.contains(&w.config), "{} exists", w.config);
         let donor_cfg = carry.donor.item_config(&w.donor_item)?;
-        let template = parse_config(&mut stock, &w.template, "native template")?.root;
+        let template = if stock.contains(&w.template) {
+            parse_config(&mut stock, &w.template, "native template")?.root
+        } else {
+            // A gun only the patches have (patch 19's Saiga-12K, the one
+            // box-magazine wpn_asgn; its PKP and M4A1): its config without the
+            // keys skhid-srp's edit lists add to every weapon (they add them
+            // again).
+            without_edit_keys(parse_config(carry.target, &w.template, "template")?.root)
+        };
         let target: &ResourceDb = carry.target;
         let foreign = |clip: &str| -> bool {
             let path = clip.trim_start_matches("resources/");
@@ -711,7 +1179,7 @@ pub fn build<D: Donor>(
                     .is_some()
                 && !target.contains(&format!("{path}.b-spline"))
         };
-        let (cfg, notes) = weapon_config(
+        let (mut cfg, mut notes) = weapon_config(
             carry.donor.rules(),
             w,
             &donor_cfg,
@@ -720,7 +1188,6 @@ pub fn build<D: Donor>(
             &foreign,
         )
         .with_context(|| w.name.clone())?;
-        let mut notes = notes;
         let model = string_of(get(&cfg, "object.model"))
             .context("object.model")?
             .to_owned();
@@ -729,6 +1196,11 @@ pub fn build<D: Donor>(
             .context("object.skeleton")?
             .to_owned();
         carry.file(&format!("animations/skeletons/{skeleton}.skeleton"))?;
+        carry
+            .hands(
+                &w.config, &mut cfg, &donor_cfg, &template, &model, &skeleton, &mut notes,
+            )
+            .with_context(|| format!("{}: the hands", w.name))?;
         carry
             .states(&cfg, &template, &mut notes)
             .with_context(|| w.name.clone())?;
@@ -854,7 +1326,9 @@ pub fn build<D: Donor>(
             fs::write(
                 icons_dir.join(&name),
                 erase_rects(
-                    &cell_png(&carry.donor.read(&icon.donor_png)?)
+                    &carry
+                        .donor
+                        .lobby_cell(&icon.donor_png, icon.angle)
                         .with_context(|| icon.donor_png.clone())?,
                     &icon.erase,
                 )
@@ -919,4 +1393,24 @@ pub fn build<D: Donor>(
     report.files = files.len();
     report.reused = reused.len();
     Ok(report)
+}
+
+/// Every string `from` of `v` made `to`.
+fn rename_clip(v: &mut V, from: &str, to: &str) {
+    match v {
+        V::String(s) if s == from => *s = to.to_owned(),
+        V::Named(fields) => fields
+            .iter_mut()
+            .for_each(|f| rename_clip(&mut f.value, from, to)),
+        V::Indexed(items) => items.iter_mut().for_each(|i| rename_clip(i, from, to)),
+        _ => {}
+    }
+}
+
+/// A two-clip reload's tactical clip (`reload_tactic`), which plays in
+/// `tactical_reload_time` where the gun has one (skhid-srp's exe patch 90).
+fn hands_is_tactical(name: &str) -> bool {
+    name.rsplit('/')
+        .next()
+        .is_some_and(|stem| stem.contains("tactic"))
 }

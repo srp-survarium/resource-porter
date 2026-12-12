@@ -32,6 +32,8 @@ pub mod clips;
 pub mod compare;
 pub mod config;
 pub mod donor;
+pub mod donor_046;
+pub mod hands;
 pub mod donor_069d;
 pub mod icons;
 pub mod manifest;
