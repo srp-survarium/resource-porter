@@ -14,6 +14,7 @@ pub mod content_pack;
 pub mod dds_bc3;
 pub mod dds_cube;
 pub mod deathmatch_021d;
+pub mod decals_026;
 pub mod dependency;
 pub mod duty_026;
 pub mod exo_helmet_neck_026;
