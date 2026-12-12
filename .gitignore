@@ -34,3 +34,6 @@ __pycache__/
 /.codex/
 /.agents/
 /AGENTS.md
+
+# Local recovery files from retired worktrees
+/bin/local/

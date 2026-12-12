@@ -19,6 +19,9 @@ verification checks the packed bytes; client playtesting checks rendering,
 collision and gameplay. Supply game installations and databases separately.
 Converted bundles and client binaries are not included.
 
+Build from `v0.10b` for the map and lighting pipelines, including the Vector
+and Cologne pilot. [Retired experiments](bin/README.md) live in `bin/`.
+
 ## Build
 
 The archive reader and writer are skhid-srp's `resources-db` crate

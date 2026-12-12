@@ -1,0 +1,6 @@
+patch	base
+native-021d.patch	b067fb1dd79202e4004f23b81bce1770fd9162fc
+sdk-level03.patch	e82cfa1ce5660461706d60b44752661004e02556
+held-metering.patch	c18e1d9c6b6dfbc16e7929e5debbaa367af4264d
+room-lighting.patch	0a07b049ab4ea0f6e4b31e938bc8b5c707a5e1bc
+linear-vertex-blend.patch	1ea36677ddcee337fa9e371a8364e9898fe7e0b2

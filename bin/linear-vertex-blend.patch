@@ -1,0 +1,424 @@
+diff --git a/src/lib.rs b/src/lib.rs
+index 7dd2aea..0d514d8 100644
+--- a/src/lib.rs
++++ b/src/lib.rs
+@@ -35,6 +35,7 @@ pub mod survarium_026;
+ pub mod target_native_map;
+ pub mod terrain_surface_patch;
+ pub mod weapon;
++pub mod vertex_blend_021;
+ pub mod weather_021d;
+ pub mod weather_fog_021;
+ 
+diff --git a/src/survarium_026.rs b/src/survarium_026.rs
+index b8c258d..315b442 100644
+--- a/src/survarium_026.rs
++++ b/src/survarium_026.rs
+@@ -171,6 +171,8 @@ pub struct Record {
+     pub maps: Vec<Map>,
+     pub files: Vec<BuiltFile>,
+     pub converted_materials: BTreeMap<String, String>,
++    /// Original unmasked diffuse/normal blend restored with a generated zero mask.
++    pub linear_vertex_materials: BTreeSet<String>,
+     pub shared_dependencies: BTreeSet<String>,
+     pub repaired_model_settings: BTreeSet<String>,
+     pub adapted_particles: BTreeSet<String>,
+@@ -1106,6 +1108,7 @@ fn texture_options(dds: &str) -> String {
+ 
+ struct ConvertedMaterial {
+     root: ConfigValue,
++    vertex_blend: crate::vertex_blend_021::Compatibility,
+     template_path: String,
+     /// The native maps it binds ([`crate::material_finish::adopt_native_finish`]).
+     native_maps: BTreeSet<String>,
+@@ -1148,8 +1151,10 @@ fn convert_material(
+         crate::material_finish::apply_finish_exception(&mut root, exception)
+             .with_context(|| format!("finish exception of {path}"))?;
+     }
++    let vertex_blend = crate::vertex_blend_021::classify(&BinaryConfig::parse(bytes)?.root, &root)?;
+     Ok(ConvertedMaterial {
+         root,
++        vertex_blend,
+         template_path: converted.template_path,
+         native_maps,
+         native_finish: native,
+@@ -1200,7 +1205,10 @@ fn native_equivalents(
+     }
+     let mut native_materials = BTreeSet::new();
+     for (path, converted) in materials {
+-        if !target.is_file(path) || cfg(target, path)? != converted.root {
++        if converted.vertex_blend == crate::vertex_blend_021::Compatibility::Linear
++            || !target.is_file(path)
++            || cfg(target, path)? != converted.root
++        {
+             continue;
+         }
+         let all_native = crate::material_finish::material_textures(&converted.root)
+@@ -2044,6 +2052,7 @@ pub fn build(
+         emit(output, crate::weather_fog_021::AO_PATH, &shader,
+              "0.21d-quality1-ambient-occlusion+native-unmarked-fallback", &mut files)?;
+     }
++    let mut linear_vertex_materials = BTreeSet::new();
+     let mut converted_materials = BTreeMap::new();
+     let mut repaired_model_settings = BTreeSet::new();
+     for path in &plan.donor_files {
+@@ -2053,10 +2062,14 @@ pub fn build(
+             donor.read(path)?
+         };
+         if is_material(path) {
+-            let converted = match converted_roots.remove(path) {
++            let mut converted = match converted_roots.remove(path) {
+                 Some(converted) => converted,
+                 None => convert_material(&m, &catalog, &donor, &mut target, path, &bytes)?,
+             };
++            if converted.vertex_blend == crate::vertex_blend_021::Compatibility::Linear {
++                linear_vertex_materials.insert(path.clone());
++            }
++            converted.vertex_blend.apply(&mut converted.root)?;
+             bytes = BinaryConfig {
+                 root: converted.root,
+             }
+@@ -2134,6 +2147,19 @@ pub fn build(
+         );
+         emit(output, dest, &bytes, "0.21d+0.26g-adapter", &mut files)?;
+     }
++    if !linear_vertex_materials.is_empty() {
++        let mask = crate::vertex_blend_021::MASK;
++        emit(
++            output, &format!("textures/{mask}.dds"),
++            &crate::vertex_blend_021::black_mask(),
++            "0.21d-linear-vertex-blend-adapter", &mut files,
++        )?;
++        emit(
++            output, &format!("textures/{mask}.options"),
++            &target.read(crate::vertex_blend_021::MASK_OPTIONS)?,
++            "0.21d-linear-vertex-blend-adapter", &mut files,
++        )?;
++    }
+     for map in &m.maps {
+         let mode_name = format!("v021d_{}", map.mode());
+         let mut mode = cfg(&mut target, &format!("gameplay/game_modes/{}", map.mode()))?;
+@@ -2210,6 +2236,7 @@ pub fn build(
+         maps: m.maps,
+         files,
+         converted_materials,
++        linear_vertex_materials,
+         shared_dependencies: plan.target_files,
+         repaired_model_settings,
+         adapted_particles,
+@@ -2779,6 +2806,61 @@ mod tests {
+         );
+     }
+ 
++    #[test]
++    fn linear_vertex_material_cannot_be_reused_as_a_native_alias() {
++        use crate::vertex_blend_021::Compatibility;
++        use resources_db::write::{Stored, write_to};
++        let path = "material_instances/test.material".to_owned();
++        let root = named(vec![]);
++        let bytes = BinaryConfig { root: root.clone() }.to_bytes().unwrap();
++        let table = BTreeMap::from([(
++            path.clone(),
++            Stored {
++                size: bytes.len() as u32,
++                hash: resources_db::crc32(&bytes),
++                share: None,
++            },
++        )]);
++        let temp = tempfile::TempDir::new().unwrap();
++        let file = temp.path().join("native.db");
++        write_to(
++            &mut fs::File::create(&file).unwrap(),
++            &table,
++            &BTreeSet::new(),
++            |_| Ok(bytes.clone()),
++        )
++        .unwrap();
++        let mut donor = ResourceDb::open(&file).unwrap();
++        let mut native = ResourceDb::open(&file).unwrap();
++        let material = ConvertedMaterial {
++            root,
++            vertex_blend: Compatibility::Linear,
++            template_path: path.clone(),
++            native_maps: BTreeSet::new(),
++            native_finish: true,
++        };
++        let mut materials = BTreeMap::from([(path.clone(), material)]);
++        let (_, aliases) = native_equivalents(
++            &mut donor,
++            &mut native,
++            &BTreeSet::new(),
++            &materials,
++            &BTreeSet::new(),
++        )
++        .unwrap();
++        assert!(aliases.is_empty());
++        materials.get_mut(&path).unwrap().vertex_blend = Compatibility::Unchanged;
++        let (_, aliases) = native_equivalents(
++            &mut donor,
++            &mut native,
++            &BTreeSet::new(),
++            &materials,
++            &BTreeSet::new(),
++        )
++        .unwrap();
++        assert_eq!(aliases, BTreeSet::from([path]));
++    }
++
+     #[test]
+     fn a_collision_folder_whose_files_share_another_kinds_bytes_is_kept() {
+         // Retail 0.21d stores level/03/anomal_tree_01_'s walker_collision as
+diff --git a/src/vertex_blend_021.rs b/src/vertex_blend_021.rs
+new file mode 100644
+index 0000000..d33273d
+--- /dev/null
++++ b/src/vertex_blend_021.rs
+@@ -0,0 +1,248 @@
++// SPDX-License-Identifier: GPL-3.0-or-later
++//! Preserve original unmasked vertex blending in 0.21 imports only.
++//!
++//! Original diffuse/normal: lerp(base, blended, 1-v).
++//! Native base weight: saturate(pow(abs(v), falloff*(1-mask.r)^2)*strength).
++//! For authored falloff 1, black mask and new-engine strength 1 restore v.
++//! Other channels and permutations remain unchanged. See the accompanying
++//! compatibility note for shader paths and the native constant binding proof.
++use crate::ConfigValue;
++use anyhow::{Result, ensure};
++
++pub const MASK: &str = "ported/v021d/compat/linear_vertex_blend_mask";
++pub const MASK_OPTIONS: &str = "textures/tiled/vertex_blend_masks/tiled_mask_01.options";
++pub const STRENGTH: &str = "material.g_stage.effect.constant_vertex_blended_strength.value";
++pub const MASK_SLOT: &str = "material.g_stage.effect.texture_vertex_blended_tiled_mask.value";
++
++#[derive(Clone, Copy, Debug, PartialEq, Eq)]
++pub enum Compatibility {
++    Unchanged,
++    UnsupportedUntiledMask,
++    UnsupportedFalloff,
++    Linear,
++}
++
++fn effect(root: &ConfigValue) -> Option<&ConfigValue> {
++    root.named("material")?.named("g_stage")?.named("effect")
++}
++fn value<'a>(effect: &'a ConfigValue, key: &str) -> Option<&'a ConfigValue> {
++    effect.named(key)?.named("value")
++}
++fn one(value: Option<&ConfigValue>) -> bool {
++    matches!(value, Some(ConfigValue::Integer(1)))
++        || matches!(value, Some(ConfigValue::Float(v)) if *v == 1.0)
++}
++
++/// Call only at the 0.21 donor boundary, never for native 0.26 materials.
++/// Classification does not alter dependency bindings before resolution.
++pub fn classify(donor: &ConfigValue, converted: &ConfigValue) -> Result<Compatibility> {
++    let (Some(d), Some(n)) = (effect(donor), effect(converted)) else {
++        return Ok(Compatibility::Unchanged);
++    };
++    if n.named("effect_id") != Some(&ConfigValue::String("g_stage_default".into()))
++        || value(n, "vertex_blend_technique") != Some(&ConfigValue::Integer(1))
++        || value(d, "use_vertex_blended_mask") != Some(&ConfigValue::Boolean(false))
++        || !["use_vertex_blended_diffuse", "use_vertex_blended_normal"]
++            .iter()
++            .any(|k| value(d, k) == Some(&ConfigValue::Boolean(true)))
++    {
++        return Ok(Compatibility::Unchanged);
++    }
++    if value(n, "use_tiled_vertex_blended_mask") != Some(&ConfigValue::Boolean(true)) {
++        return Ok(Compatibility::UnsupportedUntiledMask);
++    }
++    if !one(value(n, "constant_vertex_blended_falloff"))
++        || value(d, "constant_vertex_blended_falloff")
++            != value(n, "constant_vertex_blended_falloff")
++    {
++        return Ok(Compatibility::UnsupportedFalloff);
++    }
++    ensure!(
++        value(d, "constant_vertex_blended_strength").is_none()
++            && value(d, "texture_vertex_blended_tiled_mask").is_none(),
++        "compatibility fields unexpectedly authored by donor"
++    );
++    ensure!(
++        value(n, "constant_vertex_blended_strength").is_some()
++            && value(n, "texture_vertex_blended_tiled_mask").is_some(),
++        "missing native vertex blend parameters"
++    );
++    Ok(Compatibility::Linear)
++}
++
++impl Compatibility {
++    /// Apply after dependency resolution: MASK is generated, not donor artwork.
++    pub fn apply(self, root: &mut ConfigValue) -> Result<()> {
++        if self == Self::Linear {
++            root.set_path(STRENGTH, ConfigValue::Integer(1))?;
++            root.set_path(MASK_SLOT, ConfigValue::String(MASK.into()))?;
++        }
++        Ok(())
++    }
++}
++
++/// Linear DXT1 black, including Vostok's trailing colour-space byte.
++/// Every sample and filtered mip value is zero; this is an ABI adapter.
++pub fn black_mask() -> Vec<u8> {
++    let mut data = vec![0u8; 137];
++    data[..4].copy_from_slice(b"DDS ");
++    for (offset, value) in [
++        (4, 124u32),
++        (8, 0x81007),
++        (12, 4),
++        (16, 4),
++        (20, 8),
++        (28, 1),
++        (76, 32),
++        (80, 4),
++        (108, 0x1000),
++    ] {
++        data[offset..offset + 4].copy_from_slice(&value.to_le_bytes());
++    }
++    data[84..88].copy_from_slice(b"DXT1");
++    data
++}
++
++#[cfg(test)]
++mod tests {
++    use super::*;
++    use crate::NamedValue;
++    fn named(values: Vec<(&str, ConfigValue)>) -> ConfigValue {
++        ConfigValue::Named(
++            values
++                .into_iter()
++                .map(|(name, value)| NamedValue {
++                    name: name.into(),
++                    value,
++                })
++                .collect(),
++        )
++    }
++    fn material(native: bool) -> ConfigValue {
++        let mut fields = vec![
++            ("effect_id", ConfigValue::String("g_stage_default".into())),
++            (
++                "constant_vertex_blended_falloff",
++                named(vec![("value", ConfigValue::Integer(1))]),
++            ),
++            (
++                "use_vertex_blended_diffuse",
++                named(vec![("value", ConfigValue::Boolean(true))]),
++            ),
++            (
++                "use_vertex_blended_normal",
++                named(vec![("value", ConfigValue::Boolean(true))]),
++            ),
++            (
++                "use_vertex_blended_mask",
++                named(vec![("value", ConfigValue::Boolean(false))]),
++            ),
++        ];
++        if native {
++            fields.extend([
++                (
++                    "vertex_blend_technique",
++                    named(vec![("value", ConfigValue::Integer(1))]),
++                ),
++                (
++                    "use_tiled_vertex_blended_mask",
++                    named(vec![("value", ConfigValue::Boolean(true))]),
++                ),
++                (
++                    "constant_vertex_blended_strength",
++                    named(vec![("value", ConfigValue::Integer(2))]),
++                ),
++                (
++                    "texture_vertex_blended_tiled_mask",
++                    named(vec![(
++                        "value",
++                        ConfigValue::String("tiled/vertex_blend_masks/tiled_mask_01".into()),
++                    )]),
++                ),
++            ]);
++        }
++        named(vec![(
++            "material",
++            named(vec![("g_stage", named(vec![("effect", named(fields))]))]),
++        )])
++    }
++    #[test]
++    fn adapter_changes_only_new_engine_fields_and_is_idempotent() {
++        let donor = material(false);
++        let mut native = material(true);
++        let original = native.clone();
++        let rule = classify(&donor, &native).unwrap();
++        assert_eq!(rule, Compatibility::Linear);
++        assert_eq!(native, original); // dependency discovery still sees native texture
++        rule.apply(&mut native).unwrap();
++        let once = native.clone();
++        classify(&donor, &native)
++            .unwrap()
++            .apply(&mut native)
++            .unwrap();
++        assert_eq!(native, once);
++        native.set_path(STRENGTH, ConfigValue::Integer(2)).unwrap();
++        native
++            .set_path(
++                MASK_SLOT,
++                ConfigValue::String("tiled/vertex_blend_masks/tiled_mask_01".into()),
++            )
++            .unwrap();
++        assert_eq!(native, original);
++        assert!(classify(&original, &original).is_err()); // native donor has no original contract
++    }
++    #[test]
++    fn unsupported_original_contracts_are_not_retuned() {
++        let donor = material(false);
++        let native = material(true);
++        for (path, value, expected) in [
++            (
++                "material.g_stage.effect.use_tiled_vertex_blended_mask.value",
++                ConfigValue::Boolean(false),
++                Compatibility::UnsupportedUntiledMask,
++            ),
++            (
++                "material.g_stage.effect.constant_vertex_blended_falloff.value",
++                ConfigValue::Integer(2),
++                Compatibility::UnsupportedFalloff,
++            ),
++            (
++                "material.g_stage.effect.vertex_blend_technique.value",
++                ConfigValue::Integer(2),
++                Compatibility::Unchanged,
++            ),
++        ] {
++            let mut n = native.clone();
++            n.set_path(path, value).unwrap();
++            let before = n.clone();
++            let rule = classify(&donor, &n).unwrap();
++            assert_eq!(rule, expected);
++            rule.apply(&mut n).unwrap();
++            assert_eq!(n, before);
++        }
++        let mut masked = donor.clone();
++        masked
++            .set_path(
++                "material.g_stage.effect.use_vertex_blended_mask.value",
++                ConfigValue::Boolean(true),
++            )
++            .unwrap();
++        assert_eq!(
++            classify(&masked, &native).unwrap(),
++            Compatibility::Unchanged
++        );
++    }
++    #[test]
++    fn native_weight_matches_original_for_every_vertex_byte() {
++        for byte in 0..=255 {
++            let v = byte as f32 / 255.0;
++            let native = (v.abs().powf(1.0 * (1.0_f32 - 0.0).powi(2)) * 1.0).clamp(0.0, 1.0);
++            assert_eq!(native, v);
++            for (base, blended) in [(0.2, 0.9), (-1.0, 1.0)] {
++                let original = base + (blended - base) * (1.0 - v);
++                let converted = blended + (base - blended) * native;
++                assert!((original - converted).abs() < 0.000001);
++            }
++        }
++    }
++}

@@ -1,0 +1,1383 @@
+diff --git a/README.md b/README.md
+index 2c74925..54fdc2d 100644
+--- a/README.md
++++ b/README.md
+@@ -6,6 +6,8 @@ geometry, collision, textures and configuration, then overlays the bundle onto
+ a target `resources.db`. Every emitted resource is recorded with its origin,
+ size and SHA-256 and can be verified after packing.
+ 
++The shared static-map emitter also has an explicit retail [0.21d target](docs/porting-to-021d.md), with native vertex and project formats. Client playtests are pending.
++
+ Supported conversion paths include:
+ 
+ - S.T.A.L.K.E.R.: Shadow of Chernobyl maps and Clear Sky Training Camp;
+diff --git a/docs/porting-to-021d.md b/docs/porting-to-021d.md
+new file mode 100644
+index 0000000..1f891f7
+--- /dev/null
++++ b/docs/porting-to-021d.md
+@@ -0,0 +1,117 @@
++# Static maps targeting retail 0.21d
++
++The shared SoC/Clear Sky and F.E.A.R. map emitter supports an explicit
++`"target": "0.21d"` manifest contract. Omitted `target` still means build 802
++(`0.100b`), preserving existing manifests. Other porter families have not been
++retargeted.
++
++Use the untouched `resources.db` from `survarium_full_021d.7z`:
++
++- Size: 3,601,973,776 bytes.
++- SHA-256: `e28cc2878e0e2f04ab9ab0a1861034622af487a491bf230ea24f44e9af9715a4`.
++
++The build and apply commands verify this fingerprint before emission. The
++patched SRP package has a different database hash and is deliberately rejected.
++Bundles record their target; composing different targets is an error.
++
++```sh
++vostok-port build-soc-map --manifest ports/soc-mp_pool-to-021d.json \
++  --source-root /path/to/stalker-soc --target-db /path/to/021d/resources.db \
++  --output .work/021d/pool
++vostok-port build-soc-map --manifest ports/cs-training_camp-to-021d.json \
++  --source-root /path/to/clear-sky --target-db /path/to/021d/resources.db \
++  --output .work/021d/training
++vostok-port build-lilith-map --manifest ports/lilith-office-to-021d.json \
++  --source-root /path/to/fear --target-db /path/to/021d/resources.db \
++  --output .work/021d/office
++vostok-port compose --bundle .work/021d/pool --bundle .work/021d/office \
++  --output .work/021d/combined
++vostok-port apply --base-db /path/to/021d/resources.db \
++  --bundle .work/021d/combined --work-dir .work/021d/apply \
++  --output-db .work/021d/resources.db
++vostok-port verify --db .work/021d/resources.db --bundle .work/021d/combined
++```
++
++The source installs need their actual resource archives. A Steam directory
++containing only ancillary files is insufficient. The F.E.A.R. reader mounts
++expansions present under the source directory; incomplete expansion backups
++must be excluded from the supplied source view.
++
++## Native contracts and evidence
++
++These changes come from the verified retail database and its matching PDB,
++not from renaming a build-802 manifest:
++
++- Static render chunk 3 starts with a vertex count, without the old D3D
++  declaration. Each vertex is 28 bytes: float3 position, three packed basis
++  colors, then IEEE binary16 UV. Index chunk 4 retains count plus u16 indices.
++  `static_vertex_type` in the retail PDB is 0x1c bytes, with `half2 uv` at 0x18;
++  `static_render_surface::load` at VA 0x103a24 confirms this reader. The older
++  writer remains declaration plus 32-byte vertices. Native UVs use nearest,
++  ties-even rounding and reject overflow/nonfinite values. Retail's cooker
++  rounds half-up, so ties may differ by one half-precision unit.
++- `models/level/03/terrain_all.model` supplies native settings and surface
++  metadata. Native LOD1/LOD2 may be absent; validation keeps build802’s
++  mandatory-three-level rule for the legacy target. The grass surface has 4,775 vertices and a 133,704-byte vertex
++  chunk (`4 + 4775 * 28`). Collision chunks retain IDs 0x19 (float3 vertices),
++  0x1a (u32 indices), 0x1b (u16 dictionary count and NUL-terminated names),
++  and 0x1c (u16 material indices). Retail terrain has 16,588 triangles;
++  the existing conservative splitter is retained.
++- Native projects live under `projects/level_03/day/`. Scene objects are in
++  `client_objects`; server groups are in `server_objects`. The server has no
++  `project_name`. Generated server collision uses the converted geometry;
++  donor hazards, gameplay objects and collision volumes are cleared.
++- Respawns keep their team metadata and mandatory `ally_zones` and
++  `enemy_zones` tables, with empty `collision_geometries` collections (preserving retail empty
++  named tables as well as indexed arrays). Retail
++  `respawn_point_core::load` (VA 0x20bff1) reads both tables unconditionally.
++- Native sky/sun/fog/post-processing lives in `environment.properties`.
++  There is no generated legacy post-process material. Positional lamps and
++  probes are dropped. The native height-based ambient option is enabled;
++  its 25-unit band is placed immediately below the converted map's lowest
++  geometry. This is an explicit lighting approximation, not source lighting.
++- Material templates come from the verified target and retain their shader
++  switches. Diffuse/normal inputs and existing emissive/terrain bindings use
++  the shared converter. The water reflection points at an existing native
++  level-03 probe, not the missing build-802 default.
++- DDS keeps the trimmed mip chain and trailing color-space byte; retail
++  `plywood_01.dds` is 174,889 bytes, 512x512 DXT1, eight mip levels, tail 1.
++
++## Validation limits
++
++Archive validation establishes resource structure and provenance. It does not
++establish that these maps load or render correctly in a running 0.21d client.
++Client playtests, material appearance, ambient brightness, spawning through a
++0.21d-compatible server, and gameplay remain unverified. No executable patches
++or network protocol changes are included.
++
++
++Clear Sky Training Camp has a native manifest candidate, but source validation
++is pending: the available backup contains only `mp/mp_training_camp.db` and
++lacks `gamemtl.xr` and the rest of the required source libraries. It is not
++claimed as a completed integration test.
++
++Native `apply` validates the changed model namespaces and newly emitted resource
++pairs against the full effective database. Authentic retail already contains
++unpaired stock sound resources, so unrelated stock omissions are not attributed
++to this overlay. Replacing a stock material restores conservative validation of
++all models that could use it. Full `validate-models` auditing of the original
++retail archive remains distinct from validating additive output.
++
++
++## Integration run (2026-10-11)
++
++Using authentic retail target plus HDD source archives:
++
++| Map | Models | Surfaces | Render triangles | Collision triangles | Files |
++| --- | ---: | ---: | ---: | ---: | ---: |
++| SoC `testers_mp_pool` | 9 | 71 | 63,865 | 41,465 | 471 |
++| F.E.A.R. `office` | 9 | 207 | 23,595 | 47,562 | 1,283 |
++
++Both builds completed. Compose produced 1,754 resources without overlapping
++paths. The combined overlay passed 18 model and 994 binary-config checks,
++was packed onto retail, and every emitted file was re-read from the packed
++database and matched its recorded SHA-256. Independent vertex inspection also
++checked native chunk counts, 28-byte stride, finite positions/UVs, and all index
++bounds. The final all-target Rust suite passed 262 tests. These are offline
++checks; no 0.21d client playtest has been performed.
+diff --git a/ports/cs-training_camp-to-021d.json b/ports/cs-training_camp-to-021d.json
+new file mode 100644
+index 0000000..3bfc843
+--- /dev/null
++++ b/ports/cs-training_camp-to-021d.json
+@@ -0,0 +1,71 @@
++{
++  "format_version": 1,
++  "asset_id": "cs-training_camp-to-021d",
++  "source_level": "mp_training_camp",
++  "namespace": "ported/cs/training_camp",
++  "model_prefix": "training_camp",
++  "project_name": "cs_training_camp",
++  "templates": {
++    "model_settings": "models/level/03/terrain_all.model/settings",
++    "model_render_properties": "models/level/03/terrain_all.model/render/export_properties",
++    "surface_properties": "models/level/03/terrain_all.model/render/grass_02_sg/export_properties",
++    "collision_settings": "models/level/03/terrain_all.model/settings",
++    "texture_options": "textures/tiled/wood/plywood_01.options",
++    "client_project": "projects/level_03/day/client_project",
++    "server_project": "projects/level_03/day/server_project",
++    "post_process_material": ""
++  },
++  "project_bindings": {
++    "project_name_path": "project_name",
++    "visual_array_path": "render_visuals",
++    "collision_array_path": "collision_objects",
++    "instance_model_path": "lib_name",
++    "server_project_name_path": "",
++    "server_respawn_array_path": "server_objects.respawn_points",
++    "respawn_position_path": "position",
++    "objects_array_path": "client_objects",
++    "object_type_path": "game_object_type",
++    "retained_object_types": [
++      "environment",
++      "light"
++    ]
++  },
++  "surfaces_per_model": 200,
++  "disable_foliage_wind": true,
++  "spawn_position": [
++    32.927,
++    -0.043,
++    -32.941
++  ],
++  "collision_material_overrides": {
++    "materials\\earth_slide": "ground"
++  },
++  "render_shader_families": {
++    "levels\\mp_darkvalley_asfalt": "terrain",
++    "levels\\mp_darkvalley_grass": "terrain",
++    "levels\\mp_darkvalley_sand": "terrain"
++  },
++  "terrain_layer_metres": 6.0,
++  "terrain_layer_normal_textures": {},
++  "normal_texture_overrides": {},
++  "material_templates": {
++    "opaque": "material_instances/tiled/concrete/concrete_01.material",
++    "vertex_lit": "material_instances/tiled/concrete/concrete_02.material",
++    "alpha_tested": "material_instances/tiled/trash/trash_concrete_alpha.material",
++    "vertex_lit_alpha_tested": "material_instances/tiled/trash/trash_concrete_alpha.material",
++    "translucent": "material_instances/tiled/window/glass.material",
++    "water": "material_instances/water/water_green.material",
++    "foliage": "material_instances/flora/poplar_leaves_02.material",
++    "decal": "material_instances/tiled/trash/trash_concrete_alpha.material",
++    "emissive": "material_instances/weapons/tracer.material",
++    "lod_impostor": "material_instances/flora/sosna_bark_lod.material",
++    "bark": "material_instances/flora/sosna_bark_lod.material",
++    "terrain": "material_instances/terrain/03_base_final.material"
++  },
++  "family_diffuse_paths": {
++    "emissive": "material.forward.effect.texture_emissive.value",
++    "terrain": "material.g_stage.effect.texture_diffuse_0.value"
++  },
++  "target": "0.21d",
++  "water_reflection_probe": "environment_probes/level_03/probe_day_747168537868662732"
++}
+diff --git a/ports/lilith-office-to-021d.json b/ports/lilith-office-to-021d.json
+new file mode 100644
+index 0000000..bc7ff9d
+--- /dev/null
++++ b/ports/lilith-office-to-021d.json
+@@ -0,0 +1,61 @@
++{
++  "format_version": 1,
++  "asset_id": "lilith-office-to-021d",
++  "source_level": "office",
++  "namespace": "ported/fear/office",
++  "model_prefix": "office",
++  "project_name": "fear_office",
++  "templates": {
++    "model_settings": "models/level/03/terrain_all.model/settings",
++    "model_render_properties": "models/level/03/terrain_all.model/render/export_properties",
++    "surface_properties": "models/level/03/terrain_all.model/render/grass_02_sg/export_properties",
++    "collision_settings": "models/level/03/terrain_all.model/settings",
++    "texture_options": "textures/tiled/wood/plywood_01.options",
++    "client_project": "projects/level_03/day/client_project",
++    "server_project": "projects/level_03/day/server_project",
++    "post_process_material": ""
++  },
++  "project_bindings": {
++    "project_name_path": "project_name",
++    "visual_array_path": "render_visuals",
++    "collision_array_path": "collision_objects",
++    "instance_model_path": "lib_name",
++    "server_project_name_path": "",
++    "server_respawn_array_path": "server_objects.respawn_points",
++    "respawn_position_path": "position",
++    "objects_array_path": "client_objects",
++    "object_type_path": "game_object_type",
++    "retained_object_types": [
++      "environment",
++      "light"
++    ]
++  },
++  "surfaces_per_model": 200,
++  "spawn_position": [
++    86.88,
++    -13.74,
++    -16.57
++  ],
++  "material_templates": {
++    "opaque": "material_instances/tiled/concrete/concrete_01.material",
++    "vertex_lit": "material_instances/tiled/concrete/concrete_02.material",
++    "alpha_tested": "material_instances/tiled/trash/trash_concrete_alpha.material",
++    "vertex_lit_alpha_tested": "material_instances/tiled/trash/trash_concrete_alpha.material",
++    "translucent": "material_instances/tiled/window/glass.material",
++    "water": "material_instances/water/water_green.material",
++    "foliage": "material_instances/flora/poplar_leaves_02.material",
++    "decal": "material_instances/tiled/trash/trash_concrete_alpha.material",
++    "emissive": "material_instances/weapons/tracer.material",
++    "lod_impostor": "material_instances/flora/sosna_bark_lod.material",
++    "bark": "material_instances/flora/sosna_bark_lod.material",
++    "terrain": "material_instances/terrain/03_base_final.material"
++  },
++  "family_diffuse_paths": {
++    "emissive": "material.forward.effect.texture_emissive.value",
++    "terrain": "material.g_stage.effect.texture_diffuse_0.value"
++  },
++  "target": "0.21d",
++  "normal_texture_overrides": {},
++  "terrain_layer_normal_textures": {},
++  "water_reflection_probe": "environment_probes/level_03/probe_day_747168537868662732"
++}
+diff --git a/ports/soc-mp_pool-to-021d.json b/ports/soc-mp_pool-to-021d.json
+new file mode 100644
+index 0000000..705b3a8
+--- /dev/null
++++ b/ports/soc-mp_pool-to-021d.json
+@@ -0,0 +1,62 @@
++{
++  "format_version": 1,
++  "asset_id": "soc-mp_pool-to-021d",
++  "source_level": "testers_mp_pool",
++  "namespace": "ported/soc/mp_pool",
++  "model_prefix": "mp_pool",
++  "project_name": "soc_mp_pool",
++  "templates": {
++    "model_settings": "models/level/03/terrain_all.model/settings",
++    "model_render_properties": "models/level/03/terrain_all.model/render/export_properties",
++    "surface_properties": "models/level/03/terrain_all.model/render/grass_02_sg/export_properties",
++    "collision_settings": "models/level/03/terrain_all.model/settings",
++    "texture_options": "textures/tiled/wood/plywood_01.options",
++    "client_project": "projects/level_03/day/client_project",
++    "server_project": "projects/level_03/day/server_project",
++    "post_process_material": ""
++  },
++  "project_bindings": {
++    "project_name_path": "project_name",
++    "visual_array_path": "render_visuals",
++    "collision_array_path": "collision_objects",
++    "instance_model_path": "lib_name",
++    "server_project_name_path": "",
++    "server_respawn_array_path": "server_objects.respawn_points",
++    "respawn_position_path": "position",
++    "objects_array_path": "client_objects",
++    "object_type_path": "game_object_type",
++    "retained_object_types": [
++      "environment",
++      "light"
++    ]
++  },
++  "surfaces_per_model": 200,
++  "disable_foliage_wind": true,
++  "spawn_position": [
++    25.44,
++    0.5,
++    -31.18
++  ],
++  "material_templates": {
++    "opaque": "material_instances/tiled/concrete/concrete_01.material",
++    "vertex_lit": "material_instances/tiled/concrete/concrete_02.material",
++    "alpha_tested": "material_instances/tiled/trash/trash_concrete_alpha.material",
++    "vertex_lit_alpha_tested": "material_instances/tiled/trash/trash_concrete_alpha.material",
++    "translucent": "material_instances/tiled/window/glass.material",
++    "water": "material_instances/water/water_green.material",
++    "foliage": "material_instances/flora/poplar_leaves_02.material",
++    "decal": "material_instances/tiled/trash/trash_concrete_alpha.material",
++    "emissive": "material_instances/weapons/tracer.material",
++    "lod_impostor": "material_instances/flora/sosna_bark_lod.material",
++    "bark": "material_instances/flora/sosna_bark_lod.material",
++    "terrain": "material_instances/terrain/03_base_final.material"
++  },
++  "family_diffuse_paths": {
++    "emissive": "material.forward.effect.texture_emissive.value",
++    "terrain": "material.g_stage.effect.texture_diffuse_0.value"
++  },
++  "target": "0.21d",
++  "normal_texture_overrides": {},
++  "terrain_layer_normal_textures": {},
++  "water_reflection_probe": "environment_probes/level_03/probe_day_747168537868662732"
++}
+diff --git a/src/lib.rs b/src/lib.rs
+index 9e333b5..8f04834 100644
+--- a/src/lib.rs
++++ b/src/lib.rs
+@@ -32,3 +32,5 @@ pub use manifest::{
+     ArmorPortManifest, MapPortManifest, PlayableLobbyManifest, PortManifest, Stk2ContentManifest,
+     Stk2MapSliceManifest, TargetNativeMapManifest,
+ };
++
++pub mod target_profile;
+diff --git a/src/lilith/build.rs b/src/lilith/build.rs
+index fa2bdc5..cdba31e 100644
+--- a/src/lilith/build.rs
++++ b/src/lilith/build.rs
+@@ -44,6 +44,8 @@ use super::source::LilithSource;
+ /// What one map build produced.
+ #[derive(Clone, Debug, Serialize, Deserialize)]
+ pub struct LilithMapBuildRecord {
++    #[serde(default)]
++    pub target: crate::target_profile::TargetProfile,
+     pub asset_id: String,
+     pub source_world: String,
+     pub project_name: String,
+@@ -82,6 +84,7 @@ pub fn build_bundle(
+     output: &Path,
+ ) -> Result<LilithMapBuildRecord> {
+     manifest.validate()?;
++    manifest.target.validate_database(target_db)?;
+     if output.exists() {
+         bail!("bundle output {} already exists", output.display());
+     }
+@@ -350,6 +353,7 @@ pub fn build_bundle(
+         .collect();
+ 
+     let record = LilithMapBuildRecord {
++        target: manifest.target,
+         asset_id: manifest.asset_id.clone(),
+         source_world: world_path,
+         project_name: manifest.project_name.clone(),
+diff --git a/src/manifest.rs b/src/manifest.rs
+index b736403..e532ccd 100644
+--- a/src/manifest.rs
++++ b/src/manifest.rs
+@@ -752,6 +752,8 @@ pub struct MapBuildRecord {
+ 
+ #[derive(Clone, Debug, Deserialize, Serialize)]
+ pub struct ComposedBundleRecord {
++    #[serde(default)]
++    pub target: crate::target_profile::TargetProfile,
+     pub format_version: u32,
+     pub asset_id: String,
+     /// Ordered from lowest to highest precedence.
+diff --git a/src/model_validation.rs b/src/model_validation.rs
+index 7e3a2e9..042ea58 100644
+--- a/src/model_validation.rs
++++ b/src/model_validation.rs
+@@ -27,7 +27,9 @@ pub fn validate_effective_overlay(base_db: &Path, overlay: &Path) -> Result<Mode
+         .cloned()
+         .collect();
+     paths.extend(overlay_files.keys().cloned());
+-    validate_resource_pairs(&paths)?;
++    let native = has_native_project_schema(&mut base)?;
++    let changed: BTreeSet<String> = overlay_files.keys().cloned().collect();
++    validate_resource_pairs(&paths, native.then_some(&changed))?;
+     let mut report = validate_paths(&mut base, &overlay_files, &paths)?;
+     report.overlay_configs = validate_overlay_configs(&overlay_files)?;
+     validate_overlay_collision_chunks(&overlay_files)?;
+@@ -42,12 +44,29 @@ pub fn validate_database(db_path: &Path) -> Result<ModelValidationReport> {
+         .filter(|path| db.is_file(path))
+         .cloned()
+         .collect();
+-    validate_resource_pairs(&paths)?;
++    validate_resource_pairs(&paths, None)?;
+     validate_paths(&mut db, &BTreeMap::new(), &paths)
+ }
+ 
+-fn validate_resource_pairs(paths: &BTreeSet<String>) -> Result<()> {
++fn has_native_project_schema(base: &mut ResourceDb) -> Result<bool> {
++    let path = "projects/level_03/day/client_project";
++    if !base.is_file(path) {
++        return Ok(false);
++    }
++    let project = BinaryConfig::parse(&base.read(path)?)?;
++    Ok(crate::target_profile::TargetProfile::V021d
++        .validate_project(&project.root)
++        .is_ok())
++}
++
++fn validate_resource_pairs(
++    paths: &BTreeSet<String>,
++    changed: Option<&BTreeSet<String>>,
++) -> Result<()> {
+     for path in paths {
++        if changed.is_some_and(|changed| !changed.contains(path)) {
++            continue;
++        }
+         let counterpart = if path.starts_with("textures/") && path.ends_with(".dds") {
+             Some(format!("{}.options", path.trim_end_matches(".dds")))
+         } else if path.starts_with("textures/") && path.ends_with(".options") {
+@@ -184,6 +203,13 @@ fn validate_paths(
+     overlay_files: &BTreeMap<String, PathBuf>,
+     paths: &BTreeSet<String>,
+ ) -> Result<ModelValidationReport> {
++    let native = has_native_project_schema(base)?;
++    // Replacing stock materials can affect models outside the overlay. In that
++    // case retain the conservative full model validation rather than exempting
++    // their users as untouched native stock.
++    let replaces_material = overlay_files
++        .keys()
++        .any(|path| path.starts_with("material_instances/") && base.is_file(path));
+     let mut surfaces = BTreeMap::<String, BTreeSet<String>>::new();
+     let mut material_vertex_color_gates = BTreeMap::<String, Option<bool>>::new();
+     for path in paths {
+@@ -193,7 +219,21 @@ fn validate_paths(
+         surfaces.entry(model).or_default().insert(surface);
+     }
+ 
++    let mut validated_models = 0;
+     for (model, actual) in &surfaces {
++        // Untouched native retail models have their own historical omissions.
++        // Validate each model changed by the overlay against the full effective
++        // namespace; do not mistake archived donor defects for new output.
++        if native
++            && !replaces_material
++            && !overlay_files.is_empty()
++            && !overlay_files
++                .keys()
++                .any(|path| path.starts_with(&format!("{model}/")))
++        {
++            continue;
++        }
++        validated_models += 1;
+         let settings_path = format!("{model}/settings");
+         let render_properties = format!("{model}/render/export_properties");
+         if !paths.contains(&render_properties) {
+@@ -236,7 +276,7 @@ fn validate_paths(
+                 expected
+             );
+         }
+-        validate_runtime_lod_contract(&settings, &settings_path, actual)?;
++        validate_runtime_lod_contract(&settings, &settings_path, actual, native)?;
+         validate_surface_material_vertex_contracts(
+             base,
+             overlay_files,
+@@ -249,7 +289,7 @@ fn validate_paths(
+     }
+ 
+     Ok(ModelValidationReport {
+-        models: surfaces.len(),
++        models: validated_models,
+         overlay_configs: 0,
+     })
+ }
+@@ -352,6 +392,7 @@ fn validate_runtime_lod_contract(
+     settings: &BinaryConfig,
+     settings_path: &str,
+     actual: &BTreeSet<String>,
++    native_lods: bool,
+ ) -> Result<()> {
+     let ConfigValue::Named(levels) = settings.root.named("lod_hierrarchy").with_context(|| {
+         format!(
+@@ -363,10 +404,12 @@ fn validate_runtime_lod_contract(
+     };
+     let mut lod0_count = 0;
+     for level_name in ["LOD0", "LOD1", "LOD2"] {
+-        let level = levels
+-            .iter()
+-            .find(|entry| entry.name == level_name)
+-            .with_context(|| format!("{settings_path}.lod_hierrarchy has no {level_name}"))?;
++        let level = levels.iter().find(|entry| entry.name == level_name);
++        if native_lods && level_name != "LOD0" && level.is_none() {
++            continue;
++        }
++        let level =
++            level.with_context(|| format!("{settings_path}.lod_hierrarchy has no {level_name}"))?;
+         let ConfigValue::Named(fields) = &level.value else {
+             bail!("{settings_path}.lod_hierrarchy.{level_name} is not a named table");
+         };
+@@ -374,6 +417,10 @@ fn validate_runtime_lod_contract(
+         let Some(surfaces) = surfaces else {
+             continue;
+         };
++        if native_lods && matches!(&surfaces.value, ConfigValue::Named(fields) if fields.is_empty())
++        {
++            continue;
++        }
+         let ConfigValue::Indexed(surfaces) = &surfaces.value else {
+             bail!("{settings_path}.lod_hierrarchy.{level_name}.surfaces is not an indexed table");
+         };
+@@ -699,7 +746,42 @@ mod tests {
+                 "lod1_body".into()
+             )]))
+         );
+-        validate_runtime_lod_contract(&settings, "model/settings", &actual).unwrap();
++        validate_runtime_lod_contract(&settings, "model/settings", &actual, false).unwrap();
++    }
++
++    #[test]
++    fn overlay_pair_validation_does_not_excuse_new_missing_companions() {
++        let stock = "sounds/single/stock.high.ogg".to_string();
++        let new = "textures/ported/new.dds".to_string();
++        let paths = BTreeSet::from([
++            stock.clone(),
++            new.clone(),
++            "textures/ported/new.options".into(),
++        ]);
++        let changed = BTreeSet::from([new.clone()]);
++        validate_resource_pairs(&paths, Some(&changed)).unwrap();
++        assert!(validate_resource_pairs(&BTreeSet::from([stock, new]), Some(&changed)).is_err());
++    }
++
++    #[test]
++    fn native_lods_allow_single_level_but_legacy_requires_three() {
++        let settings = BinaryConfig {
++            root: ConfigValue::Named(vec![NamedValue {
++                name: "lod_hierrarchy".into(),
++                value: ConfigValue::Named(vec![NamedValue {
++                    name: "LOD0".into(),
++                    value: ConfigValue::Named(vec![NamedValue {
++                        name: "surfaces".into(),
++                        value: ConfigValue::Indexed(vec![ConfigValue::String("body".into())]),
++                    }]),
++                }]),
++            }]),
++        };
++        let actual = BTreeSet::from(["body".into()]);
++        validate_runtime_lod_contract(&settings, "model/settings", &actual, true).unwrap();
++        assert!(
++            validate_runtime_lod_contract(&settings, "model/settings", &actual, false).is_err()
++        );
+     }
+ 
+     #[test]
+@@ -717,6 +799,7 @@ mod tests {
+             &settings,
+             "model/settings",
+             &BTreeSet::from(["body".into()]),
++            false,
+         )
+         .unwrap_err()
+         .to_string();
+diff --git a/src/soc/build.rs b/src/soc/build.rs
+index 45a8652..8af3cfa 100644
+--- a/src/soc/build.rs
++++ b/src/soc/build.rs
+@@ -30,6 +30,8 @@ use super::source::{self, DdsInfo, SocSource};
+ /// What one map build produced.
+ #[derive(Clone, Debug, Serialize, Deserialize)]
+ pub struct SocMapBuildRecord {
++    #[serde(default)]
++    pub target: crate::target_profile::TargetProfile,
+     pub asset_id: String,
+     pub source_level: String,
+     pub project_name: String,
+@@ -92,6 +94,7 @@ pub fn build_bundle(
+     output: &Path,
+ ) -> Result<SocMapBuildRecord> {
+     manifest.validate()?;
++    manifest.target.validate_database(target_db)?;
+     if output.exists() {
+         bail!("bundle output {} already exists", output.display());
+     }
+@@ -305,6 +308,7 @@ pub fn build_bundle(
+     reject_duplicate_outputs(&files)?;
+ 
+     let record = SocMapBuildRecord {
++        target: manifest.target,
+         asset_id: manifest.asset_id.clone(),
+         source_level: manifest.source_level.clone(),
+         project_name: manifest.project_name.clone(),
+@@ -864,7 +868,8 @@ pub(crate) fn write_model_archive(
+         write_resource(
+             overlay,
+             &format!("{model}/render/{name}/converted_model"),
+-            &merged.encode_converted_model_lifted(
++            &merged.encode_for_target(
++                manifest.target,
+                 uv_scale.get(&merged.shader_id).copied().unwrap_or(1.0),
+                 lift.get(&merged.shader_id).copied().unwrap_or(0.0),
+             )?,
+@@ -915,7 +920,7 @@ pub(crate) fn write_model_archive(
+             overlay,
+             &format!("{model}/render/{name}/export_properties"),
+             &properties,
+-            "generated:v0.100b-surface-properties",
++            "generated:target-surface-properties",
+             files,
+         )?;
+     }
+@@ -951,7 +956,7 @@ pub(crate) fn write_model_archive(
+         overlay,
+         &format!("{model}/render/export_properties"),
+         &render_properties,
+-        "generated:v0.100b-model-properties",
++        "generated:target-model-properties",
+         files,
+     )?;
+ 
+@@ -1079,7 +1084,7 @@ pub(crate) fn write_model_archive(
+         overlay,
+         &format!("{model}/settings"),
+         &settings,
+-        "generated:v0.100b-model-settings",
++        "generated:target-model-settings",
+         files,
+     )
+ }
+@@ -1125,6 +1130,10 @@ pub(crate) fn write_post_process_material(
+     extent: &MapExtent,
+     files: &mut Vec<BuiltFile>,
+ ) -> Result<String> {
++    if manifest.target == crate::target_profile::TargetProfile::V021d {
++        // 0.21d stores its environment directly on the scene object.
++        return Ok(String::new());
++    }
+     let mut material = load_template(target, &manifest.templates.post_process_material)?;
+ 
+     let read = |material: &BinaryConfig, name: &str| -> Result<f32> {
+@@ -1159,7 +1168,7 @@ pub(crate) fn write_post_process_material(
+         overlay,
+         &path,
+         &material,
+-        "generated:v0.100b-post-process",
++        "generated:target-post-process",
+         files,
+     )?;
+     println!("skylight_band={lower:.2}..{:.2}", lower + band);
+@@ -1265,7 +1274,7 @@ pub(crate) fn write_materials(
+                 overlay,
+                 &plan.target_path(&manifest.namespace),
+                 &material,
+-                &format!("generated:v0.100b-water-from-SoC:{}", plan.source_shader),
++                &format!("generated:target-water-from-SoC:{}", plan.source_shader),
+                 files,
+             )?;
+             continue;
+@@ -1520,7 +1529,7 @@ pub(crate) fn write_materials(
+             overlay,
+             &plan.target_path(&manifest.namespace),
+             &material,
+-            &format!("generated:v0.100b-material-from-SoC:{}", plan.source_shader),
++            &format!("generated:target-material-from-SoC:{}", plan.source_shader),
+             files,
+         )?;
+     }
+@@ -1672,7 +1681,7 @@ fn write_terrain_controls(
+             "terrain_mask",
+             weights,
+             false,
+-            "generated:v0.100b-terrain-blend-mask",
++            "generated:target-terrain-blend-mask",
+             files,
+         )?,
+     })
+@@ -1694,7 +1703,7 @@ pub(crate) fn write_textures(
+             overlay,
+             &texture.target_dds,
+             &texture.bytes,
+-            "converted:SoC-DDS-to-v0.100b-container",
++            "converted:SoC-DDS-to-target-container",
+             files,
+         )?;
+ 
+@@ -1720,7 +1729,7 @@ pub(crate) fn write_textures(
+             overlay,
+             &texture.target_options,
+             &options,
+-            "generated:v0.100b-texture-options",
++            "generated:target-texture-options",
+             files,
+         )
+         .with_context(|| format!("writing options for {}", texture.source_name))?;
+@@ -1741,6 +1750,7 @@ pub(crate) fn write_projects(
+     let bindings = &manifest.project_bindings;
+ 
+     let mut client = load_template(target, &manifest.templates.client_project)?;
++    manifest.target.validate_project(&client.root)?;
+     let dropped_objects = filter_template_objects(manifest, &mut client.root, extent, post_effect)?;
+     client.root.set_path(
+         &bindings.project_name_path,
+@@ -1783,10 +1793,12 @@ pub(crate) fn write_projects(
+     )?;
+ 
+     let mut server = load_template(target, &manifest.templates.server_project)?;
+-    server.root.set_path(
+-        &bindings.server_project_name_path,
+-        ConfigValue::String(manifest.project_name.clone()),
+-    )?;
++    if manifest.target == crate::target_profile::TargetProfile::V0100b {
++        server.root.set_path(
++            &bindings.server_project_name_path,
++            ConfigValue::String(manifest.project_name.clone()),
++        )?;
++    }
+     let respawns = named_path(&server.root, &bindings.server_respawn_array_path)?;
+     let ConfigValue::Indexed(entries) = respawns else {
+         bail!(
+@@ -1811,6 +1823,9 @@ pub(crate) fn write_projects(
+         &bindings.server_respawn_array_path,
+         ConfigValue::Indexed(placed),
+     )?;
++    if manifest.target == crate::target_profile::TargetProfile::V021d {
++        reset_native_server(&mut server.root, collision_models, bindings)?;
++    }
+     write_config(
+         overlay,
+         &manifest.server_project_path(),
+@@ -1821,6 +1836,77 @@ pub(crate) fn write_projects(
+     Ok(dropped_objects)
+ }
+ 
++/// Native server projects include map collision and gameplay volumes. Retain the
++/// respawn records (team metadata), but remove their old safe-zone references and
++/// replace collision with the generated geometry; no template hazards survive.
++fn reset_native_server(
++    root: &mut ConfigValue,
++    collision_models: &[String],
++    bindings: &super::manifest::ProjectBindings,
++) -> Result<()> {
++    let collision = rebuild_instances(
++        root,
++        "server_objects.collision_objects",
++        &bindings.instance_model_path,
++        collision_models,
++    )?;
++    let Some(ConfigValue::Named(groups)) = root.named_mut("server_objects") else {
++        bail!("0.21d server project has no server_objects table");
++    };
++    for group in groups {
++        if group.name == "respawn_points" {
++            let ConfigValue::Indexed(entries) = &mut group.value else {
++                bail!("0.21d respawns are not an array");
++            };
++            for entry in entries {
++                if let ConfigValue::Named(fields) = entry {
++                    for key in ["ally_zones", "enemy_zones"] {
++                        if !fields.iter().any(|field| field.name == key) {
++                            bail!("0.21d respawn lacks mandatory {key}");
++                        }
++                    }
++                    for zones in fields
++                        .iter_mut()
++                        .filter(|field| matches!(field.name.as_str(), "ally_zones" | "enemy_zones"))
++                    {
++                        let ConfigValue::Named(groups) = &mut zones.value else {
++                            bail!("0.21d ally_zones is not a table");
++                        };
++                        if !groups
++                            .iter()
++                            .any(|group| group.name == "collision_geometries")
++                        {
++                            bail!("0.21d respawn zone lacks collision_geometries");
++                        }
++                        for group in groups {
++                            match &mut group.value {
++                                ConfigValue::Indexed(entries) => entries.clear(),
++                                // Retail serializes empty enemy-zone arrays as
++                                // empty named tables; keep that native shape.
++                                ConfigValue::Named(entries) if entries.is_empty() => {}
++                                _ => {
++                                    bail!("0.21d respawn zone group is not an array or empty table")
++                                }
++                            }
++                        }
++                    }
++                } else {
++                    bail!("0.21d respawn entry is not a table");
++                }
++            }
++        } else if group.name == "collision_objects" {
++            group.value = ConfigValue::Indexed(collision.clone());
++        } else {
++            group.value = match &group.value {
++                ConfigValue::Indexed(_) => ConfigValue::Indexed(Vec::new()),
++                ConfigValue::Named(_) => ConfigValue::Named(Vec::new()),
++                _ => bail!("unexpected 0.21d server object group {}", group.name),
++            };
++        }
++    }
++    Ok(())
++}
++
+ /// Move the client project's `camera.position` onto the spawn.
+ ///
+ /// The template's camera is the editor view of the map it was cloned from;
+@@ -1916,7 +2002,26 @@ fn filter_template_objects(
+             // decides whether they are lit. The sun is exempt: it is
+             // directional, and its position means nothing.
+             let mut entry = entry.clone();
+-            if kind != "light" && entry.named("position").is_some() {
++            if manifest.target == crate::target_profile::TargetProfile::V021d
++                && kind == "environment"
++            {
++                entry.set_path(
++                    "properties.use_height_based_ambient",
++                    ConfigValue::Boolean(true),
++                )?;
++                entry.set_path(
++                    "properties.height_based_ambient_low_limit",
++                    ConfigValue::Float(extent.min[1] - 25.0),
++                )?;
++                entry.set_path(
++                    "properties.height_based_ambient_high_limit",
++                    ConfigValue::Float(extent.min[1]),
++                )?;
++            }
++            if manifest.target == crate::target_profile::TargetProfile::V0100b
++                && kind != "light"
++                && entry.named("position").is_some()
++            {
+                 entry.set_path(
+                     "position",
+                     ConfigValue::Float3([
+@@ -1929,7 +2034,9 @@ fn filter_template_objects(
+             }
+             // The environment object names the post-process material that
+             // carries the skylight band; point it at this map's own.
+-            if entry.named("post_effect").is_some() {
++            if manifest.target == crate::target_profile::TargetProfile::V0100b
++                && entry.named("post_effect").is_some()
++            {
+                 entry.set_path("post_effect", ConfigValue::String(post_effect.to_owned()))?;
+             }
+             kept.push(entry);
+@@ -2546,3 +2653,101 @@ mod tests {
+         assert!(error.contains("no entry to clone"), "{error}");
+     }
+ }
++
++#[cfg(test)]
++mod native_project_tests {
++    use super::*;
++    fn named(fields: Vec<(&str, ConfigValue)>) -> ConfigValue {
++        ConfigValue::Named(
++            fields
++                .into_iter()
++                .map(|(name, value)| NamedValue {
++                    name: name.into(),
++                    value,
++                })
++                .collect(),
++        )
++    }
++    #[test]
++    fn native_server_replaces_collision_and_clears_both_zone_tables() {
++        let zone = named(vec![(
++            "collision_geometries",
++            ConfigValue::Indexed(vec![named(vec![(
++                "name",
++                ConfigValue::String("donor_zone".into()),
++            )])]),
++        )]);
++        let respawn = named(vec![
++            ("team", ConfigValue::Integer(1)),
++            ("ally_zones", zone.clone()),
++            (
++                "enemy_zones",
++                named(vec![("collision_geometries", ConfigValue::Named(vec![]))]),
++            ),
++        ]);
++        let mut root = named(vec![(
++            "server_objects",
++            named(vec![
++                ("respawn_points", ConfigValue::Indexed(vec![respawn])),
++                (
++                    "damage_zones",
++                    ConfigValue::Indexed(vec![ConfigValue::Integer(123)]),
++                ),
++                (
++                    "collision_objects",
++                    ConfigValue::Indexed(vec![named(vec![
++                        (
++                            "lib_name",
++                            ConfigValue::String("resources/models/donor.model/collision".into()),
++                        ),
++                        ("position", ConfigValue::Float3([100.0; 3])),
++                    ])]),
++                ),
++            ]),
++        )]);
++        let mut manifest = super::super::manifest::sample_manifest();
++        manifest.project_bindings.instance_model_path = "lib_name".into();
++        reset_native_server(
++            &mut root,
++            &["models/ported/test.model".into()],
++            &manifest.project_bindings,
++        )
++        .unwrap();
++        let groups = root.named("server_objects").unwrap();
++        assert_eq!(
++            groups.named("damage_zones"),
++            Some(&ConfigValue::Indexed(vec![]))
++        );
++        let Some(ConfigValue::Indexed(entries)) = groups.named("respawn_points") else {
++            panic!()
++        };
++        assert_eq!(entries[0].named("team"), Some(&ConfigValue::Integer(1)));
++        assert_eq!(
++            entries[0]
++                .named("ally_zones")
++                .unwrap()
++                .named("collision_geometries"),
++            Some(&ConfigValue::Indexed(vec![]))
++        );
++        assert_eq!(
++            entries[0]
++                .named("enemy_zones")
++                .unwrap()
++                .named("collision_geometries"),
++            Some(&ConfigValue::Named(vec![]))
++        );
++        let Some(ConfigValue::Indexed(collision)) = groups.named("collision_objects") else {
++            panic!()
++        };
++        assert_eq!(
++            collision[0].named("lib_name"),
++            Some(&ConfigValue::String(
++                "resources/models/ported/test.model/collision".into()
++            ))
++        );
++        assert_eq!(
++            collision[0].named("position"),
++            Some(&ConfigValue::Float3([0.0; 3]))
++        );
++    }
++}
+diff --git a/src/soc/convert/surface.rs b/src/soc/convert/surface.rs
+index 82e44dd..8d19ecd 100644
+--- a/src/soc/convert/surface.rs
++++ b/src/soc/convert/surface.rs
+@@ -159,10 +159,26 @@ impl MergedSurface {
+     /// faces away from its host surface. Small enough to be invisible, large
+     /// enough to settle the depth test.
+     pub fn encode_converted_model_lifted(&self, uv_scale: f32, lift: f32) -> Result<Vec<u8>> {
++        self.encode_for_target(crate::target_profile::TargetProfile::V0100b, uv_scale, lift)
++    }
++
++    pub fn encode_for_target(
++        &self,
++        target: crate::target_profile::TargetProfile,
++        uv_scale: f32,
++        lift: f32,
++    ) -> Result<Vec<u8>> {
++        let native = target == crate::target_profile::TargetProfile::V021d;
+         let count = self.vertices.len();
+-        let vertex_chunk_size = STATIC_VERTEX_DECLARATION
++        let declaration: &[u8] = if native {
++            &[]
++        } else {
++            &STATIC_VERTEX_DECLARATION
++        };
++        let stride = if native { 28 } else { 32 };
++        let vertex_chunk_size = declaration
+             .len()
+-            .checked_add(4 + count * 32)
++            .checked_add(4 + count * stride)
+             .context("converted vertex chunk overflow")?;
+         let index_chunk_size = 4_usize
+             .checked_add(self.indices.len() * 2)
+@@ -171,7 +187,7 @@ impl MergedSurface {
+ 
+         output.extend_from_slice(&3_u32.to_le_bytes());
+         output.extend_from_slice(&u32::try_from(vertex_chunk_size)?.to_le_bytes());
+-        output.extend_from_slice(&STATIC_VERTEX_DECLARATION);
++        output.extend_from_slice(declaration);
+         output.extend_from_slice(&u32::try_from(count)?.to_le_bytes());
+         for vertex in &self.vertices {
+             for axis in 0..3 {
+@@ -185,7 +201,11 @@ impl MergedSurface {
+             output.extend_from_slice(&packed_basis(vertex.tangent, 255).to_le_bytes());
+             output.extend_from_slice(&packed_basis(vertex.binormal, 255).to_le_bytes());
+             for value in vertex.uv {
+-                output.extend_from_slice(&(value * uv_scale).to_le_bytes());
++                if native {
++                    output.extend_from_slice(&finite_half(value * uv_scale)?.to_le_bytes());
++                } else {
++                    output.extend_from_slice(&(value * uv_scale).to_le_bytes());
++                }
+             }
+         }
+ 
+@@ -684,3 +704,83 @@ mod tests {
+         assert_eq!(models[2], vec![4]);
+     }
+ }
++
++/// IEEE binary16, round to nearest / ties to even. UV overflow is an error:
++/// silently producing infinity would corrupt the target vertex stream.
++fn finite_half(value: f32) -> Result<u16> {
++    if !value.is_finite() || value.abs() > 65504.0 {
++        bail!("UV {value} cannot be represented as finite half precision");
++    }
++    let bits = value.to_bits();
++    let sign = ((bits >> 16) & 0x8000) as u16;
++    let exponent = ((bits >> 23) & 255) as i32 - 127;
++    let fraction = bits & 0x7fffff;
++    let (mantissa, shift, base) = if exponent < -14 {
++        if exponent < -25 {
++            return Ok(sign);
++        }
++        (fraction | 0x800000, (-exponent - 1) as u32, 0u32)
++    } else {
++        (fraction, 13, ((exponent + 15) as u32) << 10)
++    };
++    let truncated = mantissa >> shift;
++    let remainder = mantissa & ((1 << shift) - 1);
++    let midpoint = 1 << (shift - 1);
++    let rounded = truncated
++        + u32::from(remainder > midpoint || (remainder == midpoint && truncated & 1 != 0));
++    Ok(sign | (base + rounded) as u16)
++}
++
++#[cfg(test)]
++mod native_vertex_tests {
++    use super::*;
++    #[test]
++    fn native_vertices_round_trip_through_existing_donor_decoder() {
++        let vertex = SocVertex {
++            position: [1.0, 2.0, 3.0],
++            normal: [0.0, 1.0, 0.0],
++            tangent: [1.0, 0.0, 0.0],
++            binormal: [0.0, 0.0, 1.0],
++            uv: [0.5, -2.0],
++        };
++        let surface = MergedSurface {
++            shader_id: 0,
++            part: 0,
++            vertices: vec![vertex; 3],
++            indices: vec![0, 1, 2],
++            visual_count: 1,
++            tree_visual_count: 0,
++        };
++        let native = surface
++            .encode_for_target(crate::target_profile::TargetProfile::V021d, 1.0, 0.0)
++            .unwrap();
++        assert_eq!(
++            u32::from_le_bytes(native[4..8].try_into().unwrap()),
++            4 + 3 * 28
++        );
++        assert_eq!(u32::from_le_bytes(native[8..12].try_into().unwrap()), 3);
++        let crate::map_port::StaticUpgrade::Converted(expanded) =
++            crate::map_port::upgrade_stripped_static_model(&native).unwrap()
++        else {
++            panic!()
++        };
++        assert_eq!(expanded, surface.encode_converted_model().unwrap());
++    }
++    #[test]
++    fn half_uv_rounding_and_limits() {
++        for (value, bits) in [
++            (0.0, 0),
++            (-0.0, 0x8000),
++            (1.0, 0x3c00),
++            (-2.0, 0xc000),
++            (65504.0, 0x7bff),
++            (2.0f32.powi(-24), 1),
++            (2.0f32.powi(-25), 0),
++            (1.0 + 2.0f32.powi(-11), 0x3c00),
++        ] {
++            assert_eq!(finite_half(value).unwrap(), bits);
++        }
++        assert!(finite_half(65536.0).is_err());
++        assert!(finite_half(f32::NAN).is_err());
++    }
++}
+diff --git a/src/soc/manifest.rs b/src/soc/manifest.rs
+index fbe4b1e..b3b2539 100644
+--- a/src/soc/manifest.rs
++++ b/src/soc/manifest.rs
+@@ -99,6 +99,9 @@ pub struct ProjectBindings {
+ #[serde(deny_unknown_fields)]
+ pub struct SocMapManifest {
+     pub format_version: u32,
++    /// Target resource contract; omitted in existing manifests for build 802.
++    #[serde(default)]
++    pub target: crate::target_profile::TargetProfile,
+     /// Stable identifier recorded in the build manifest.
+     pub asset_id: String,
+     /// Source level directory under `gamedata/levels`, e.g. `l01_escape`.
+@@ -397,6 +400,26 @@ impl SocMapManifest {
+     }
+ 
+     pub fn validate(&self) -> Result<()> {
++        if self.target == crate::target_profile::TargetProfile::V021d {
++            let b = &self.project_bindings;
++            if b.objects_array_path.as_deref() != Some("client_objects")
++                || b.server_respawn_array_path != "server_objects.respawn_points"
++                || !b.server_project_name_path.is_empty()
++                || !self.templates.post_process_material.is_empty()
++                || b.retained_object_types
++                    .iter()
++                    .any(|kind| !matches!(kind.as_str(), "environment" | "light"))
++                || !b
++                    .retained_object_types
++                    .iter()
++                    .any(|kind| kind == "environment")
++                || !self.emit_collision
++            {
++                bail!(
++                    "0.21d requires native client_objects/server_objects bindings, no legacy post-process/project-name field, environment/light retention, and emitted collision"
++                );
++            }
++        }
+         if self.format_version != 1 {
+             bail!(
+                 "unsupported SoC map manifest format version {}",
+@@ -514,6 +537,7 @@ impl SocMapManifest {
+ pub(crate) fn sample_manifest() -> SocMapManifest {
+     SocMapManifest {
+         format_version: 1,
++        target: crate::target_profile::TargetProfile::default(),
+         asset_id: "soc-cordon-to-0100b".into(),
+         source_level: "l01_escape".into(),
+         namespace: "ported/soc/cordon".into(),
+@@ -588,6 +612,21 @@ pub(crate) fn sample_manifest() -> SocMapManifest {
+ mod tests {
+     use super::*;
+ 
++    #[test]
++    fn native_profile_rejects_legacy_bindings() {
++        let mut manifest = sample_manifest();
++        manifest.target = crate::target_profile::TargetProfile::V021d;
++        assert!(manifest.validate().is_err());
++        for text in [
++            include_str!("../../ports/soc-mp_pool-to-021d.json"),
++            include_str!("../../ports/lilith-office-to-021d.json"),
++        ] {
++            serde_json::from_str::<SocMapManifest>(text)
++                .unwrap()
++                .validate()
++                .unwrap();
++        }
++    }
+     #[test]
+     fn accepts_a_complete_manifest() {
+         sample_manifest().validate().unwrap();
+diff --git a/src/target_profile.rs b/src/target_profile.rs
+new file mode 100644
+index 0000000..6ef80c8
+--- /dev/null
++++ b/src/target_profile.rs
+@@ -0,0 +1,97 @@
++// SPDX-License-Identifier: GPL-3.0-or-later
++//! Reviewed target contracts for the shared static-map emitter.
++use crate::binary_config::ConfigValue;
++use anyhow::{Context, Result, bail};
++use serde::{Deserialize, Serialize};
++use sha2::{Digest, Sha256};
++use std::{fs::File, io::Read, path::Path};
++
++#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
++pub enum TargetProfile {
++    #[default]
++    #[serde(rename = "0.100b")]
++    V0100b,
++    #[serde(rename = "0.21d")]
++    V021d,
++}
++
++impl TargetProfile {
++    pub const RETAIL_021D_SHA256: &str =
++        "e28cc2878e0e2f04ab9ab0a1861034622af487a491bf230ea24f44e9af9715a4";
++
++    /// Require the reviewed, untouched retail database for the new target.
++    /// Existing 802 manifests retain their historical input behavior.
++    pub fn validate_database(self, path: &Path) -> Result<()> {
++        if self == Self::V0100b {
++            return Ok(());
++        }
++        let mut file =
++            File::open(path).with_context(|| format!("opening target {}", path.display()))?;
++        if file.metadata()?.len() != 3_601_973_776 {
++            bail!("0.21d requires the reviewed retail resources.db (3601973776 bytes)");
++        }
++        let mut hash = Sha256::new();
++        let mut buffer = vec![0; 1024 * 1024];
++        loop {
++            let read = file.read(&mut buffer)?;
++            if read == 0 {
++                break;
++            }
++            hash.update(&buffer[..read]);
++        }
++        let actual = format!("{:x}", hash.finalize());
++        if actual != Self::RETAIL_021D_SHA256 {
++            bail!(
++                "0.21d retail resources.db SHA-256 mismatch: {actual}; expected {}",
++                Self::RETAIL_021D_SHA256
++            );
++        }
++        Ok(())
++    }
++
++    pub fn validate_project(self, root: &ConfigValue) -> Result<()> {
++        let expected = match self {
++            Self::V0100b => "objects",
++            Self::V021d => "client_objects",
++        };
++        if !matches!(root.named(expected), Some(ConfigValue::Indexed(_))) {
++            bail!(
++                "target {self:?} requires a client project with {expected}; target templates are mixed"
++            );
++        }
++        if self == Self::V021d {
++            let Some(ConfigValue::Indexed(objects)) = root.named(expected) else {
++                unreachable!()
++            };
++            let environment = objects.iter().find(|entry| matches!(entry.named("game_object_type"), Some(ConfigValue::String(name)) if name == "environment"));
++            if !matches!(
++                environment.and_then(|entry| entry.named("properties")),
++                Some(ConfigValue::Named(_))
++            ) {
++                bail!("0.21d requires native environment.properties");
++            }
++        }
++        Ok(())
++    }
++}
++
++#[cfg(test)]
++mod tests {
++    use super::*;
++    use crate::binary_config::NamedValue;
++    #[test]
++    fn profiles_reject_unknown_builds_and_legacy_projects() {
++        assert!(serde_json::from_str::<TargetProfile>("\"0.26\"").is_err());
++        let root = ConfigValue::Named(vec![NamedValue {
++            name: "objects".into(),
++            value: ConfigValue::Indexed(vec![]),
++        }]);
++        TargetProfile::V0100b.validate_project(&root).unwrap();
++        assert!(TargetProfile::V021d.validate_project(&root).is_err());
++    }
++    #[test]
++    fn rejects_wrong_database_before_emission() {
++        let file = tempfile::NamedTempFile::new().unwrap();
++        assert!(TargetProfile::V021d.validate_database(file.path()).is_err());
++    }
++}
+diff --git a/src/weapon.rs b/src/weapon.rs
+index 0e9bb87..82ff1e4 100644
+--- a/src/weapon.rs
++++ b/src/weapon.rs
+@@ -233,6 +233,8 @@ pub fn apply_bundle(
+ ) -> Result<String> {
+     #[derive(serde::Deserialize)]
+     struct ApplyRecord {
++        #[serde(default)]
++        target: crate::target_profile::TargetProfile,
+         #[serde(default)]
+         materialize_target_hard_links: BTreeSet<String>,
+     }
+@@ -243,6 +245,9 @@ pub fn apply_bundle(
+             output_db.display()
+         );
+     }
++    let apply_record: ApplyRecord =
++        serde_json::from_reader(fs::File::open(bundle.join("port-manifest.json"))?)?;
++    apply_record.target.validate_database(base_db)?;
+     let overlay = bundle.join("overlay");
+     if !overlay.is_dir() {
+         bail!("bundle overlay does not exist: {}", overlay.display());
+@@ -262,8 +267,6 @@ pub fn apply_bundle(
+     if let Some(parent) = output_db.parent() {
+         fs::create_dir_all(parent)?;
+     }
+-    let apply_record: ApplyRecord =
+-        serde_json::from_reader(fs::File::open(bundle.join("port-manifest.json"))?)?;
+     let materialized_paths: Vec<Vec<u8>> = apply_record
+         .materialize_target_hard_links
+         .into_iter()
+@@ -303,11 +306,14 @@ pub fn compose_bundles(
+ 
+     #[derive(serde::Deserialize)]
+     struct InputRecord {
++        #[serde(default)]
++        target: crate::target_profile::TargetProfile,
+         files: Vec<BuiltFile>,
+         #[serde(default)]
+         materialize_target_hard_links: BTreeSet<String>,
+     }
+ 
++    let mut target = None;
+     let mut files = BTreeMap::<String, BuiltFile>::new();
+     let mut overwritten_paths = BTreeSet::new();
+     let mut owned_model_roots = BTreeSet::<String>::new();
+@@ -322,6 +328,10 @@ pub fn compose_bundles(
+         let record: InputRecord =
+             serde_json::from_reader(fs::File::open(bundle.join("port-manifest.json"))?)
+                 .with_context(|| format!("reading bundle manifest {}", bundle.display()))?;
++        if target.is_some_and(|target| target != record.target) {
++            bail!("cannot compose bundles for different target profiles");
++        }
++        target = Some(record.target);
+         materialize_target_hard_links.extend(record.materialize_target_hard_links.iter().cloned());
+         let incoming_model_roots: BTreeSet<String> = record
+             .files
+@@ -385,8 +395,13 @@ pub fn compose_bundles(
+     }
+ 
+     let record = ComposedBundleRecord {
++        target: target.expect("nonempty bundles checked above"),
+         format_version: 1,
+-        asset_id: "all-versioned-maps-to-0100b".into(),
++        asset_id: match target.unwrap() {
++            crate::target_profile::TargetProfile::V0100b => "all-versioned-maps-to-0100b",
++            crate::target_profile::TargetProfile::V021d => "all-versioned-maps-to-021d",
++        }
++        .into(),
+         bundles: bundle_names,
+         overwritten_paths: overwritten_paths.into_iter().collect(),
+         materialize_target_hard_links,
+@@ -818,6 +833,22 @@ mod tests {
+         .unwrap();
+     }
+ 
++    #[test]
++    fn compose_rejects_mixed_target_profiles() {
++        let temp = tempfile::tempdir().unwrap();
++        let legacy = temp.path().join("legacy");
++        let native = temp.path().join("native");
++        write_test_bundle(&legacy, &[]);
++        write_test_bundle(&native, &[]);
++        fs::write(
++            native.join("port-manifest.json"),
++            br#"{"target":"0.21d","files":[]}"#,
++        )
++        .unwrap();
++        let error = compose_bundles(&[legacy, native], &temp.path().join("combined")).unwrap_err();
++        assert!(error.to_string().contains("different target profiles"));
++    }
++
+     #[test]
+     fn patch_values_support_indexed_tables() {
+         let value = json_value(&serde_json::json!([1, -1])).unwrap();
