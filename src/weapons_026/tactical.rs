@@ -655,6 +655,7 @@ fn build_with<D: Donor>(
     let tag = match port.donor_build {
         DonorBuild::V029a3 => "_029a3",
         DonorBuild::V031a2 => "_031a2",
+        DonorBuild::V046c2 => "_046c2",
         DonorBuild::V069d0 => "_069d0",
     };
     let mut target = ResourceDb::open_layers(target_layers)?;
