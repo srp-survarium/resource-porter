@@ -20,22 +20,36 @@ levels have no collision for their leaves: build-soc-map drops X-Ray's passable
 triangles.
 
 A map's model is a `collision` mesh alone of game material foliage_deciduous (44):
+a floor in the leaves, LIFT above the level's, which a step's ray meets wherever
+the walker stands among them:
 
-- its triangles are the map's leaves as they are drawn: the triangles of the
+- the leaves are the map's leaves as they are drawn: the triangles of the
   level's chunks whose material is foliage (base material `flora`) with a texture
   of LEAVES (branches and needles; bark and stumps are solid in the level's own
   collision), a leaf's two drawn sides once;
-- only what a step can meet: a triangle is kept when a point of it (tried every
-  SAMPLE) is above a floor of the level's collision by REACH at most, and is cut
-  off at REACH above the highest such floor. A floor is a collision triangle that
-  faces up, within FLOOR_SLOPE of level, and is not a tree's wood (NOT_FLOORS):
-  the ground, a slab, a roof; never an underside, never a branch's top. The leaves
-  over a walker's head and the crowns are not in it;
+- the walker is among them where a leaf comes within BODY of where he stands
+  (his capsule's radius), at most REACH above the floor he stands on: each point
+  of a leaf (tried every SAMPLE) at most REACH above a floor of the level's
+  collision puts in the model the squares of a grid over x and z (SQUARE wide)
+  whose middles are within BODY of it, each flat at LIFT above the floor under
+  its middle. A floor is a collision triangle that faces up, within FLOOR_SLOPE
+  of level, and is not a tree's wood (NOT_FLOORS): the ground, a slab, a roof;
+  never an underside, never a branch's top. The leaves over a walker's head and
+  the crowns put nothing in it;
+- the squares face up, as the level's ground does;
 - inside the box of the level's collision (the physics world's, which stays as
-  it is): a part of a leaf out of it is left out;
+  it is): a square out of it is left out;
 - in the map's frame (the level's chunks stand at the origin, unturned);
 - no bigger than stock's biggest collision mesh (MOST_TRIANGLES): more
   triangles are several models, <level>_bushes, <level>_bushes_1, ...
+
+Not the leaves themselves, as up to close-combat@1: X-Ray draws a bush as leaf
+cards, and a step's ray, a vertical line, meets a card that stands upright only
+along a sliver. Close Combat's 18 big bushes are cards of up to 15 m2 a few
+degrees from upright: a step met a leaf at 30 % of the places inside X-Ray's own
+outlines of them (level.cform's materials\\bush; 16 to 57 % a bush), at 92 % in
+its other bushes (the owner, 2026-12-14: "not all bushes rustle"). The floor is
+met at 96 % and 100 %.
 
 Every drawn surface of a level is leaves (LEAVES), foliage that is not (SOLID), a
 surface of another kind of material (NOT_FOLIAGE) or one drawn with no material
@@ -52,9 +66,9 @@ batteries (0A18h), the use ray (114h), the walkers (mask 3) and the Skhid ragdol
 patch's level ray (414h) do not. A spot's ray (group 0FFFFh) does: it goes on
 through it as through anything hittable that is not walkable.
 
-This is skhid's stalker-bushes@2 (srp-026g/scripts/stalker-bushes/make_pack.py,
-docs/notes/stalker-maps.md "Bushes rustle") made part of the port: the same rule
-gives Experimental Pool, Military Warehouses and Training Camp the same bytes.
+This was skhid's stalker-bushes@2 (srp-026g/scripts/stalker-bushes/make_pack.py,
+docs/notes/stalker-maps.md "Bushes rustle") made part of the port, whose model
+was the leaves themselves: the packs built before close-combat@2 have that.
 """
 import argparse
 import hashlib
@@ -82,9 +96,17 @@ NOT_FOLIAGE = {'dielectric', 'complex', 'terrain_material', 'forward_emissive', 
 # The game material of stock's bushes (game_materials/game.materials; models/flora/vine/bush_big).
 MATERIAL = ('foliage_deciduous', 44)
 FACE = 'default'
-# How far above a floor a step meets a leaf, metres: on_step's ray starts 1 m above the foot
-# (0x248B25), the foot bone 0.2 m above the floor at most.
+# How far above a floor a leaf is among a walker's legs, metres: as high as a step's ray could meet
+# it (on_step's ray starts 1 m above the foot, 0x248B25; the foot bone 0.2 m above the floor at most).
 REACH = 1.2
+# How near a leaf the walker's body is in it, metres: the character controller's capsule radius
+# (setup_crouch_state 0x7F1A0).
+BODY = 0.38
+# The floor in the leaves: squares this wide, metres, each flat at LIFT above the floor under its
+# middle: between the floor and the ray's start (1 m above the foot) wherever the floor within the
+# square is within half a metre of its middle's.
+SQUARE = 0.5
+LIFT = 0.5
 # A triangle's points are tried this far apart at most, metres.
 SAMPLE = 0.5
 # A floor: a collision triangle that faces up, its normal within 60 degrees of straight up. The
@@ -332,35 +354,9 @@ def samples(triangle):
             yield tuple((i * a[m] + j * b[m] + k * c[m]) / n for m in range(3))
 
 
-def below(triangle, top):
-    """The part of a triangle at or under the height `top`: 0, 1 or 2 triangles."""
-    inside = [p for p in triangle if p[1] <= top]
-    if len(inside) == 3:
-        return [triangle]
-    if not inside:
-        return []
-    polygon = []
-    for k in range(3):
-        p, q = triangle[k], triangle[(k + 1) % 3]
-        if p[1] <= top:
-            polygon.append(p)
-        if (p[1] <= top) != (q[1] <= top):
-            t = (top - p[1]) / (q[1] - p[1])
-            polygon.append((p[0] + t * (q[0] - p[0]), top, p[2] + t * (q[2] - p[2])))
-    return [(polygon[0], polygon[k], polygon[k + 1]) for k in range(1, len(polygon) - 1)]
-
-
 def f32(point):
     """A point as the file holds it."""
     return struct.unpack('<3f', struct.pack('<3f', *point))
-
-
-def area(triangle):
-    a, b, c = triangle
-    u = [b[k] - a[k] for k in range(3)]
-    v = [c[k] - a[k] for k in range(3)]
-    n = (u[1] * v[2] - u[2] * v[1], u[2] * v[0] - u[0] * v[2], u[0] * v[1] - u[1] * v[0])
-    return math.sqrt(sum(x * x for x in n)) / 2
 
 
 def bounds(points):
@@ -432,39 +428,56 @@ def bushes(overlay, models, level, project_path):
     assert floors.up > floors.down > 0, f'{level}: {floors.up:.0f} m2 face up, {floors.down:.0f} m2 down'
     drawn, by_texture, bare = leaves(overlay, project, models, level)
 
-    points, index, triangles, kept, seen, outside = [], {}, [], 0, set(), 0
+    candidates, seen, kept = set(), set(), 0
     for triangle in drawn:
-        # The level draws a leaf's two sides as two triangles; the ray meets either side of one.
+        # The level draws a leaf's two sides as two triangles: one leaf.
         if frozenset(triangle) in seen:
             continue
         seen.add(frozenset(triangle))
-        tops = [t for t in map(floors.under, samples(triangle)) if t is not None]
-        if not tops:
+        near = False
+        for point in samples(triangle):
+            floor = floors.under(point)
+            if floor is None:
+                continue
+            near = True
+            x, _, z = point
+            for i in range(math.floor((x - BODY) / SQUARE), math.floor((x + BODY) / SQUARE) + 1):
+                for j in range(math.floor((z - BODY) / SQUARE), math.floor((z + BODY) / SQUARE) + 1):
+                    if math.hypot((i + 0.5) * SQUARE - x, (j + 0.5) * SQUARE - z) <= BODY:
+                        candidates.add((i, j, round(floor, 1)))
+        kept += near
+    # A square is flat over the floor under its middle, the one the leaf's point is over give or take
+    # a slope; a middle with no floor there is no place to stand.
+    squares = set()
+    for i, j, floor in candidates:
+        height = floors.under(((i + 0.5) * SQUARE, floor + LIFT, (j + 0.5) * SQUARE))
+        if height is not None:
+            squares.add((i, j, height + LIFT))
+    points, index, triangles, outside = [], {}, [], 0
+    for i, j, y in sorted(squares):
+        x0, x1, z0, z1 = i * SQUARE, (i + 1) * SQUARE, j * SQUARE, (j + 1) * SQUARE
+        corners = [f32(p) for p in ((x0, y, z0), (x0, y, z1), (x1, y, z1), (x1, y, z0))]
+        # Inside the level's collision: the physics world's box, which the level's collision makes
+        # (bullet_physics_world::add 0x758E1, groups 8 and 2), stays as it is.
+        if not all(floors.low[k] <= c[k] <= floors.high[k] for c in corners for k in range(3)):
+            outside += 1
             continue
-        kept += 1
-        for part in below(triangle, max(tops) + REACH):
-            part = tuple(f32(p) for p in part)
-            if area(part) == 0:
-                continue
-            # Inside the level's collision: the physics world's box, which the level's collision
-            # makes (bullet_physics_world::add 0x758E1, groups 8 and 2), stays as it is.
-            if not all(floors.low[k] <= c[k] <= floors.high[k] for c in part for k in range(3)):
-                outside += 1
-                continue
-            for corner in part:
-                if corner not in index:
-                    index[corner] = len(points)
-                    points.append(corner)
-            triangles.append(tuple(index[corner] for corner in part))
+        for corner in corners:
+            if corner not in index:
+                index[corner] = len(points)
+                points.append(corner)
+        a, b, c, d = (index[corner] for corner in corners)
+        # Facing up as the ground does: (b - a) x (c - a) has y > 0 in both.
+        triangles += [(a, b, c), (a, c, d)]
     textures = ', '.join(f'{t} {n}' for t, n in sorted(by_texture.items()))
     report = (f'{level}: {len(drawn)} leaf triangles drawn ({textures or "none"}), {bare} surfaces drawn with no '
-              f'material, {len(seen)} leaves, {kept} within a step of a floor'
-              + (f', {outside} parts of them out of the level\'s collision box left out' if outside else ''))
+              f'material, {len(seen)} leaves, {kept} within a step of a floor, {len(squares)} squares where a walker '
+              f'is among them ({len(squares) * SQUARE * SQUARE:.0f} m2)'
+              + (f', {outside} of them out of the level\'s collision box left out' if outside else ''))
     if not triangles:
         return {}, None, None, report + '; no model'
     low, high = bounds(points)
-    spread = sum(area(tuple(points[i] for i in t)) for t in triangles)
-    report += (f'; {len(points)} vertices, {len(triangles)} triangles, {spread:.0f} m2; '
+    report += (f'; {len(points)} vertices, {len(triangles)} triangles; '
                f'{[round(c, 2) for c in low]} .. {[round(c, 2) for c in high]}')
     # No bigger mesh than stock has: the triangles in that many runs as they come, each run a model
     # of its own (models/srp/<level>_bushes, then <level>_bushes_1 ...), its corners in the order
