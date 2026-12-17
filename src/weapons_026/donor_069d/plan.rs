@@ -37,7 +37,8 @@ use serde::Serialize;
 
 use super::catalog::{Catalog, ModuleDef};
 
-/// What a player fits (the weapon kit's slots 3, 4, 5 and 6).
+/// What a player fits (the weapon kit's slots 3, 4, 5 and 6), or a part a
+/// weapon item wears for its look (`weapon_modules::Role::Look`).
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Serialize)]
 #[serde(rename_all = "snake_case")]
 pub enum Kind {
@@ -47,6 +48,44 @@ pub enum Kind {
     /// A collimator on the offset rail at the gun's side, a fit a side
     /// ([`SECOND_SIGHT_SLOTS`]); its eye is a second one.
     SecondSight,
+    /// A part in place of the gun's own: its look alone ([`part`]).
+    Part(Part),
+}
+
+/// What a part worn for its look is, by 0.69d0's own catalogue of models
+/// (`weapons/modules/<folder>/<model>`) and the slot it goes in.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Part {
+    /// `forends_handguards`: a forend or handguard (a tactical one has rails).
+    Forend,
+    /// `pistolgrips`.
+    PistolGrip,
+    /// A module of `bolts` or `buttstocks` in the `charging_handle` slot.
+    Handle,
+    /// `mags`, in a magazine's slot.
+    Magazine,
+    /// `buttstocks` in any other slot.
+    Stock,
+}
+
+/// The part `module` is, when it is one a weapon item may wear: no suppressor
+/// and no module a player fits as a [`Kind`] of the kit.
+pub fn part(module: &ModuleDef) -> Option<Part> {
+    if module.is_suppressor() || module.attaches.is_empty() {
+        return None;
+    }
+    let model = module.models.model.as_deref()?;
+    let folder = model.rsplit('/').nth(1)?;
+    let slots = || module.attaches.iter().map(|a| a.slot.as_str());
+    match folder {
+        "forends_handguards" => Some(Part::Forend),
+        "pistolgrips" => Some(Part::PistolGrip),
+        "mags" if slots().all(|s| s.starts_with("mag")) => Some(Part::Magazine),
+        "bolts" | "buttstocks" if slots().all(|s| s == "charging_handle") => Some(Part::Handle),
+        "buttstocks" => Some(Part::Stock),
+        _ => None,
+    }
 }
 
 /// The slots a second sight goes in, left then right: 0.69d0's
@@ -74,8 +113,9 @@ pub const MAX_CHAIN: usize = 3;
 
 /// The kind a module is fitted as, by what it is in 0.69d0's data: a grip
 /// carries the left hand's locators (and is no forend); a muzzle device goes
-/// in muzzle threads only; an optic moves the eye. A suppressor is none
-/// (the owner, 2026-11-01), and so is every other module.
+/// in muzzle threads only; an optic moves the eye; else a part worn for its
+/// look ([`part`]). A suppressor is none (the owner, 2026-11-01), and so is
+/// every other module.
 pub fn kind(module: &ModuleDef) -> Option<Kind> {
     if module.is_suppressor() || module.attaches.is_empty() {
         return None;
@@ -84,11 +124,20 @@ pub fn kind(module: &ModuleDef) -> Option<Kind> {
     if !module.finger_locators.is_empty() {
         return (!slots().any(|s| s == "forend")).then_some(Kind::Grip);
     }
-    if slots().all(|s| s.ends_with("_muzzle")) {
-        // What brings slots there is a carrier (the P90's forend on its thread).
-        return module.attaches.iter().all(|a| a.adds.is_empty()).then_some(Kind::Muzzle);
+    if slots().all(|s| s.ends_with("_muzzle")) && module.attaches.iter().all(|a| a.adds.is_empty()) {
+        return Some(Kind::Muzzle);
     }
-    module.is_optic().then_some(Kind::Scope)
+    if module.is_optic() {
+        return Some(Kind::Scope);
+    }
+    // What brings slots on a thread is no muzzle device (the P90's forend), and may be a part.
+    part(module).map(Kind::Part)
+}
+
+/// Whether a linked module may carry what a fit needs: one a player fits in
+/// the kit is none; a part worn may be (a tactical forend is both).
+fn carries(module: &ModuleDef) -> bool {
+    matches!(kind(module), None | Some(Kind::Part(_))) && !module.is_suppressor()
 }
 
 /// What a locator belongs to: the gun's model, or one of its parts'.
@@ -280,7 +329,7 @@ pub fn plan(
     let carriers: Vec<&ModuleDef> = linked
         .iter()
         .copied()
-        .filter(|m| kind(m).is_none() && !m.is_suppressor() && !own.iter().any(|(id, _)| *id == m.id))
+        .filter(|m| carries(m) && !own.iter().any(|(id, _)| *id == m.id))
         .collect();
     // What goes on the gun, each with the slot it goes in: for the stock rule.
     let mut goes: Vec<(&ModuleDef, String)> = vec![];
@@ -288,9 +337,19 @@ pub fn plan(
         let kind = kind(module).context("a fit has a kind")?;
         let attaches = module.attaches_on(item);
         let direct = attaches.iter().map(|a| &a.slot).find(|s| plan.slots.contains_key(*s));
-        let (slot, links) = match direct {
-            Some(slot) => (slot.clone(), vec![]),
-            None => {
+        let (slot, links) = match (direct, kind) {
+            (Some(slot), _) => (slot.clone(), vec![]),
+            // A part worn stands in a slot of the gun as it is (`weapon_modules::resolve`).
+            (None, Kind::Part(_)) => {
+                let names: Vec<&str> = attaches.iter().map(|a| a.slot.as_str()).collect();
+                plan.refused.push(Refused {
+                    module: module.id.clone(),
+                    kind,
+                    why: format!("a part worn and the gun has none of its slots ({})", names.join(", ")),
+                });
+                continue;
+            }
+            (None, _) => {
                 let brought = attaches
                     .iter()
                     .find_map(|a| chain(item, &plan.slots, &carriers, &a.slot).map(|links| (a.slot.clone(), links)));
@@ -309,6 +368,18 @@ pub fn plan(
                 found
             }
         };
+        // A part of the same model as the gun's own in its slot is no other look of the gun.
+        if let (Kind::Part(_), Some(at)) = (kind, plan.occupant(&slot)) {
+            let own = catalog.module(&plan.parts[at].module)?.models_on(item).model;
+            if own.is_some() && own == module.models_on(item).model {
+                plan.refused.push(Refused {
+                    module: module.id.clone(),
+                    kind,
+                    why: format!("the gun's own part {} in {slot} is the same model", plan.parts[at].module),
+                });
+                continue;
+            }
+        }
         // Only a factory muzzle explicitly made replaceable can yield its slot.
         if let Some(at) = plan.occupant(&slot)
             && catalog.module(&plan.parts[at].module)?.is_suppressor()

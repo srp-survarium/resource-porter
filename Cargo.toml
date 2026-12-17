@@ -46,8 +46,8 @@ vostok-resources-db = { package = "resources-db", path = "deps/vostok-resources-
 serde = { version = "1.0", features = ["derive"] }
 # The modules table's one definition (`port-modules` writes it and runs its
 # `resolve`): skhid-srp's `srp-026g/crates/weapon-modules` (branch
-# feat/second-sights: table version 4, the second sights).
-weapon-modules = { git = "https://github.com/srp-survarium/skhid-srp", rev = "b90fefd7d952565e6bd1cf19ef323b9ba7e1bd6c", features = ["encode"] }
+# feat/parts-069: table version 5, the parts a weapon item wears).
+weapon-modules = { git = "https://github.com/srp-survarium/skhid-srp", rev = "0fa02aab23f07d765905a52add21a6895f3a4e94", features = ["encode"] }
 serde_json = "1.0"
 sha2 = "0.10"
 meshopt = "0.6.2"

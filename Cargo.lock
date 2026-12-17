@@ -633,7 +633,7 @@ dependencies = [
 [[package]]
 name = "weapon-modules"
 version = "0.1.0"
-source = "git+https://github.com/srp-survarium/skhid-srp?rev=b90fefd7d952565e6bd1cf19ef323b9ba7e1bd6c#b90fefd7d952565e6bd1cf19ef323b9ba7e1bd6c"
+source = "git+https://github.com/srp-survarium/skhid-srp?rev=0fa02aab23f07d765905a52add21a6895f3a4e94#0fa02aab23f07d765905a52add21a6895f3a4e94"
 
 [[package]]
 name = "windows-link"

@@ -1891,12 +1891,13 @@ pub fn port_modules(
             // (The second sights' rows come after every other: second_sights below.)
             for fit in b.plan.fits.iter().filter(|fit| fit.kind != Kind::SecondSight) {
                 let module = catalog.module(&fit.module)?;
-                let role = Role::Fitted(match fit.kind {
-                    Kind::Scope => weapon_modules::Kind::Scope,
-                    Kind::Muzzle => weapon_modules::Kind::Muzzle,
-                    Kind::Grip => weapon_modules::Kind::Grip,
+                let role = match fit.kind {
+                    Kind::Scope => Role::Fitted(weapon_modules::Kind::Scope),
+                    Kind::Muzzle => Role::Fitted(weapon_modules::Kind::Muzzle),
+                    Kind::Grip => Role::Fitted(weapon_modules::Kind::Grip),
+                    Kind::Part(_) => Role::Look,
                     Kind::SecondSight => unreachable!("filtered out"),
-                });
+                };
                 let row = maker
                     .source(&mut donor, &mut target, &work, module, role, item, None)
                     .with_context(|| format!("{item}: fit {}", fit.module))?;
@@ -2307,6 +2308,10 @@ fn check(
                 grip: Some(wanted_id),
                 ..Wanted::default()
             },
+            Kind::Part(_) => Wanted {
+                look: weapon_modules::Look::of([wanted_id]).context("one part")?,
+                ..Wanted::default()
+            },
         };
         let bare = match weapon_modules::resolve(gun, wanted) {
             Ok(Loadout::Bare(bare)) => bare,
@@ -2477,7 +2482,7 @@ fn check(
                 let colour = match part.module.role() {
                     Role::Stock => render::OWN,
                     Role::Carrier => render::CARRIER,
-                    Role::Fitted(_) => render::FITTED,
+                    Role::Fitted(_) | Role::Look => render::FITTED,
                 };
                 right.extend(placed(donor.built_meshes(part.model().to_str()?, ".model")?, &ours(&part.at)?, colour));
             }
@@ -2556,7 +2561,7 @@ fn check(
                         Ok(HALF_TURN.then(&Frame::from_affine(&at.offset)).then(bone))
                     };
                     let theirs_posed = match plane {
-                        Some(plane) => to_plane(&carry(&theirs, eye_at.bone.0)?, &carry(&plane, gun.body_aim().bone.0)?),
+                        Some(plane) => to_plane(&carry(&theirs, eye_at.bone.0)?, &carry(&plane, gun.eye_plane().unwrap_or(gun.own_aim()).bone.0)?),
                         None => carry(&theirs, eye_at.bone.0)?,
                     };
                     row("second eye", spread(&PROBE, &posed_eye(&eye_at)?, &theirs_posed), "");
