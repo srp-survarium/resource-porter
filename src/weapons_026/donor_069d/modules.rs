@@ -1569,8 +1569,9 @@ pub fn port_modules(
             plan = plan::plan(&catalog, item, &own, &catalog.linked(base), gun.replaceable_suppressor.as_deref(), &offered)?;
         }
         // A paint's body (one no weapon item draws) whose own links give other fits than its
-        // weapon's takes the weapon's links: srp checks a fit by the weapon (the Glock 17
-        // "Moonlight", whose own links give none of the Glock's muzzle devices and sights).
+        // weapon's takes the weapon's links, the sidecar's own with them: srp checks a fit by the
+        // weapon (the Glock 17 "Moonlight", whose own links give none of the Glock's muzzle
+        // devices and sights; the PPSh's paint, the drum the PPSh's own link).
         let drawn_by_weapon = items.iter().any(|i| matches!(i.kind, ItemKind::Weapon) && i.donor_item == *item);
         let host = items.iter().find_map(|i| match &i.kind {
             ItemKind::Paint { weapon, .. } if i.donor_item == *item && !drawn_by_weapon => items
@@ -1580,7 +1581,8 @@ pub fn port_modules(
             _ => None,
         });
         if let Some(host) = host {
-            let like = plan::plan(&catalog, item, &own, &catalog.linked(&host), gun.replaceable_suppressor.as_deref(), &offered)?;
+            let weapon = spec.guns.get(&host).with_context(|| format!("{item}: its weapon {host} is no gun of the sidecar"))?;
+            let like = plan::plan(&catalog, item, &own, &weapon.linked(&catalog, &host), gun.replaceable_suppressor.as_deref(), &offered)?;
             let set = |fits: &[plan::Fit]| fits.iter().map(|f| f.module.clone()).collect::<BTreeSet<_>>();
             if set(&like.fits) != set(&plan.fits) {
                 plan = like;
