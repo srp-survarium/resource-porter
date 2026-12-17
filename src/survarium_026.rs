@@ -2849,6 +2849,170 @@ fn drop_template_only_stages(converted: &mut Vec<u8>, source: &[u8]) -> Result<V
     Ok(dropped)
 }
 
+/// The `Material` names of a particle's emitters.
+fn particle_materials(c: &ConfigValue, out: &mut BTreeSet<String>) {
+    match c {
+        ConfigValue::Named(fields) => {
+            for f in fields {
+                match &f.value {
+                    ConfigValue::String(s) if f.name == "Material" && !s.is_empty() => {
+                        out.insert(s.replace('\\', "/"));
+                    }
+                    value => particle_materials(value, out),
+                }
+            }
+        }
+        ConfigValue::Indexed(values) => values.iter().for_each(|v| particle_materials(v, out)),
+        _ => (),
+    }
+}
+
+/// Effects of an earlier build (particles with the materials and textures they
+/// draw with) as a bundle of 0.26g resources under `ported/<build>`, each file
+/// converted as a map port converts the same file of its dependency closure:
+/// a particle with the emitter and action properties 0.26g's loader asks for
+/// ([`adapt_particle`]); a material through a template (`MaterialCatalog::convert`):
+/// the target's material of its path, the donor's own as the target build saved
+/// it, else the catalogue's; the donor's values, the donor's visibility kept, an
+/// early one's matte colour gloss and template-only stages as a map port does;
+/// a texture BC2 as BC3 with its options, an early one in the native DDS
+/// container. Every reference among them is renamed to its new path. The
+/// engine's own textures (`editor/`, `engine/`) and a texture the target has
+/// byte for byte stay the target's.
+pub fn port_effects(
+    donor_path: &Path,
+    target_path: &Path,
+    source: SourceBuild,
+    particles: &[String],
+    output: &Path,
+) -> Result<()> {
+    crate::weapon::prepare_empty_output(output)?;
+    let overlay = output.join("overlay");
+    let mut donor = ResourceDb::open(donor_path)?;
+    let mut target = ResourceDb::open(target_path)?;
+    let defaults = particle_defaults(&mut target)?;
+    let catalog = crate::material_conversion::MaterialCatalog::load(&mut target)?;
+
+    let mut paths = BTreeSet::new();
+    let mut materials = BTreeSet::new();
+    for path in particles {
+        ensure!(
+            path.starts_with("particles/") && path.ends_with(".particle"),
+            "{path} is not a particle"
+        );
+        particle_materials(&cfg(&mut donor, path)?, &mut materials);
+        paths.insert(path.clone());
+    }
+    let mut converted = BTreeMap::new();
+    for name in &materials {
+        let path = format!("material_instances/{name}.material");
+        let bytes = donor.read(&path).with_context(|| format!("the material {name}"))?;
+        let donor_root = BinaryConfig::parse(&bytes)?.root;
+        // The target's material of the same path is the template: these are the
+        // donor's own materials as the target build saved them (an effect name of
+        // the donor's, forward_fire_fresnel, no longer exists). Others take the
+        // catalogue's.
+        let template = target.is_file(&path).then_some(path.as_str());
+        let result = catalog
+            .convert(&path, &bytes, template, &donor, &target)
+            .with_context(|| format!("converting {path}"))?;
+        let mut root = BinaryConfig::parse(&result.bytes)?.root;
+        preserve_material_visibility(&donor_root, &mut root)
+            .with_context(|| format!("original visibility of {path}"))?;
+        // What the template binds the target loads as it does for its own material.
+        let template_textures = match template {
+            Some(t) => crate::material_finish::material_textures(&cfg(&mut target, t)?),
+            None => BTreeSet::new(),
+        };
+        for texture in crate::material_finish::material_textures(&root) {
+            let name = crate::material_conversion::canonical_texture_reference(&texture)?;
+            let dds = format!("textures/{name}.dds");
+            let engine = name.starts_with("editor/") || name.starts_with("engine/");
+            let native = engine
+                || (target.is_file(&dds)
+                    && donor.is_file(&dds)
+                    && donor.read(&dds)? == target.read(&dds)?);
+            if !native && donor.is_file(&dds) {
+                paths.insert(dds.clone());
+                let options = texture_options(&dds);
+                if donor.is_file(&options) {
+                    paths.insert(options);
+                }
+            } else {
+                // The engine's own defaults (editor/default_bump) and a name the
+                // template binds too (spark_old's skin/skin_shadow) are files of
+                // neither build: they stay as the target has them.
+                ensure!(
+                    engine || target.is_file(&dds) || template_textures.contains(&texture),
+                    "{path} binds {name}, which neither build has"
+                );
+            }
+        }
+        converted.insert(path.clone(), (root, bytes, result.template_path));
+        paths.insert(path);
+    }
+
+    let substitutions = replacements(&paths, source);
+    fs::create_dir_all(&overlay)?;
+    let mut files = Vec::new();
+    for path in &paths {
+        let destination = relocate_path(path, source);
+        let mut bytes;
+        let mut origin = format!("{}:{path}", source.label());
+        if let Some((root, donor_bytes, template)) = converted.remove(path) {
+            let mut c = BinaryConfig { root };
+            if source.early() {
+                early::matte_colour_gloss(&mut c.root)
+                    .with_context(|| format!("the gloss of {path}"))?;
+            }
+            rewrite_inner(&mut c.root, &substitutions, true, None);
+            bytes = c.to_bytes()?;
+            if source.early() {
+                drop_template_only_stages(&mut bytes, &donor_bytes)
+                    .with_context(|| format!("matching the render stages of {path}"))?;
+            }
+            origin = format!("{origin} through {template}");
+        } else if path.ends_with(".particle") {
+            let mut c = BinaryConfig::parse(&donor.read(path)?)?;
+            adapt_particle(&mut c.root, &defaults)?;
+            rewrite_inner(&mut c.root, &substitutions, true, None);
+            bytes = c.to_bytes()?;
+        } else if path.ends_with(".dds") {
+            bytes = donor.read(path)?;
+            if let Some((bc3, _)) = crate::dds_bc3::bc2_to_bc3(&bytes)? {
+                bytes = bc3;
+            }
+            if source.early() {
+                if let Some(fixed) = early::native_dds_header(&bytes)? {
+                    bytes = fixed;
+                }
+            }
+        } else {
+            bytes = donor.read(path)?;
+            if let Some(dds) = path.strip_suffix(".options").map(|stem| format!("{stem}.dds")) {
+                if let Some(options) = options_for_reencoded_bc2(&bytes, &donor.read(&dds)?)? {
+                    bytes = options;
+                }
+            }
+        }
+        let file = crate::archive::safe_join(&overlay, &destination)?;
+        fs::create_dir_all(file.parent().context("overlay file without folder")?)?;
+        fs::write(&file, &bytes)?;
+        files.push(crate::weapon::record_file(&destination, &origin, &bytes));
+    }
+    let record = serde_json::json!({
+        "format_version": 1,
+        "asset_id": format!("{}-effects", source.prefix()),
+        "particles": particles,
+        "renamed": substitutions.iter()
+            .filter(|(from, _)| paths.contains(*from))
+            .collect::<BTreeMap<_, _>>(),
+        "files": files,
+    });
+    fs::write(output.join("port-manifest.json"), serde_json::to_vec_pretty(&record)?)?;
+    Ok(())
+}
+
 /// Native School geometry with School's overcast lighting and Rudnya's fog class.
 pub fn build_native_fog(target_path: &Path, output: &Path) -> Result<()> {
     const HASH: &str = "c74078be702d17113b9ca23f59aa2b0087238481e7f01fb793620d51d875492c";
