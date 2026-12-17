@@ -30,7 +30,13 @@ A gun is a base mesh with slots; every other part is a module in a slot, its own
   sidecar's (`separable` leaves optics and a premium item's extras to the kit).
 - **Kinds.** A grip carries the left hand's sixteen locators (and is no forend); a muzzle device goes
   in muzzle threads only and brings no slot; an optic moves the eye and is of 0.69d0's scope groups.
-  A suppressor is none of them and is never ported.
+  A suppressor is none of them and is never ported. Any other module of 0.69d0's forends_handguards,
+  pistolgrips, mags, charging handles (bolts or buttstocks in the `charging_handle` slot) or
+  buttstocks folders is a **part** a weapon wears for its look (kind `part`, its kind of part in the
+  record; table version 5, role `Look`): it stands in a slot of the gun as it is, in place of the
+  gun's own part there (none: a refusal with its reason), and a part of the same model as that own
+  part is none (refused, said why). A tactical forend is a part and still a carrier of a grip's
+  rail. skhid-srp's `docs/notes/weapon-parts.md` says what the game makes of them.
 - **Fits.** A module `module_to_item_links` gives the gun, of a kind, with an item of ours (`--ids`).
   It goes in the first slot it names that the gun with its own parts has; else in the first it names
   that carriers bring: linked modules of no kind (a rail bracket, a tactical forend, a barrel, a
@@ -54,7 +60,7 @@ A gun is a base mesh with slots; every other part is a module in a slot, its own
   brings what every entry naming that slot says. LIKELY, read so because 0.69d0 links the PKP its
   own foregrip, which has a slot there only if the rail bracket still brings `picatinny_grip` on
   the PKP and the RPD.
-- **Stock parts.** An own part a fit can displace: a fit or a carrier goes in its slot, closes it
+- **Stock parts.** An own part a fit or a part can displace: a fit, a part or a carrier goes in its slot, closes it
   (`slots_to_disable`), folds it (`slots_to_change_param` 1, and the part has a `model_param1`), or
   it stands on a slot such a part brings.
 
