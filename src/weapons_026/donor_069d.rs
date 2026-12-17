@@ -686,9 +686,10 @@ enum Look069 {
     Unlit,
 }
 
-/// A 0.69d0 forward stage's emission map, as 0.26g's G-buffer emission draws it.
+/// A 0.69d0 forward stage's emission, as 0.26g's G-buffer emission draws it: its map, or its
+/// colour alone (the MP7's green glow).
 struct Emission {
-    texture: String,
+    texture: Option<String>,
     colour: [f32; 4],
     flicker: Option<Flicker>,
     strength: f32,
@@ -719,10 +720,7 @@ impl Look069 {
                 return Ok(None);
             }
             let texture = string_of(forward("t_emission")).unwrap_or_default();
-            ensure!(
-                on("use_t_emission") && !texture.is_empty(),
-                "{path}: an emission of no map, which this port does not draw"
-            );
+            let texture = (on("use_t_emission") && !texture.is_empty()).then(|| texture.to_owned());
             let colour = match forward("emission_color") {
                 Some(V::Float4(c)) => *c,
                 other => bail!("{path}: emission_color {other:?}"),
@@ -735,11 +733,12 @@ impl Look069 {
             } else {
                 None
             };
-            Ok(Some(Emission { texture: texture.to_owned(), colour, flicker, strength }))
+            Ok(Some(Emission { texture, colour, flicker, strength }))
         };
         Ok(match get(source, "material.g_stage.effect") {
             Some(effect) => Look069::Lit { effect: effect.clone(), emission: emission(GLOW_STRENGTH)? },
             None => match emission(LIGHT_STRENGTH)? {
+                Some(Emission { texture: None, .. }) => bail!("{path}: a light of no map, which this port does not draw"),
                 Some(light) => Look069::Light(light),
                 None => Look069::Unlit,
             },
@@ -747,16 +746,18 @@ impl Look069 {
     }
 }
 
-/// `material`'s G-buffer emission: `map` lit as `emission` says.
-fn set_emission(material: &mut V, map: &str, emission: &Emission) -> Result<()> {
+/// `material`'s G-buffer emission: `map` lit as `emission` says, or its colour alone.
+fn set_emission(material: &mut V, map: Option<&str>, emission: &Emission) -> Result<()> {
     let mut keys = vec![
         ("use_emissive", V::Boolean(true)),
-        ("use_emissive_map", V::Boolean(true)),
-        ("texture_emissive", s(map)),
+        ("use_emissive_map", V::Boolean(map.is_some())),
         ("constant_emissive", V::Float4(emission.colour)),
         ("constant_emissive_multiplier", V::Float(emission.strength)),
         ("use_emissive_flickering", V::Boolean(emission.flicker.is_some())),
     ];
+    if let Some(map) = map {
+        keys.push(("texture_emissive", s(map)));
+    }
     if let Some(flicker) = &emission.flicker {
         keys.push(("constant_emissive_flickering_frequency", V::Float(flicker.frequency)));
         keys.push(("constant_emissive_flickering_intensity", V::Float(flicker.amplitude)));
@@ -1965,7 +1966,8 @@ impl Donor069 {
             Look069::Lit { effect, emission } => (effect, emission, false),
             // A light's albedo is its own map: by day a coloured bead, in the dark its glow.
             Look069::Light(emission) => {
-                let albedo = V::Named(vec![field("value", s(&emission.texture))]);
+                let map = emission.texture.as_deref().context("a light has its map (Look069::of)")?;
+                let albedo = V::Named(vec![field("value", s(map))]);
                 (V::Named(vec![field("t_albedo", albedo)]), Some(emission), true)
             }
             Look069::Unlit => bail!("{path}: no g_stage effect, and no light"),
@@ -2048,8 +2050,8 @@ impl Donor069 {
             material.set_path("material.g_stage.effect.texture_normal.value", s(FLAT_NORMAL))?;
         }
         if let Some(emission) = &emission {
-            let map = self.emission_map(&emission.texture, target)?;
-            set_emission(&mut material, &map, emission).with_context(|| format!("{path}: its emission"))?;
+            let map = emission.texture.as_deref().map(|texture| self.emission_map(texture, target)).transpose()?;
+            set_emission(&mut material, map.as_deref(), emission).with_context(|| format!("{path}: its emission"))?;
         }
         let bytes = encode(material)?;
         let final_name = if differs(target, &path, &bytes)? {
