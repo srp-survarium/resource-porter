@@ -2867,11 +2867,161 @@ fn particle_materials(c: &ConfigValue, out: &mut BTreeSet<String>) {
     }
 }
 
+/// The (entity type, property) pairs the target's particles hold as data
+/// sources: a table naming its `selected_source`.
+fn particle_source_properties(target: &mut ResourceDb) -> Result<BTreeSet<(String, String)>> {
+    fn collect(c: &ConfigValue, out: &mut BTreeSet<(String, String)>) {
+        if let (Some(kind), Some(ConfigValue::Named(properties))) =
+            (string(c, "particle_entity_type"), c.named("properties"))
+        {
+            for p in properties {
+                if p.value.named("selected_source").is_some() {
+                    out.insert((kind.to_owned(), p.name.clone()));
+                }
+            }
+        }
+        match c {
+            ConfigValue::Named(v) => v.iter().for_each(|e| collect(&e.value, out)),
+            ConfigValue::Indexed(v) => v.iter().for_each(|e| collect(e, out)),
+            _ => (),
+        }
+    }
+    let mut out = BTreeSet::new();
+    let paths: Vec<_> = target
+        .paths_with_prefix("particles/")
+        .filter(|p| p.ends_with(".particle"))
+        .map(str::to_owned)
+        .collect();
+    for path in paths {
+        collect(&cfg(target, &path)?, &mut out);
+    }
+    Ok(out)
+}
+
+/// A constant float source of `value`, as 0.26g writes one (the stock
+/// billboards' MovieStartFrame): one key of a curve of the particle's age.
+fn constant_float_source(value: f32) -> ConfigValue {
+    let named = |pairs: Vec<(&str, ConfigValue)>| {
+        ConfigValue::Named(
+            pairs
+                .into_iter()
+                .map(|(name, value)| NamedValue { name: name.into(), value })
+                .collect(),
+        )
+    };
+    named(vec![
+        ("color", ConfigValue::String("red".into())),
+        ("type", ConfigValue::String("float_curve".into())),
+        (
+            "data",
+            named(vec![(
+                "curve0",
+                named(vec![(
+                    "key0",
+                    named(vec![
+                        ("left_tangent", ConfigValue::Float2([0.0, value])),
+                        ("right_tangent", ConfigValue::Float2([2.0, value])),
+                        ("position", ConfigValue::Float2([1.0, value])),
+                    ]),
+                )]),
+            )]),
+        ),
+    ])
+}
+
+/// An earlier particle's number where 0.26g reads a data source, as a constant
+/// source of that number, inline and in the particle's `data_sources/float`.
+/// 0.10b reads a billboard's MovieStartFrame as a float (0 a random first
+/// frame, n frame n); 0.26g reads it as a curve, and counting a particle's
+/// sources (0x366FC0 -> 0x366970) takes the number for a table: the game faults
+/// at its first particle load (0.1.1e's material hits). Returns how many.
+fn scalar_sources(root: &mut ConfigValue, sources: &BTreeSet<(String, String)>) -> Result<usize> {
+    fn walk(
+        c: &mut ConfigValue,
+        sources: &BTreeSet<(String, String)>,
+        next: &mut usize,
+        made: &mut Vec<(String, ConfigValue)>,
+    ) -> Result<()> {
+        if let Some(kind) = string(c, "particle_entity_type").map(str::to_owned) {
+            if let Some(ConfigValue::Named(properties)) = c.named_mut("properties") {
+                for p in properties.iter_mut() {
+                    let value = match p.value {
+                        ConfigValue::Integer(v) => v as f32,
+                        ConfigValue::Float(v) => v,
+                        _ => continue,
+                    };
+                    if !sources.contains(&(kind.clone(), p.name.clone())) {
+                        continue;
+                    }
+                    let name = format!("float{next}");
+                    *next += 1;
+                    let source = constant_float_source(value);
+                    p.value = ConfigValue::Named(vec![
+                        NamedValue { name: "Input".into(), value: ConfigValue::String("Age".into()) },
+                        NamedValue { name: "source".into(), value: source.clone() },
+                        NamedValue { name: "selected_source".into(), value: ConfigValue::String(name.clone()) },
+                    ]);
+                    made.push((name, source));
+                }
+            }
+        }
+        match c {
+            ConfigValue::Named(v) => {
+                for e in v {
+                    walk(&mut e.value, sources, next, made)?
+                }
+            }
+            ConfigValue::Indexed(v) => {
+                for e in v {
+                    walk(e, sources, next, made)?
+                }
+            }
+            _ => (),
+        }
+        Ok(())
+    }
+    let mut next = match root.named("data_sources").and_then(|d| d.named("float")) {
+        Some(ConfigValue::Named(floats)) => floats
+            .iter()
+            .filter_map(|f| f.name.strip_prefix("float")?.parse::<usize>().ok())
+            .max()
+            .map_or(0, |n| n + 1),
+        _ => 0,
+    };
+    let mut made = Vec::new();
+    walk(root, sources, &mut next, &mut made)?;
+    if made.is_empty() {
+        return Ok(0);
+    }
+    let count = made.len();
+    if root.named("data_sources").is_none() {
+        root.set_path("data_sources", ConfigValue::Named(Vec::new()))?;
+    }
+    let data_sources = root.named_mut("data_sources").context("particle data_sources")?;
+    if data_sources.named("float").is_none() {
+        data_sources.set_path("float", ConfigValue::Named(Vec::new()))?;
+    }
+    let Some(ConfigValue::Named(floats)) = data_sources.named_mut("float") else {
+        bail!("particle data_sources/float is not a table");
+    };
+    for (name, source) in made {
+        floats.push(NamedValue {
+            name,
+            value: ConfigValue::Named(vec![
+                NamedValue { name: "Input".into(), value: ConfigValue::String("Age".into()) },
+                NamedValue { name: "source".into(), value: source },
+            ]),
+        });
+    }
+    Ok(count)
+}
+
 /// Effects of an earlier build (particles with the materials and textures they
 /// draw with) as a bundle of 0.26g resources under `ported/<build>`, each file
 /// converted as a map port converts the same file of its dependency closure:
 /// a particle with the emitter and action properties 0.26g's loader asks for
-/// ([`adapt_particle`]); a material through a template (`MaterialCatalog::convert`):
+/// ([`adapt_particle`]) and a constant source where the donor has a number and
+/// 0.26g reads a source ([`scalar_sources`]); a material through a template (`MaterialCatalog::convert`):
 /// the target's material of its path, the donor's own as the target build saved
 /// it, else the catalogue's; the donor's values, the donor's visibility kept, an
 /// early one's matte colour gloss and template-only stages as a map port does;
@@ -2891,6 +3041,7 @@ pub fn port_effects(
     let mut donor = ResourceDb::open(donor_path)?;
     let mut target = ResourceDb::open(target_path)?;
     let defaults = particle_defaults(&mut target)?;
+    let source_properties = particle_source_properties(&mut target)?;
     let catalog = crate::material_conversion::MaterialCatalog::load(&mut target)?;
 
     let mut paths = BTreeSet::new();
@@ -2975,6 +3126,11 @@ pub fn port_effects(
         } else if path.ends_with(".particle") {
             let mut c = BinaryConfig::parse(&donor.read(path)?)?;
             adapt_particle(&mut c.root, &defaults)?;
+            let made = scalar_sources(&mut c.root, &source_properties)
+                .with_context(|| format!("the data sources of {path}"))?;
+            if made > 0 {
+                origin = format!("{origin}, {made} number(s) as constant sources");
+            }
             rewrite_inner(&mut c.root, &substitutions, true, None);
             bytes = c.to_bytes()?;
         } else if path.ends_with(".dds") {
