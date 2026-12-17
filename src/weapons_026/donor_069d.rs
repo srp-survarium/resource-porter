@@ -144,6 +144,11 @@ pub struct Gun069 {
     /// it stands for ([`repaint`]).
     #[serde(default)]
     pub plain: Option<repaint::Plain>,
+    /// Modules the gun takes beyond 0.69d0's `module_to_item_links` of it ([`Gun069::linked`]):
+    /// the owner's, where two 0.69d0 items are one gun of ours (the PPSh takes the drum magazine
+    /// 0.69d0 links to its PPSh "Drum" alone).
+    #[serde(default)]
+    pub links: Vec<String>,
 }
 
 /// Which of a gun's bodies is composed.
@@ -2383,6 +2388,17 @@ pub fn remodel_069d(
 }
 
 impl Gun069 {
+    /// What the gun takes: 0.69d0's links of `item` ([`catalog::Catalog::linked`]), then the sidecar's own.
+    pub fn linked<'a>(&'a self, catalog: &'a catalog::Catalog, item: &str) -> Vec<&'a str> {
+        let mut out = catalog.linked(item);
+        for module in &self.links {
+            if !out.contains(&module.as_str()) {
+                out.push(module);
+            }
+        }
+        out
+    }
+
     fn is_fixed(&self, module: &str) -> bool {
         self.fixed.iter().any(|(m, _)| m == module)
     }

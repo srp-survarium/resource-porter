@@ -1552,7 +1552,7 @@ pub fn port_modules(
         // A part the live gun has built in has no item on it, in any paint.
         let offered = |m: &ModuleDef| ids.contains_key(&m.id) && !laid.iter().any(|l| l.module == m.id && l.on_mesh());
         let mut fits_like = item.clone();
-        let mut plan = plan::plan(&catalog, item, &own, &catalog.linked(item), gun.replaceable_suppressor.as_deref(), &offered)?;
+        let mut plan = plan::plan(&catalog, item, &own, &gun.linked(&catalog, item), gun.replaceable_suppressor.as_deref(), &offered)?;
         if let Some(base) = &catalog.gun(item)?.base {
             // A skin whose own links add no fit and no carrier takes its base item's fits as
             // they are (the table's `fits_of`).
