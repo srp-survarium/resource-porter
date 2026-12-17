@@ -2867,6 +2867,59 @@ fn particle_materials(c: &ConfigValue, out: &mut BTreeSet<String>) {
     }
 }
 
+/// The materials the target's particles draw with, by their render stages'
+/// effects: what 0.26g's particle renderer has every technique of (a stage
+/// effect no stock particle uses can lack the particle path: the lighting
+/// stage of a forward_lighting material has no technique 2, which
+/// stage_lights 0x193360 asks of a lit particle, and the game faults in
+/// res_effect::apply_pass 0x3D7230).
+fn particle_material_kinds(
+    target: &mut ResourceDb,
+) -> Result<BTreeMap<BTreeMap<String, String>, BTreeSet<String>>> {
+    let paths: Vec<_> = target
+        .paths_with_prefix("particles/")
+        .filter(|p| p.ends_with(".particle"))
+        .map(str::to_owned)
+        .collect();
+    let mut names = BTreeSet::new();
+    for path in paths {
+        particle_materials(&cfg(target, &path)?, &mut names);
+    }
+    let mut kinds: BTreeMap<_, BTreeSet<String>> = BTreeMap::new();
+    for name in names {
+        let path = format!("material_instances/{name}.material");
+        if !target.is_file(&path) {
+            continue;
+        }
+        let effects = crate::material_conversion::effect_signature(&cfg(target, &path)?);
+        if !effects.is_empty() {
+            kinds.entry(effects).or_default().insert(path);
+        }
+    }
+    Ok(kinds)
+}
+
+/// The render stages' effects a donor particle material takes in 0.26g:
+/// 0.10b splits the lit particle 0.26g draws in one lighting stage
+/// (`particle_lighting`) into distortion, lighting and forward stages (the
+/// 0.1.1e smoke and dust: its forward and distortion stages draw nothing,
+/// emissive multiplier 0 and distortion scale 0); any other the same.
+fn particle_counterpart(donor: &BTreeMap<String, String>) -> BTreeMap<String, String> {
+    let split: BTreeMap<String, String> = [
+        ("distortion", "distortion_default"),
+        ("forward", "forward_default"),
+        ("lighting", "lighting_default"),
+    ]
+    .into_iter()
+    .map(|(k, v)| (k.to_owned(), v.to_owned()))
+    .collect();
+    if *donor == split {
+        BTreeMap::from([("lighting".to_owned(), "particle_lighting".to_owned())])
+    } else {
+        donor.clone()
+    }
+}
+
 /// The (entity type, property) pairs the target's particles hold as data
 /// sources: a table naming its `selected_source`.
 fn particle_source_properties(target: &mut ResourceDb) -> Result<BTreeSet<(String, String)>> {
@@ -3021,10 +3074,12 @@ fn scalar_sources(root: &mut ConfigValue, sources: &BTreeSet<(String, String)>) 
 /// converted as a map port converts the same file of its dependency closure:
 /// a particle with the emitter and action properties 0.26g's loader asks for
 /// ([`adapt_particle`]) and a constant source where the donor has a number and
-/// 0.26g reads a source ([`scalar_sources`]); a material through a template (`MaterialCatalog::convert`):
-/// the target's material of its path, the donor's own as the target build saved
-/// it, else the catalogue's; the donor's values, the donor's visibility kept, an
-/// early one's matte colour gloss and template-only stages as a map port does;
+/// 0.26g reads a source ([`scalar_sources`]); a material through a template
+/// (`MaterialCatalog::convert`) of the kind the target's particles draw with
+/// ([`particle_material_kinds`], [`particle_counterpart`]): the target's
+/// material of its path when it is of that kind, else the closest one; the
+/// donor's values, the donor's visibility kept, an early one's matte colour
+/// gloss and template-only stages as a map port does;
 /// a texture BC2 as BC3 with its options, an early one in the native DDS
 /// container. Every reference among them is renamed to its new path. The
 /// engine's own textures (`editor/`, `engine/`) and a texture the target has
@@ -3042,6 +3097,7 @@ pub fn port_effects(
     let mut target = ResourceDb::open(target_path)?;
     let defaults = particle_defaults(&mut target)?;
     let source_properties = particle_source_properties(&mut target)?;
+    let particle_kinds = particle_material_kinds(&mut target)?;
     let catalog = crate::material_conversion::MaterialCatalog::load(&mut target)?;
 
     let mut paths = BTreeSet::new();
@@ -3059,22 +3115,39 @@ pub fn port_effects(
         let path = format!("material_instances/{name}.material");
         let bytes = donor.read(&path).with_context(|| format!("the material {name}"))?;
         let donor_root = BinaryConfig::parse(&bytes)?.root;
-        // The target's material of the same path is the template: these are the
-        // donor's own materials as the target build saved them (an effect name of
-        // the donor's, forward_fire_fresnel, no longer exists). Others take the
-        // catalogue's.
-        let template = target.is_file(&path).then_some(path.as_str());
+        // The template is a material the target's particles draw with, of the
+        // stages' effects the donor's takes in 0.26g: the target's material of
+        // the same path when it is one (the donor's own material as the target
+        // build saved it), else the closest of them. A donor material no stock
+        // particle's kind answers is refused.
+        let wanted = particle_counterpart(&crate::material_conversion::effect_signature(&donor_root));
+        let allowed = particle_kinds.get(&wanted).with_context(|| {
+            format!("{path}: no particle of the target draws with the stages {wanted:?}")
+        })?;
+        let same_kind = target.is_file(&path)
+            && crate::material_conversion::effect_signature(&cfg(&mut target, &path)?) == wanted;
+        let template = if same_kind {
+            path.clone()
+        } else {
+            catalog.closest_among(&path, &bytes, allowed)?
+        };
         let result = catalog
-            .convert(&path, &bytes, template, &donor, &target)
+            .convert(&path, &bytes, Some(&template), &donor, &target)
             .with_context(|| format!("converting {path}"))?;
         let mut root = BinaryConfig::parse(&result.bytes)?.root;
-        preserve_material_visibility(&donor_root, &mut root)
+        // The donor's stages the counterpart has no stage for draw nothing
+        // (particle_counterpart): their visibility goes with them.
+        let mut donor_kept = donor_root.clone();
+        let kept = material_stages(&root);
+        if let Some(ConfigValue::Named(stages)) = donor_kept.named_mut("material") {
+            let dropped: BTreeSet<String> =
+                material_stages(&donor_root).difference(&kept).cloned().collect();
+            stages.retain(|f| !dropped.contains(&f.name));
+        }
+        preserve_material_visibility(&donor_kept, &mut root)
             .with_context(|| format!("original visibility of {path}"))?;
         // What the template binds the target loads as it does for its own material.
-        let template_textures = match template {
-            Some(t) => crate::material_finish::material_textures(&cfg(&mut target, t)?),
-            None => BTreeSet::new(),
-        };
+        let template_textures = crate::material_finish::material_textures(&cfg(&mut target, &template)?);
         for texture in crate::material_finish::material_textures(&root) {
             let name = crate::material_conversion::canonical_texture_reference(&texture)?;
             let dds = format!("textures/{name}.dds");

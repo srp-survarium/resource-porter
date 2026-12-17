@@ -164,6 +164,20 @@ impl MaterialCatalog {
         Ok(())
     }
 
+    /// Of the target materials `allowed`, the one whose switches the donor
+    /// material's are closest to (the same order as an automatic template).
+    pub fn closest_among(&self, path: &str, donor_bytes: &[u8], allowed: &BTreeSet<String>) -> Result<String> {
+        let donor_config = BinaryConfig::parse(donor_bytes)
+            .with_context(|| format!("parsing donor material {path}"))?;
+        let donor_features = feature_signature(&donor_config.root);
+        self.materials
+            .iter()
+            .filter(|candidate| allowed.contains(&candidate.path))
+            .min_by_key(|candidate| compatibility_score(path, &donor_features, &candidate.path, &candidate.features))
+            .map(|candidate| candidate.path.clone())
+            .with_context(|| format!("no template for {path} among {} allowed materials", allowed.len()))
+    }
+
     pub fn convert(
         &self,
         path: &str,
@@ -807,7 +821,7 @@ fn material_stages(root: &ConfigValue) -> Option<&[crate::NamedValue]> {
     Some(stages)
 }
 
-fn effect_signature(root: &ConfigValue) -> BTreeMap<String, String> {
+pub(crate) fn effect_signature(root: &ConfigValue) -> BTreeMap<String, String> {
     let mut result = BTreeMap::new();
     let Some(stages) = material_stages(root) else {
         return result;
