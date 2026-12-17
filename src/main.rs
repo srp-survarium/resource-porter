@@ -744,6 +744,23 @@ enum Command {
         #[arg(long)]
         project_source: Option<PathBuf>,
     },
+    /// An earlier build's effects (particles with their materials and textures)
+    /// as 0.26g resources under ported/<build>, a bundle for `pack from-bundle`.
+    PortEffects {
+        #[arg(long)]
+        donor_db: PathBuf,
+        /// The stock 0.26g resources.db: the templates and particle defaults.
+        #[arg(long)]
+        target_db: PathBuf,
+        /// The donor build, as a map manifest names it (0.11e, 0.21d, ...).
+        #[arg(long)]
+        source_build: String,
+        /// A donor particle path (repeatable).
+        #[arg(long = "particle", required = true)]
+        particles: Vec<String>,
+        #[arg(long)]
+        output: PathBuf,
+    },
     /// Give native 0.26g School an overcast environment and map-wide volume fog.
     BuildSurvarium026Fog {
         #[arg(long)]
@@ -2295,6 +2312,21 @@ fn main() -> Result<()> {
                 },
             )?;
             println!("pack={}", output.display());
+        }
+        Command::PortEffects {
+            donor_db,
+            target_db,
+            source_build,
+            particles,
+            output,
+        } => {
+            let source = serde_json::from_value(serde_json::Value::String(source_build.clone()))
+                .with_context(|| format!("unknown source build {source_build}"))?;
+            vostok_resource_porter::survarium_026::port_effects(
+                &donor_db, &target_db, source, &particles, &output,
+            )?;
+            println!("particles={}", particles.len());
+            println!("bundle={}", output.display());
         }
         Command::BuildSurvarium026Fog { target_db, output } => {
             vostok_resource_porter::survarium_026::build_native_fog(&target_db, &output)?;
