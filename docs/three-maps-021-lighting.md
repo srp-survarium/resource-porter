@@ -80,6 +80,7 @@ grading texture, which the map's pack carries.
 | School v0.69 (0.69d `level_02` day, EV 11.5 to 14; key @21) | 33002 | 0.018414 | 0.104167 | 1.107 |
 | Vostok Radar Station v0.69 (0.69d `level_03` day, EV 10 to 12; key @23) | 33003 | 0.026042 | 0.104167 | 0.3102 |
 | Cologne v0.69 (0.69d `level_08` day, EV 5 to 11; @20, key @22) | 33008 | 0.001628 | 0.104167 | 0.3346 |
+| The shooting range v0.69 (0.69d `shooting_range/test`, EV 4 to 12.8; @29) | 33021 | 0.000234 | 0.104167 | 0.5985 |
 
 The curve is `1 - 2^(-X)`: sm_4_0's `exp` is `2^x` and its `log` is `log2` (the native block
 has no `log2(e)` before them), and a key is for that base. Up to @14 the map builder took the
@@ -135,7 +136,8 @@ Cologne v0.69 0.8589; Rudnya, Vostok and the lobby room 1 (no change to the prog
 A row's `vignette_intensity` (none when absent) is 0.69d's environment value; its branch scales the
 light before the curve by `1 / (1 + (k (u - 0.5))^2 + (k (v - 0.5))^2)^2`, k ten times it, as 0.69d's
 `tone_mapping.ps` does (@18, @19). School v0.69 0.11, Vostok v0.69 and Cologne v0.69 (@20) 0.12;
-Rudnya v0.69 none (it stays as it draws, the owner's ruling) and the lobby room none.
+Rudnya v0.69 none (it stays as it draws, the owner's ruling) and the lobby room none; the shooting
+range 0.15 (@29).
 
 Unlike the 0.21 curve and the key profiles, an exposure profile is also drawn by the tone
 program of post-process quality 0 and 1 (six paths, one program: the same tone block
@@ -383,3 +385,8 @@ the loop sends 0.98 x it: 102 of the fraction's 1024ths, so most tiered probes w
 another shape, power or gradient (in the game the detail edge 9 -> 25 -> 50 and rooms washed out
 with rounded patches; skhid `check_probe_tiers_026g.py` runs the loop in Unicorn). The other 24
 blobs stay byte for byte (`probes.sh build`); the converter's radius is @25's.
+
+@29 adds the shooting range's exposure profile (marker 33021: 33000 plus its level's number in 0.26g, 21;
+0.69d's project has no number). Its floor, ceiling and key are the map builder's "tone:" note's, its
+vignette and adaptation times its 0.69d environment's, its sky 1.0 as the "sky:" note has it. Against
+@28 the programs that carry the profiles change and no other.
