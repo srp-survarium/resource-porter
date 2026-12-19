@@ -3434,12 +3434,28 @@ pub struct SceneReport {
 /// and ssao_intensity (4; School 3) as ao_radius and ao_saturation =
 /// intensity / 4 (1: an integer where the template has one, which
 /// build-content's type check keeps one; School 0.75).
+///
+/// An environment without a field takes 0.69d's default for it
+/// (`SSAO_INTENSITY`, `SSAO_RADIUS`), as 0.69d itself does.
 fn ao_fields(donor_environment: &ConfigValue) -> Result<(f32, f32)> {
-    let intensity = real(donor_environment, "ssao_intensity").context("the donor environment's ssao_intensity")?;
-    let radius = real(donor_environment, "ssao_radius").context("the donor environment's ssao_radius")?;
+    let field = |name: &str, default: f32| match donor_environment.named(name) {
+        None => Ok(default),
+        Some(_) => real(donor_environment, name).with_context(|| format!("the donor environment's {name} is not a number")),
+    };
+    let intensity = field("ssao_intensity", SSAO_INTENSITY)?;
+    let radius = field("ssao_radius", SSAO_RADIUS)?;
     ensure!(intensity > 0.0 && radius > 0.0, "the donor's ssao_intensity {intensity} and ssao_radius {radius}");
     Ok((intensity / 4.0, radius))
 }
+
+/// What 0.69d draws for an environment without `ssao_intensity` or
+/// `ssao_radius` (0.69d's shooting range has neither): each frame's settings
+/// start from the engine's defaults (its constructor, 0x20017bd50: 4.0 at
+/// 0x20017c24a, 0.5 at 0x20017c254), and a property the environment did not
+/// have is not laid over them (0x20017c520: its flag byte, which the loader
+/// sets only for a key it found, 0x2002249c7 and 0x200224a19).
+const SSAO_INTENSITY: f32 = 4.0;
+const SSAO_RADIUS: f32 = 0.5;
 
 /// A number in the template's encoding of the field: an integer stays an
 /// integer (skhid-srp's build-content keeps every key at its type), so a
@@ -6979,6 +6995,21 @@ fn rewrite_scene(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn an_environment_without_occlusion_fields_takes_069ds_defaults() {
+        // the shooting range: neither field
+        assert_eq!(ao_fields(&named(vec![])).unwrap(), (1.0, 0.5));
+        // Rudnya, Vostok and Cologne; School
+        let both = |intensity, radius| named(vec![("ssao_intensity", ConfigValue::Integer(intensity)), ("ssao_radius", ConfigValue::Integer(radius))]);
+        assert_eq!(ao_fields(&both(4, 1)).unwrap(), (1.0, 1.0));
+        assert_eq!(ao_fields(&both(3, 2)).unwrap(), (0.75, 2.0));
+        // one field alone: the other's default
+        assert_eq!(ao_fields(&named(vec![("ssao_radius", ConfigValue::Float(2.0))])).unwrap(), (1.0, 2.0));
+        // a field that is there and no number still stops the build
+        let error = ao_fields(&named(vec![("ssao_radius", ConfigValue::String("1".into()))])).unwrap_err().to_string();
+        assert!(error.contains("ssao_radius is not a number"), "{error}");
+    }
 
     #[test]
     fn a_face_data_counts_its_faces_by_shading_group() {

@@ -845,7 +845,10 @@ filters cancel) in 0.26g's pass on every map whose `ao_radius` is 0 or more, rea
 the radius in metres and `ao_saturation` x 4 as the exponent. Every 0.69d map's environment takes
 0.69d's own: `ao_radius` its `ssao_radius` (1 m; School 2), `ao_saturation` its `ssao_intensity` / 4
 (1, an integer where the template has one; School 0.75) (`later.rs` `ao_fields`; the build's note gives
-the template's and the donor's). These fields need patch 240: 0.26g's own programs would read School's
+the template's and the donor's). An environment without the fields (0.69d's shooting range) is drawn by
+0.69d with its engine's defaults, `ssao_intensity` 4 and `ssao_radius` 0.5 (the retail exe: the frame's
+settings as constructed at 0x20017bd50, over which a property is laid only if the environment had it):
+`ao_saturation` 1, `ao_radius` 0.5. These fields need patch 240: 0.26g's own programs would read School's
 radius 2 as twice stock's widest screen kernel. (Until patch 240, #127's first version wrote
 `ao_saturation` 1, `ao_radius` 0.5, the weakest darkening 0.26g's program draws near 0.69d's; over eight
 synthetic views 0.69d leaves 0.991 and 0.984 of the ambient light, School's template 0.918.)
