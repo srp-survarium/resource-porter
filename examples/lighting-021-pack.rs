@@ -1,7 +1,8 @@
 //! Shared original atmosphere, lighting and tone arithmetic, using the existing
 //! fingerprinted shader adapters. No geometry, objects or local light edits.
-//! lighting-021-pack MANIFEST DONOR_DB STOCK_DB OUT [LIVE_PATCH ...]
-use std::{collections::BTreeSet, fs, path::PathBuf};
+//! lighting-021-pack [--record-shader-inputs FILE | --compiled-shaders DIR] MANIFEST DONOR_DB STOCK_DB OUT [LIVE_PATCH ...]
+mod shader_inputs;
+use std::{collections::BTreeSet, fs};
 
 use anyhow::{Context, Result, ensure};
 use serde::Deserialize;
@@ -87,7 +88,7 @@ struct Profile {
 }
 
 fn main() -> Result<()> {
-    let args: Vec<PathBuf> = std::env::args_os().skip(1).map(PathBuf::from).collect();
+    let (mut inputs, args) = shader_inputs::Inputs::args()?;
     ensure!(
         args.len() >= 4,
         "MANIFEST DONOR_DB STOCK_DB OUT [LIVE_PATCH ...]"
@@ -176,17 +177,17 @@ fn main() -> Result<()> {
             shaders::ExposureProfile { marker: p.marker, floor: p.floor, ceiling: p.ceiling, key: p.key, vignette: 10.0 * p.vignette_intensity }
         })
         .collect();
-    let native_fog = native.read(shaders::PATH)?;
-    let fog = shaders::build(&donor.read(shaders::PATH)?, &native_fog, &profiles)?;
+    let native_fog = inputs.read(&mut native, shaders::PATH)?;
+    let fog = shaders::build(&inputs.read(&mut donor, shaders::PATH)?, &native_fog, &profiles)?;
     let mut converted = vec![(shaders::PATH.to_owned(), native_fog, fog)];
-    let source_tone = donor.read(shaders::TONEMAP_SOURCE)?;
+    let source_tone = inputs.read(&mut donor, shaders::TONEMAP_SOURCE)?;
     let paths: Vec<String> = native
         .paths_with_prefix(shaders::TONEMAP_PREFIX)
         .map(str::to_owned)
         .collect();
     let tone_start = converted.len();
     for path in paths {
-        let before = native.read(&path)?;
+        let before = inputs.read(&mut native, &path)?;
         if let Some(after) = shaders::build_tonemap_profiles(&source_tone, &before, &markers, &keys, &exposures)? {
             converted.push((path, before, after));
         }
@@ -215,7 +216,7 @@ fn main() -> Result<()> {
                 .map(str::to_owned)
                 .collect();
             ensure!(paths.len() == 1, "unexpected variant count for {prefix}");
-            let before = native.read(&paths[0])?;
+            let before = inputs.read(&mut native, &paths[0])?;
             let after = build(&before, &exposures).with_context(|| paths[0].clone())?;
             converted.push((paths[0].clone(), before, after));
         }
@@ -234,7 +235,7 @@ fn main() -> Result<()> {
                 }
             })
             .collect();
-        let before = native.read(shaders::EYE_ADAPTATION_PATH)?;
+        let before = inputs.read(&mut native, shaders::EYE_ADAPTATION_PATH)?;
         let after = shaders::build_eye_adaptation(&before, &adaptation).context(shaders::EYE_ADAPTATION_PATH)?;
         converted.push((shaders::EYE_ADAPTATION_PATH.to_owned(), before, after));
     }
@@ -246,12 +247,12 @@ fn main() -> Result<()> {
         println!("0.69d ambient light facing on markers {facing_markers:?}");
         for (variant, _, _) in shaders::DOT_NORMAL_VARIANTS {
             let path = format!("{}{variant}", shaders::AMBIENT_LIGHT_PREFIX);
-            let before = native.read(&path)?;
+            let before = inputs.read(&mut native, &path)?;
             let after = shaders::build_ambient_wrap(&before, variant, &facing_markers).with_context(|| path.clone())?;
             converted.push((path, before, after));
         }
     }
-    let sky = native.read(shaders::SKY_PATH)?;
+    let sky = inputs.read(&mut native, shaders::SKY_PATH)?;
     let sky_scales: Vec<shaders::SkyScale> = manifest
         .exposure_profiles
         .iter()
@@ -261,27 +262,27 @@ fn main() -> Result<()> {
         shaders::SKY_PATH.into(),
         sky.clone(),
         shaders::scale_sky(
-            &shaders::build_sky(&donor.read(shaders::SKY_PATH)?, &sky, &markers)?,
+            &shaders::build_sky(&inputs.read(&mut donor, shaders::SKY_PATH)?, &sky, &markers)?,
             &sky_scales,
         )?,
     ));
-    let before = native.read(shaders::SCATTERING_PATH)?;
+    let before = inputs.read(&mut native, shaders::SCATTERING_PATH)?;
     let after = shaders::build_scattering(
-        &donor.read(shaders::SCATTERING_PATH)?,
+        &inputs.read(&mut donor, shaders::SCATTERING_PATH)?,
         &before,
         &sky,
         &scattering,
     )?;
     converted.push((shaders::SCATTERING_PATH.into(), before, after));
-    let before = native.read(shaders::AO_PATH)?;
+    let before = inputs.read(&mut native, shaders::AO_PATH)?;
     let after =
-        shaders::build_ambient_occlusion(&donor.read(shaders::AO_SOURCE)?, &before, &markers)?;
+        shaders::build_ambient_occlusion(&inputs.read(&mut donor, shaders::AO_SOURCE)?, &before, &markers)?;
     converted.push((shaders::AO_PATH.into(), before, after));
     for quality in 0..4 {
         let path = shaders::god_rays_path(quality);
-        let before = native.read(&path)?;
+        let before = inputs.read(&mut native, &path)?;
         let after =
-            shaders::build_god_rays_falloff(&donor.read(&path)?, &before, quality, &markers)?;
+            shaders::build_god_rays_falloff(&inputs.read(&mut donor, &path)?, &before, quality, &markers)?;
         converted.push((path, before, after));
     }
     let paths: Vec<String> = native
@@ -299,18 +300,18 @@ fn main() -> Result<()> {
             "cloud key changed"
         );
         let lit = variant.as_bytes()[31] == b'1';
-        let before = native.read(&path)?;
+        let before = inputs.read(&mut native, &path)?;
         let after = shaders::build_cloud(
-            &donor.read(&shaders::cloud_source_path(lit))?,
+            &inputs.read(&mut donor, &shaders::cloud_source_path(lit))?,
             &before,
             &markers,
             lit,
         )?;
         converted.push((path, before, after));
     }
-    let source = donor.read(shaders::COMPOSITION_SOURCE)?;
-    let sun = donor.read(shaders::SUN_COMPOSITION_SOURCE)?;
-    let template = native.read(shaders::COMPOSITION_TEMPLATE)?;
+    let source = inputs.read(&mut donor, shaders::COMPOSITION_SOURCE)?;
+    let sun = inputs.read(&mut donor, shaders::SUN_COMPOSITION_SOURCE)?;
+    let template = inputs.read(&mut native, shaders::COMPOSITION_TEMPLATE)?;
     let paths: Vec<String> = native
         .paths_with_prefix(shaders::COMPOSITION_PREFIX)
         .filter(|p| native.is_file(p))
@@ -319,7 +320,7 @@ fn main() -> Result<()> {
     ensure!(paths.len() == 64, "unexpected composition variant count");
     let start = converted.len();
     for path in paths {
-        let before = native.read(&path)?;
+        let before = inputs.read(&mut native, &path)?;
         if let Some(after) =
             shaders::build_composition(&source, &sun, &before, &template, &rain_markers, &markers)?
         {
@@ -362,8 +363,8 @@ fn main() -> Result<()> {
             shaders::build_water,
         ),
     ] {
-        let source = donor.read(source_path)?;
-        let template = native.read(template_path)?;
+        let source = inputs.read(&mut donor, source_path)?;
+        let template = inputs.read(&mut native, template_path)?;
         let paths: Vec<String> = native
             .paths_with_prefix(prefix)
             .filter(|p| native.is_file(p))
@@ -375,7 +376,7 @@ fn main() -> Result<()> {
         );
         let start = converted.len();
         for path in paths {
-            let before = native.read(&path)?;
+            let before = inputs.read(&mut native, &path)?;
             if let Some(after) = build(&source, &before, &template, &profiles)? {
                 converted.push((path, before, after));
             }
@@ -389,10 +390,10 @@ fn main() -> Result<()> {
             // computes, in whatever registers; the 24 above keep their bytes.
             use shaders::forward_glass::VertexFog;
             let pinned = [
-                native.read(VertexFog::NATIVE[0])?,
-                native.read(VertexFog::NATIVE[1])?,
+                inputs.read(&mut native, VertexFog::NATIVE[0])?,
+                inputs.read(&mut native, VertexFog::NATIVE[1])?,
             ];
-            let mut fog = VertexFog::new(&donor.read(VertexFog::ORIGINAL)?, [&pinned[0], &pinned[1]])?;
+            let mut fog = VertexFog::new(&inputs.read(&mut donor, VertexFog::ORIGINAL)?, [&pinned[0], &pinned[1]])?;
             let done: std::collections::BTreeSet<String> =
                 converted[start..].iter().map(|(path, _, _)| path.clone()).collect();
             let paths: Vec<String> = native
@@ -409,7 +410,7 @@ fn main() -> Result<()> {
             }
             let more = converted.len();
             for path in paths {
-                let before = native.read(&path)?;
+                let before = inputs.read(&mut native, &path)?;
                 if let Some(after) = fog.build(&before, &profiles)? {
                     converted.push((path, before, after));
                 }
@@ -424,8 +425,8 @@ fn main() -> Result<()> {
     let pairs = shaders::local_light_pairs()?;
     ensure!(pairs.len() == 32, "unexpected local-light variant count");
     for (source_path, path) in pairs {
-        let before = native.read(path)?;
-        let after = shaders::build_local_light(path, &donor.read(source_path)?, &before, &markers)?;
+        let before = inputs.read(&mut native, path)?;
+        let after = shaders::build_local_light(path, &inputs.read(&mut donor, source_path)?, &before, &markers)?;
         converted.push((path.into(), before, after));
     }
     let mut operations = Vec::new();
