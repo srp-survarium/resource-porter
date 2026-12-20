@@ -390,3 +390,30 @@ blobs stay byte for byte (`probes.sh build`); the converter's radius is @25's.
 0.69d's project has no number). Its floor, ceiling and key are the map builder's "tone:" note's, its
 vignette and adaptation times its 0.69d environment's, its sky 1.0 as the "sky:" note has it. Against
 @28 the programs that carry the profiles change and no other.
+
+## Rebuilding the inputs of the 0.26g adapters from HLSL
+
+Both `lighting-021-pack` and `forward-fog-021-pack` accept two optional
+first arguments. Use a new output directory on each run.
+
+1. Pass `--record-shader-inputs FILE` before the normal arguments. This runs
+   the retail build and creates a TSV with one row per shader read by the
+   adapters. The columns are the SHA-256 of the DXBC (after the include
+   records) and the resource path. Keep a separate TSV for each generator.
+2. Run `lighting_inputs.py` from skhid-srp's `srp-026g/shaders/` under its
+   development shell with the native database, donor database, a new
+   directory and both TSVs. It compiles the corresponding native and donor
+   programs from the recovered sources.
+3. Replace the first two arguments of both generator calls with
+   `--compiled-shaders DIR`, pointing at that directory. Each adapter now
+   receives the source build from `DIR/<sha256>.dxbc` wrapped in the
+   resource's own include records. Missing or different programs stop the
+   build. This also covers aliases with the same code and different records.
+4. Compare the two output trees with `diff -r` for each pack, including
+   the manifest and provenance files. Keep the same archive stack in both
+   runs. A match establishes the source baseline for the adapters.
+
+The archive and profile checks remain in force. The stock probe headers
+used for the separate embedded tier programs still come from the archive.
+This mode preserves the join logic and its instruction fingerprints.
+Changing a shader's arithmetic needs a deliberate change to that contract.

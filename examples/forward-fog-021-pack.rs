@@ -1,5 +1,6 @@
 //! Scoped original forward fog, built from pinned retail programs.
-//! forward-fog-021-pack PROFILES DONOR_DB STOCK_DB PATCHES_TSV PATCH_CACHE NEW_OUTPUT
+//! forward-fog-021-pack [--record-shader-inputs FILE | --compiled-shaders DIR] PROFILES DONOR_DB STOCK_DB PATCHES_TSV PATCH_CACHE NEW_OUTPUT
+mod shader_inputs;
 use anyhow::{Context, Result, ensure};
 use serde::Deserialize;
 use std::{
@@ -37,7 +38,7 @@ struct NativeLayer {
 }
 
 fn main() -> Result<()> {
-    let args: Vec<PathBuf> = std::env::args_os().skip(1).map(PathBuf::from).collect();
+    let (mut inputs, args) = shader_inputs::Inputs::args()?;
     ensure!(
         args.len() == 6,
         "PROFILES DONOR_DB STOCK_DB PATCHES_TSV PATCH_CACHE NEW_OUTPUT"
@@ -121,8 +122,8 @@ fn main() -> Result<()> {
     let mut adapted = BTreeSet::new();
     for kind in [Kind::Base, Kind::Probe, Kind::Direct] {
         let (source_path, native_path) = kind.paths();
-        let source = donor.read(source_path)?;
-        let template = layers[0].db.read(native_path)?;
+        let source = inputs.read(&mut donor, source_path)?;
+        let template = inputs.read(&mut layers[0].db, native_path)?;
         ensure!(
             forward_glass::build(kind, &source, &template, &template, &profiles)?.is_some(),
             "the observed forward program must be adapted"
@@ -145,7 +146,7 @@ fn main() -> Result<()> {
         }
         let mut count = 0;
         for (path, layer_index) in paths {
-            let before = layers[layer_index].db.read(&path)?;
+            let before = inputs.read(&mut layers[layer_index].db, &path)?;
             let Some(after) = forward_glass::build(kind, &source, &template, &before, &profiles)?
             else {
                 continue;
@@ -172,12 +173,12 @@ fn main() -> Result<()> {
     }
     // Every other forward program that computes the native fog, in whatever
     // order and registers.
-    let native = Fog::NATIVE.map(|path| layers[0].db.read(path));
+    let native = Fog::NATIVE.map(|path| inputs.read(&mut layers[0].db, path));
     let [first, second, third] = &native;
     let (Ok(first), Ok(second), Ok(third)) = (first, second, third) else {
         anyhow::bail!("a pinned native forward program is missing");
     };
-    let mut fog = Fog::new(&donor.read(Fog::ORIGINAL)?, [first, second, third])?;
+    let mut fog = Fog::new(&inputs.read(&mut donor, Fog::ORIGINAL)?, [first, second, third])?;
     for (path, pinned) in Fog::NATIVE.iter().zip([first, second, third]) {
         ensure!(
             adapted.contains(*path) || fog.build(pinned, &profiles)?.is_some(),
@@ -201,7 +202,7 @@ fn main() -> Result<()> {
             if adapted.contains(&path) {
                 continue;
             }
-            let before = layers[layer_index].db.read(&path)?;
+            let before = inputs.read(&mut layers[layer_index].db, &path)?;
             let Some(after) = fog.build(&before, &profiles)? else {
                 native.push(path);
                 continue;
