@@ -2849,6 +2849,399 @@ fn drop_template_only_stages(converted: &mut Vec<u8>, source: &[u8]) -> Result<V
     Ok(dropped)
 }
 
+/// The `Material` names of a particle's emitters.
+fn particle_materials(c: &ConfigValue, out: &mut BTreeSet<String>) {
+    match c {
+        ConfigValue::Named(fields) => {
+            for f in fields {
+                match &f.value {
+                    ConfigValue::String(s) if f.name == "Material" && !s.is_empty() => {
+                        out.insert(s.replace('\\', "/"));
+                    }
+                    value => particle_materials(value, out),
+                }
+            }
+        }
+        ConfigValue::Indexed(values) => values.iter().for_each(|v| particle_materials(v, out)),
+        _ => (),
+    }
+}
+
+/// The materials the target's particles draw with, by their render stages'
+/// effects: what 0.26g's particle renderer has every technique of (a stage
+/// effect no stock particle uses can lack the particle path: the lighting
+/// stage of a forward_lighting material has no technique 2, which
+/// stage_lights 0x193360 asks of a lit particle, and the game faults in
+/// res_effect::apply_pass 0x3D7230).
+fn particle_material_kinds(
+    target: &mut ResourceDb,
+) -> Result<BTreeMap<BTreeMap<String, String>, BTreeSet<String>>> {
+    let paths: Vec<_> = target
+        .paths_with_prefix("particles/")
+        .filter(|p| p.ends_with(".particle"))
+        .map(str::to_owned)
+        .collect();
+    let mut names = BTreeSet::new();
+    for path in paths {
+        particle_materials(&cfg(target, &path)?, &mut names);
+    }
+    let mut kinds: BTreeMap<_, BTreeSet<String>> = BTreeMap::new();
+    for name in names {
+        let path = format!("material_instances/{name}.material");
+        if !target.is_file(&path) {
+            continue;
+        }
+        let effects = crate::material_conversion::effect_signature(&cfg(target, &path)?);
+        if !effects.is_empty() {
+            kinds.entry(effects).or_default().insert(path);
+        }
+    }
+    Ok(kinds)
+}
+
+/// The render stages' effects a donor particle material takes in 0.26g:
+/// 0.10b splits the lit particle 0.26g draws in one lighting stage
+/// (`particle_lighting`) into distortion, lighting and forward stages (the
+/// 0.1.1e smoke and dust: its forward and distortion stages draw nothing,
+/// emissive multiplier 0 and distortion scale 0); any other the same.
+fn particle_counterpart(donor: &BTreeMap<String, String>) -> BTreeMap<String, String> {
+    let split: BTreeMap<String, String> = [
+        ("distortion", "distortion_default"),
+        ("forward", "forward_default"),
+        ("lighting", "lighting_default"),
+    ]
+    .into_iter()
+    .map(|(k, v)| (k.to_owned(), v.to_owned()))
+    .collect();
+    if *donor == split {
+        BTreeMap::from([("lighting".to_owned(), "particle_lighting".to_owned())])
+    } else {
+        donor.clone()
+    }
+}
+
+/// The (entity type, property) pairs the target's particles hold as data
+/// sources: a table naming its `selected_source`.
+fn particle_source_properties(target: &mut ResourceDb) -> Result<BTreeSet<(String, String)>> {
+    fn collect(c: &ConfigValue, out: &mut BTreeSet<(String, String)>) {
+        if let (Some(kind), Some(ConfigValue::Named(properties))) =
+            (string(c, "particle_entity_type"), c.named("properties"))
+        {
+            for p in properties {
+                if p.value.named("selected_source").is_some() {
+                    out.insert((kind.to_owned(), p.name.clone()));
+                }
+            }
+        }
+        match c {
+            ConfigValue::Named(v) => v.iter().for_each(|e| collect(&e.value, out)),
+            ConfigValue::Indexed(v) => v.iter().for_each(|e| collect(e, out)),
+            _ => (),
+        }
+    }
+    let mut out = BTreeSet::new();
+    let paths: Vec<_> = target
+        .paths_with_prefix("particles/")
+        .filter(|p| p.ends_with(".particle"))
+        .map(str::to_owned)
+        .collect();
+    for path in paths {
+        collect(&cfg(target, &path)?, &mut out);
+    }
+    Ok(out)
+}
+
+/// A constant float source of `value`, as 0.26g writes one (the stock
+/// billboards' MovieStartFrame): one key of a curve of the particle's age.
+fn constant_float_source(value: f32) -> ConfigValue {
+    let named = |pairs: Vec<(&str, ConfigValue)>| {
+        ConfigValue::Named(
+            pairs
+                .into_iter()
+                .map(|(name, value)| NamedValue { name: name.into(), value })
+                .collect(),
+        )
+    };
+    named(vec![
+        ("color", ConfigValue::String("red".into())),
+        ("type", ConfigValue::String("float_curve".into())),
+        (
+            "data",
+            named(vec![(
+                "curve0",
+                named(vec![(
+                    "key0",
+                    named(vec![
+                        ("left_tangent", ConfigValue::Float2([0.0, value])),
+                        ("right_tangent", ConfigValue::Float2([2.0, value])),
+                        ("position", ConfigValue::Float2([1.0, value])),
+                    ]),
+                )]),
+            )]),
+        ),
+    ])
+}
+
+/// An earlier particle's number where 0.26g reads a data source, as a constant
+/// source of that number, inline and in the particle's `data_sources/float`.
+/// 0.10b reads a billboard's MovieStartFrame as a float (0 a random first
+/// frame, n frame n); 0.26g reads it as a curve, and counting a particle's
+/// sources (0x366FC0 -> 0x366970) takes the number for a table: the game faults
+/// at its first particle load (0.1.1e's material hits). Returns how many.
+fn scalar_sources(root: &mut ConfigValue, sources: &BTreeSet<(String, String)>) -> Result<usize> {
+    fn walk(
+        c: &mut ConfigValue,
+        sources: &BTreeSet<(String, String)>,
+        next: &mut usize,
+        made: &mut Vec<(String, ConfigValue)>,
+    ) -> Result<()> {
+        if let Some(kind) = string(c, "particle_entity_type").map(str::to_owned) {
+            if let Some(ConfigValue::Named(properties)) = c.named_mut("properties") {
+                for p in properties.iter_mut() {
+                    let value = match p.value {
+                        ConfigValue::Integer(v) => v as f32,
+                        ConfigValue::Float(v) => v,
+                        _ => continue,
+                    };
+                    if !sources.contains(&(kind.clone(), p.name.clone())) {
+                        continue;
+                    }
+                    let name = format!("float{next}");
+                    *next += 1;
+                    let source = constant_float_source(value);
+                    p.value = ConfigValue::Named(vec![
+                        NamedValue { name: "Input".into(), value: ConfigValue::String("Age".into()) },
+                        NamedValue { name: "source".into(), value: source.clone() },
+                        NamedValue { name: "selected_source".into(), value: ConfigValue::String(name.clone()) },
+                    ]);
+                    made.push((name, source));
+                }
+            }
+        }
+        match c {
+            ConfigValue::Named(v) => {
+                for e in v {
+                    walk(&mut e.value, sources, next, made)?
+                }
+            }
+            ConfigValue::Indexed(v) => {
+                for e in v {
+                    walk(e, sources, next, made)?
+                }
+            }
+            _ => (),
+        }
+        Ok(())
+    }
+    let mut next = match root.named("data_sources").and_then(|d| d.named("float")) {
+        Some(ConfigValue::Named(floats)) => floats
+            .iter()
+            .filter_map(|f| f.name.strip_prefix("float")?.parse::<usize>().ok())
+            .max()
+            .map_or(0, |n| n + 1),
+        _ => 0,
+    };
+    let mut made = Vec::new();
+    walk(root, sources, &mut next, &mut made)?;
+    if made.is_empty() {
+        return Ok(0);
+    }
+    let count = made.len();
+    if root.named("data_sources").is_none() {
+        root.set_path("data_sources", ConfigValue::Named(Vec::new()))?;
+    }
+    let data_sources = root.named_mut("data_sources").context("particle data_sources")?;
+    if data_sources.named("float").is_none() {
+        data_sources.set_path("float", ConfigValue::Named(Vec::new()))?;
+    }
+    let Some(ConfigValue::Named(floats)) = data_sources.named_mut("float") else {
+        bail!("particle data_sources/float is not a table");
+    };
+    for (name, source) in made {
+        floats.push(NamedValue {
+            name,
+            value: ConfigValue::Named(vec![
+                NamedValue { name: "Input".into(), value: ConfigValue::String("Age".into()) },
+                NamedValue { name: "source".into(), value: source },
+            ]),
+        });
+    }
+    Ok(count)
+}
+
+/// Effects of an earlier build (particles with the materials and textures they
+/// draw with) as a bundle of 0.26g resources under `ported/<build>`, each file
+/// converted as a map port converts the same file of its dependency closure:
+/// a particle with the emitter and action properties 0.26g's loader asks for
+/// ([`adapt_particle`]) and a constant source where the donor has a number and
+/// 0.26g reads a source ([`scalar_sources`]); a material through a template
+/// (`MaterialCatalog::convert`) of the kind the target's particles draw with
+/// ([`particle_material_kinds`], [`particle_counterpart`]): the target's
+/// material of its path when it is of that kind, else the closest one; the
+/// donor's values, the donor's visibility kept, an early one's matte colour
+/// gloss and template-only stages as a map port does;
+/// a texture BC2 as BC3 with its options, an early one in the native DDS
+/// container. Every reference among them is renamed to its new path. The
+/// engine's own textures (`editor/`, `engine/`) and a texture the target has
+/// byte for byte stay the target's.
+pub fn port_effects(
+    donor_path: &Path,
+    target_path: &Path,
+    source: SourceBuild,
+    particles: &[String],
+    output: &Path,
+) -> Result<()> {
+    crate::weapon::prepare_empty_output(output)?;
+    let overlay = output.join("overlay");
+    let mut donor = ResourceDb::open(donor_path)?;
+    let mut target = ResourceDb::open(target_path)?;
+    let defaults = particle_defaults(&mut target)?;
+    let source_properties = particle_source_properties(&mut target)?;
+    let particle_kinds = particle_material_kinds(&mut target)?;
+    let catalog = crate::material_conversion::MaterialCatalog::load(&mut target)?;
+
+    let mut paths = BTreeSet::new();
+    let mut materials = BTreeSet::new();
+    for path in particles {
+        ensure!(
+            path.starts_with("particles/") && path.ends_with(".particle"),
+            "{path} is not a particle"
+        );
+        particle_materials(&cfg(&mut donor, path)?, &mut materials);
+        paths.insert(path.clone());
+    }
+    let mut converted = BTreeMap::new();
+    for name in &materials {
+        let path = format!("material_instances/{name}.material");
+        let bytes = donor.read(&path).with_context(|| format!("the material {name}"))?;
+        let donor_root = BinaryConfig::parse(&bytes)?.root;
+        // The template is a material the target's particles draw with, of the
+        // stages' effects the donor's takes in 0.26g: the target's material of
+        // the same path when it is one (the donor's own material as the target
+        // build saved it), else the closest of them. A donor material no stock
+        // particle's kind answers is refused.
+        let wanted = particle_counterpart(&crate::material_conversion::effect_signature(&donor_root));
+        let allowed = particle_kinds.get(&wanted).with_context(|| {
+            format!("{path}: no particle of the target draws with the stages {wanted:?}")
+        })?;
+        let same_kind = target.is_file(&path)
+            && crate::material_conversion::effect_signature(&cfg(&mut target, &path)?) == wanted;
+        let template = if same_kind {
+            path.clone()
+        } else {
+            catalog.closest_among(&path, &bytes, allowed)?
+        };
+        let result = catalog
+            .convert(&path, &bytes, Some(&template), &donor, &target)
+            .with_context(|| format!("converting {path}"))?;
+        let mut root = BinaryConfig::parse(&result.bytes)?.root;
+        // The donor's stages the counterpart has no stage for draw nothing
+        // (particle_counterpart): their visibility goes with them.
+        let mut donor_kept = donor_root.clone();
+        let kept = material_stages(&root);
+        if let Some(ConfigValue::Named(stages)) = donor_kept.named_mut("material") {
+            let dropped: BTreeSet<String> =
+                material_stages(&donor_root).difference(&kept).cloned().collect();
+            stages.retain(|f| !dropped.contains(&f.name));
+        }
+        preserve_material_visibility(&donor_kept, &mut root)
+            .with_context(|| format!("original visibility of {path}"))?;
+        // What the template binds the target loads as it does for its own material.
+        let template_textures = crate::material_finish::material_textures(&cfg(&mut target, &template)?);
+        for texture in crate::material_finish::material_textures(&root) {
+            let name = crate::material_conversion::canonical_texture_reference(&texture)?;
+            let dds = format!("textures/{name}.dds");
+            let engine = name.starts_with("editor/") || name.starts_with("engine/");
+            let native = engine
+                || (target.is_file(&dds)
+                    && donor.is_file(&dds)
+                    && donor.read(&dds)? == target.read(&dds)?);
+            if !native && donor.is_file(&dds) {
+                paths.insert(dds.clone());
+                let options = texture_options(&dds);
+                if donor.is_file(&options) {
+                    paths.insert(options);
+                }
+            } else {
+                // The engine's own defaults (editor/default_bump) and a name the
+                // template binds too (spark_old's skin/skin_shadow) are files of
+                // neither build: they stay as the target has them.
+                ensure!(
+                    engine || target.is_file(&dds) || template_textures.contains(&texture),
+                    "{path} binds {name}, which neither build has"
+                );
+            }
+        }
+        converted.insert(path.clone(), (root, bytes, result.template_path));
+        paths.insert(path);
+    }
+
+    let substitutions = replacements(&paths, source);
+    fs::create_dir_all(&overlay)?;
+    let mut files = Vec::new();
+    for path in &paths {
+        let destination = relocate_path(path, source);
+        let mut bytes;
+        let mut origin = format!("{}:{path}", source.label());
+        if let Some((root, donor_bytes, template)) = converted.remove(path) {
+            let mut c = BinaryConfig { root };
+            if source.early() {
+                early::matte_colour_gloss(&mut c.root)
+                    .with_context(|| format!("the gloss of {path}"))?;
+            }
+            rewrite_inner(&mut c.root, &substitutions, true, None);
+            bytes = c.to_bytes()?;
+            if source.early() {
+                drop_template_only_stages(&mut bytes, &donor_bytes)
+                    .with_context(|| format!("matching the render stages of {path}"))?;
+            }
+            origin = format!("{origin} through {template}");
+        } else if path.ends_with(".particle") {
+            let mut c = BinaryConfig::parse(&donor.read(path)?)?;
+            adapt_particle(&mut c.root, &defaults)?;
+            let made = scalar_sources(&mut c.root, &source_properties)
+                .with_context(|| format!("the data sources of {path}"))?;
+            if made > 0 {
+                origin = format!("{origin}, {made} number(s) as constant sources");
+            }
+            rewrite_inner(&mut c.root, &substitutions, true, None);
+            bytes = c.to_bytes()?;
+        } else if path.ends_with(".dds") {
+            bytes = donor.read(path)?;
+            if let Some((bc3, _)) = crate::dds_bc3::bc2_to_bc3(&bytes)? {
+                bytes = bc3;
+            }
+            if source.early() {
+                if let Some(fixed) = early::native_dds_header(&bytes)? {
+                    bytes = fixed;
+                }
+            }
+        } else {
+            bytes = donor.read(path)?;
+            if let Some(dds) = path.strip_suffix(".options").map(|stem| format!("{stem}.dds")) {
+                if let Some(options) = options_for_reencoded_bc2(&bytes, &donor.read(&dds)?)? {
+                    bytes = options;
+                }
+            }
+        }
+        let file = crate::archive::safe_join(&overlay, &destination)?;
+        fs::create_dir_all(file.parent().context("overlay file without folder")?)?;
+        fs::write(&file, &bytes)?;
+        files.push(crate::weapon::record_file(&destination, &origin, &bytes));
+    }
+    let record = serde_json::json!({
+        "format_version": 1,
+        "asset_id": format!("{}-effects", source.prefix()),
+        "particles": particles,
+        "renamed": substitutions.iter()
+            .filter(|(from, _)| paths.contains(*from))
+            .collect::<BTreeMap<_, _>>(),
+        "files": files,
+    });
+    fs::write(output.join("port-manifest.json"), serde_json::to_vec_pretty(&record)?)?;
+    Ok(())
+}
+
 /// Native School geometry with School's overcast lighting and Rudnya's fog class.
 pub fn build_native_fog(target_path: &Path, output: &Path) -> Result<()> {
     const HASH: &str = "c74078be702d17113b9ca23f59aa2b0087238481e7f01fb793620d51d875492c";
